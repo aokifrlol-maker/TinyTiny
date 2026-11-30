@@ -455,7 +455,14 @@ object ShareService {
                                 .header("X-Device-Id", devId)
                                 .put(slice.toRequestBody("application/octet-stream".toMediaType()))
                                 .build()
-                            val ok = watchitClient.newCall(cReq).execute().use { it.code == 200 }
+                            var ok = false
+                            for (attempt in 0..1) {
+                                ok = try {
+                                    watchitClient.newCall(cReq).execute().use { it.code == 200 }
+                                } catch (_: Throwable) { false }
+                                if (ok) break
+                                if (attempt == 0) kotlinx.coroutines.delay(700)
+                            }
                             if (!ok) { allOk = false; break }
                             chunkIdx++
                         }

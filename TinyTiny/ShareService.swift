@@ -235,8 +235,18 @@ final class ShareService: ObservableObject {
                         cReq.setValue(devId, forHTTPHeaderField: "X-Device-Id")
                         cReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
                         cReq.httpBody = slice
-                        if let (_, cResp) = try? await watchitSession.data(for: cReq),
-                           (cResp as? HTTPURLResponse)?.statusCode == 200 {
+                        var chunkUploaded = false
+                        for attempt in 0..<2 {
+                            if let (_, cResp) = try? await watchitSession.data(for: cReq),
+                               (cResp as? HTTPURLResponse)?.statusCode == 200 {
+                                chunkUploaded = true
+                                break
+                            }
+                            if attempt == 0 {
+                                try? await Task.sleep(nanoseconds: 700_000_000)
+                            }
+                        }
+                        if chunkUploaded {
                             chunkIdx += 1
                         } else {
                             allOk = false; break

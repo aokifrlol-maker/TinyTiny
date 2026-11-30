@@ -1199,8 +1199,8 @@ struct GoonedMainShell: View {
                 subChannelBar([
                     (.xForYou, "For You", .xForYou),
                     (.xFollowing, "Following", .xFollowing),
-                    (.xBookmarks, "Saved", .xBookmarks),
-                    (.xImages, "Images", .xImages)
+                    (.xBookmarks, "Bookmarks", .xBookmarks),
+                    (.xImages, "Image Only", .xImages)
                 ]) { selectXFeedOrLogin($0) }
             } else if isRedditChannel {
                 subChannelBar([

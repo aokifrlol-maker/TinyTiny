@@ -989,17 +989,43 @@ object XAPI {
         return XWebEngine.shared.fetchRoute(key, url, after)
     }
 
-    suspend fun images(after: String? = null): GoonedFeedResponse {
+    private var imageQueryIndex = 0
+
+    suspend fun images(after: String? = null): GoonedFeedResponse = coroutineScope {
         val algo = UserStore.shared.data.value.algorithm
-        val tasteTags = (algo.boostedTags + SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 4)).distinct()
-        val tag = (tasteTags.firstOrNull() ?: "nsfw").replace("_", " ")
-        val enc = URLEncoder.encode("$tag filter:images -filter:videos", "UTF-8")
-        return XWebEngine.shared.fetchRoute(
-            "x_images",
-            "https://x.com/search?q=$enc&src=typed_query&f=top",
-            after,
-            directOpName = "SearchTimeline"
-        )
+        val tasteTags = (algo.boostedTags + SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)).distinct()
+        val blocked = algo.blockedTags.map { it.lowercase() }.filter { it.isNotEmpty() }.take(4)
+        val exclusions = blocked.joinToString(" ") { "-$it" }
+        val pool = (tasteTags.map { "${it.replace("_", " ")} nsfw" } + listOf("nsfw", "nudes", "onlyfans nsfw", "porn")).distinct()
+        val idx = imageQueryIndex++
+        val chosen = pool[idx % pool.size]
+        val fParam = if (idx % 2 == 0) "top" else "live"
+        val q = "$chosen $exclusions filter:images -filter:videos".replace(Regex("\\s+"), " ").trim()
+        val enc = URLEncoder.encode(q, "UTF-8")
+
+        // Combine user's X For You Home photos + algorithm-tuned porn photo search, then rank with SmartTaste
+        val fypDef = async {
+            XWebEngine.home.fetchRoute("x_images", "https://x.com/home", after, directOpName = "HomeTimeline")
+        }
+        val searchDef = async {
+            XWebEngine.shared.fetchRoute(
+                "x_images",
+                "https://x.com/search?q=$enc&src=typed_query&f=$fParam",
+                after,
+                directOpName = "SearchTimeline"
+            )
+        }
+        val fypResp = fypDef.await()
+        val searchResp = searchDef.await()
+        val merged = mutableListOf<Gif>()
+        val seen = mutableSetOf<String>()
+        val maxLen = maxOf(fypResp.posts.size, searchResp.posts.size)
+        for (i in 0 until maxLen) {
+            if (i < fypResp.posts.size && fypResp.posts[i].isImage && seen.add(fypResp.posts[i].id)) merged.add(fypResp.posts[i])
+            if (i < searchResp.posts.size && searchResp.posts[i].isImage && seen.add(searchResp.posts[i].id)) merged.add(searchResp.posts[i])
+        }
+        val ranked = UserStore.shared.rankWithAlgorithm(merged)
+        GoonedFeedResponse(posts = ranked, after = searchResp.after ?: fypResp.after)
     }
 
     suspend fun search(query: String, sort: String = "hot", after: String? = null): GoonedFeedResponse {

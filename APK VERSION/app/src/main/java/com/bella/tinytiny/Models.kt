@@ -216,15 +216,19 @@ data class Gif(
                 urls.add(local)
             }
         }
-        // Synthesize v.redd.it HLSPlaylist.m3u8 whenever a Reddit video only provided silent DASH_*.mp4
+        // Synthesize v.redd.it HLSPlaylist.m3u8 ONLY when no non-v.redd.it muxed MP4 (e.g. RedGIFs with audio) exists!
+        // On api.gooned.app embed posts, v.redd.it HLSPlaylist.m3u8 is a SILENT preview while muxedUrlHd/muxedUrl (RedGIFs) has full audio.
         val allRaw = listOfNotNull(hlsUrl, muxedUrlHd, muxedUrl, mediaUrl)
         val vreddId = allRaw.firstNotNullOfOrNull { u ->
             Regex("https?://v\\.redd\\.it/([A-Za-z0-9]+)", RegexOption.IGNORE_CASE).find(u)?.groupValues?.getOrNull(1)
         }
         val effectiveHls = hlsUrl?.takeIf { it.isNotEmpty() }
             ?: vreddId?.let { "https://v.redd.it/$it/HLSPlaylist.m3u8" }
-        val isRedditVideo = vreddId != null || id.startsWith("rd_")
-        val candidates: List<String?> = if ((isXPost || isRedditVideo) && !effectiveHls.isNullOrEmpty()) {
+        val hasNonVreddMuxed = listOfNotNull(muxedUrlHd, muxedUrl).any {
+            it.isNotEmpty() && !it.contains("v.redd.it", ignoreCase = true)
+        }
+        val isNativeRedditVideo = (vreddId != null || id.startsWith("rd_")) && !hasNonVreddMuxed
+        val candidates: List<String?> = if ((isXPost || isNativeRedditVideo) && !effectiveHls.isNullOrEmpty()) {
             if (hd) listOf(effectiveHls, muxedUrlHd, muxedUrl, mediaUrl) else listOf(effectiveHls, muxedUrl, muxedUrlHd, mediaUrl)
         } else {
             if (hd) listOf(muxedUrlHd, muxedUrl, mediaUrl, effectiveHls) else listOf(muxedUrl, muxedUrlHd, mediaUrl, effectiveHls)

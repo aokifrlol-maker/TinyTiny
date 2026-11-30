@@ -1599,16 +1599,52 @@ enum XAPI {
         )
     }
 
+    private static var imageQueryIndex = 0
+
     static func images(after: String? = nil) async -> GoonedFeedResponse {
-        let boosted = UserStore.shared.data.algorithm.boostedTags.first?.replacingOccurrences(of: "_", with: " ")
-        let query = "\(boosted ?? "nsfw") filter:images -filter:videos"
+        let algo = UserStore.shared.data.algorithm
+        let tasteTags = Array(Set(algo.boostedTags + SmartTasteEngine.shared.activeQueryTags(pinned: algo.boostedTags, blocked: algo.blockedTags, count: 6)))
+        let blocked = algo.blockedTags.map { $0.lowercased() }.filter { !$0.isEmpty }.prefix(4)
+        let exclusions = blocked.map { "-\($0)" }.joined(separator: " ")
+        var pool = tasteTags.map { "\($0.replacingOccurrences(of: "_", with: " ")) nsfw" }
+        pool.append(contentsOf: ["nsfw", "nudes", "onlyfans nsfw", "porn"])
+        let idx = imageQueryIndex
+        imageQueryIndex += 1
+        let chosen = pool[idx % pool.count]
+        let tab = (idx % 2 == 0) ? "top" : "live"
+        let query = "\(chosen) \(exclusions) filter:images -filter:videos"
+            .replacingOccurrences(of: "  ", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "nsfw%20filter:images"
-        let url = URL(string: "https://x.com/search?q=\(encoded)&src=typed_query&f=top")!
-        return await XWebEngine.shared.fetchFeed(
+        let searchURL = URL(string: "https://x.com/search?q=\(encoded)&src=typed_query&f=\(tab)")!
+        let homeURL = URL(string: "https://x.com/home")!
+
+        // Combine user's X For You Home photos + algorithm-tuned porn photo search, then rank with SmartTaste
+        async let fypResp = XWebEngine.home.fetchFeed(
             routeKey: "x_images",
-            targetURL: url,
+            targetURL: homeURL,
+            homeTabLabel: "For you",
             isRefresh: after == nil
         )
+        async let searchResp = XWebEngine.shared.fetchFeed(
+            routeKey: "x_images",
+            targetURL: searchURL,
+            isRefresh: after == nil
+        )
+        let (fyp, srch) = await (fypResp, searchResp)
+        var merged: [Gif] = []
+        var seen = Set<String>()
+        let maxLen = max(fyp.posts.count, srch.posts.count)
+        for i in 0..<maxLen {
+            if i < fyp.posts.count, fyp.posts[i].isImage, seen.insert(fyp.posts[i].id).inserted {
+                merged.append(fyp.posts[i])
+            }
+            if i < srch.posts.count, srch.posts[i].isImage, seen.insert(srch.posts[i].id).inserted {
+                merged.append(srch.posts[i])
+            }
+        }
+        let ranked = UserStore.shared.rankWithAlgorithm(merged)
+        return GoonedFeedResponse(posts: ranked, after: srch.after ?? fyp.after)
     }
 
     static func search(_ query: String, sort: String = "Top", after: String? = nil) async -> GoonedFeedResponse {

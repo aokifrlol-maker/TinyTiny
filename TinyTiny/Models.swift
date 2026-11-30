@@ -228,10 +228,13 @@ struct Gif: Codable, Identifiable, Hashable {
             urls.append(local)
         }
         // 2. Remote stream candidates (validated so .gif/.jpg/HTML never enter AVPlayer)
-        // Prefer adaptive HLS (.m3u8) first on X posts for near-instant startup like x.com;
-        // OfflineManager filters out .m3u8 and still downloads the highest-quality direct MP4.
+        // Prefer non-v.redd.it muxed MP4s (e.g. RedGIFs with audio) over silent v.redd.it embed previews;
+        // prefer HLS first on X posts and native v.redd.it videos (where DASH_*.mp4 is video-only).
+        let hasNonVreddMuxed = [muxedUrlHd, muxedUrl].compactMap { $0 }.contains {
+            !$0.isEmpty && !$0.lowercased().contains("v.redd.it")
+        }
         var candidates: [String?]
-        if (isXPost || hlsUrl?.contains("v.redd.it") == true), let hls = hlsUrl, !hls.isEmpty {
+        if (isXPost || (hlsUrl?.contains("v.redd.it") == true && !hasNonVreddMuxed)), let hls = hlsUrl, !hls.isEmpty {
             candidates = hd
                 ? [hls, muxedUrlHd, muxedUrl, mediaUrl]
                 : [hls, muxedUrl, muxedUrlHd, mediaUrl]
