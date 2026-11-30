@@ -105,9 +105,11 @@ fun FeedView(
     val haptic = LocalHapticFeedback.current
 
     var shareTarget by remember { mutableStateOf<Gif?>(null) }
+    var dislikeSheetTarget by remember { mutableStateOf<Pair<Gif, Int>?>(null) }
     var dislikeToastMsg by remember { mutableStateOf<String?>(null) }
     var dislikeToastTag by remember { mutableStateOf<String?>(null) }
     var dislikeToastJob by remember { mutableStateOf<Job?>(null) }
+    var isCurrentCellPausedOrSheetOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(src, items.isEmpty()) {
         if (items.isEmpty() && model.canLoadMore && !isLoading) {
@@ -133,7 +135,26 @@ fun FeedView(
     }
     val pagerState = rememberPagerState(initialPage = initialPage.coerceAtMost((totalPages - 1).coerceAtLeast(0)), pageCount = { totalPages })
     var lastReportedPostId by remember(src) { mutableStateOf<String?>(null) }
-    var activePostRef by remember(src) { mutableStateOf<Pair<Gif, Long>?>(null) }
+    var activePostRef by remember(src) { mutableStateOf<Gif?>(null) }
+    var activeWatchMs by remember(src) { mutableLongStateOf(0L) }
+    var activeSegmentStartMs by remember(src) { mutableLongStateOf(0L) }
+    val autoScrollSnapshot = rememberUpdatedState(userData.settings.autoScroll)
+
+    // A1: Pause dwell timer whenever backgrounded, paused, or sheet/dialog is open
+    val isDwellRunning = isVisible && shareTarget == null && dislikeSheetTarget == null && !isCurrentCellPausedOrSheetOpen
+    LaunchedEffect(isDwellRunning) {
+        val now = System.currentTimeMillis()
+        if (isDwellRunning) {
+            if (activePostRef != null && activeSegmentStartMs == 0L) {
+                activeSegmentStartMs = now
+            }
+        } else {
+            if (activeSegmentStartMs > 0L) {
+                activeWatchMs += (now - activeSegmentStartMs).coerceAtLeast(0L)
+                activeSegmentStartMs = 0L
+            }
+        }
+    }
 
     LaunchedEffect(targetPostId) {
         if (targetPostId != null && targetPostId != lastReportedPostId) {
@@ -146,16 +167,20 @@ fun FeedView(
 
     LaunchedEffect(pagerState, src) {
         snapshotFlow { pagerState.settledPage }.collect { page ->
-            // Record dwell signal for the post we just scrolled away from
-            activePostRef?.let { (prevGif, startedAt) ->
-                val elapsedSec = (System.currentTimeMillis() - startedAt) / 1000.0
-                if (elapsedSec > 0.25) {
-                    UserStore.shared.recordDwellSignal(prevGif, elapsedSec)
+            val now = System.currentTimeMillis()
+            // Record duration-normalized dwell signal for the post we just scrolled away from
+            activePostRef?.let { prevGif ->
+                val seg = if (activeSegmentStartMs > 0L) (now - activeSegmentStartMs).coerceAtLeast(0L) else 0L
+                val totalSec = (activeWatchMs + seg) / 1000.0
+                if (totalSec > 0.25) {
+                    UserStore.shared.recordDwellSignal(prevGif, totalSec, isAutoScroll = autoScrollSnapshot.value)
                 }
             }
+            activeWatchMs = 0L
             val current = model.items.value.getOrNull(page)
             if (current != null) {
-                activePostRef = current to System.currentTimeMillis()
+                activePostRef = current
+                activeSegmentStartMs = if (isDwellRunning) now else 0L
                 lastReportedPostId = current.id
                 onCurrentPostChanged(current.id)
                 UserStore.shared.markSeen(current)
@@ -164,6 +189,7 @@ fun FeedView(
                 model.onItemAppear(current)
             } else {
                 activePostRef = null
+                activeSegmentStartMs = 0L
             }
         }
     }
@@ -198,13 +224,14 @@ fun FeedView(
             } else {
                 val gif = items[pageIdx]
                 val isCurrentPage = pagerState.currentPage == pageIdx
-                val isActive = isVisible && isCurrentPage && shareTarget == null
+                val isActive = isVisible && isCurrentPage && shareTarget == null && dislikeSheetTarget == null
                 GoonedReelCell(
                     gif = gif,
                     isActive = isActive,
                     isCurrentPage = isCurrentPage,
                     sort = sort,
                     tinted = userData.settings.tintedGlass,
+                    onPausedOrSheetChanged = { paused -> if (isCurrentPage) isCurrentCellPausedOrSheetOpen = paused },
                     onSelectSort = { model.setSort(it) },
                     onShuffle = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -212,41 +239,26 @@ fun FeedView(
                         scope.launch { pagerState.scrollToPage(0) }
                     },
                     onOpenCategories = onOpenCategories,
-                    onSelectSubreddit = onSelectSubreddit,
-                    onSelectUser = onSelectUser,
-                    onSelectXUser = onSelectXUser,
-                    onSelectIGUser = onSelectIGUser,
+                    onSelectSubreddit = { sub -> UserStore.shared.recordProfileVisitSignal(gif); onSelectSubreddit(sub) },
+                    onSelectUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectUser(u) },
+                    onSelectXUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectXUser(u) },
+                    onSelectIGUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectIGUser(u) },
                     onSelectRule34Tag = onSelectRule34Tag,
-                    onSelectOFCreator = onSelectOFCreator,
+                    onSelectOFCreator = { id, h -> UserStore.shared.recordProfileVisitSignal(gif); onSelectOFCreator(id, h) },
+                    onMoreLikeThis = {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        SmartTasteEngine.shared.boostMoreLikeThis(gif, UserStore.shared.categories.value)
+                        model.refreshTailForUpdatedTaste(currentID = gif.id, fetchFresh = true)
+                        showToast("More like this · Tuning upcoming feed")
+                    },
                     onDislike = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        val outcome = UserStore.shared.dislike(gif)
-                        model.removeDisliked(gif, purgeUpcomingOF = outcome.newlyHiddenGenders.isNotEmpty())
-                        if (outcome.newlyHiddenGenders.isNotEmpty()) {
-                            showToast("Blocked Men / Gay from feeds")
-                        } else if (outcome.autoSuppressedTag != null) {
-                            showToast("Hidden #${outcome.autoSuppressedTag} from discovery")
-                        } else {
-                            showToast("Not interested · Showing less like this", outcome.primaryTag)
-                        }
-                        // Live OnlyFans creator gender resolution if OF post
-                        if (gif.isOnlyFansPost) {
-                            scope.launch {
-                                val creator = OnlyFansAPI.lookupCreator(gif.onlyFansCreatorId, gif.author)
-                                if (creator != null) {
-                                    val hidden = SmartTasteEngine.shared.applyCreatorDislikeResolution(creator)
-                                    if (hidden.isNotEmpty()) {
-                                        model.purgeSuppressedItems(afterCurrentID = gif.id, purgeUpcomingOF = true)
-                                        showToast("Blocked Men / Gay from feeds")
-                                    }
-                                }
-                            }
-                        }
-                        if (model.items.value.size - pageIdx < 10 && model.canLoadMore) {
-                            scope.launch { model.loadMore() }
-                        }
+                        dislikeSheetTarget = gif to pageIdx
                     },
-                    onShare = { shareTarget = gif },
+                    onShare = {
+                        UserStore.shared.recordShareSignal(gif)
+                        shareTarget = gif
+                    },
                     onAutoScrollNext = {
                         val next = pageIdx + 1
                         if (next < items.size) {
@@ -304,6 +316,67 @@ fun FeedView(
     shareTarget?.let { target ->
         ShareItemSheet(gif = target, onDismiss = { shareTarget = null })
     }
+
+    // U1: Granular "More Like This" & "Not Interested" Sheet
+    dislikeSheetTarget?.let { (targetGif, pageIdx) ->
+        GranularFeedbackSheet(
+            gif = targetGif,
+            tinted = userData.settings.tintedGlass,
+            onMoreLikeThis = {
+                dislikeSheetTarget = null
+                SmartTasteEngine.shared.boostMoreLikeThis(targetGif, UserStore.shared.categories.value)
+                model.refreshTailForUpdatedTaste(currentID = targetGif.id, fetchFresh = true)
+                showToast("More like this · Tuning upcoming feed")
+            },
+            onLessTag = { tag ->
+                dislikeSheetTarget = null
+                SmartTasteEngine.shared.lessTag(tag)
+                model.refreshTailForUpdatedTaste(currentID = targetGif.id)
+                showToast("Showing less #$tag", tag)
+            },
+            onHideCreator = {
+                dislikeSheetTarget = null
+                SmartTasteEngine.shared.muteCreatorOnly(targetGif)
+                model.removeDisliked(targetGif)
+                showToast("Hidden creator ${targetGif.author ?: ""}")
+            },
+            onFullDislike = {
+                dislikeSheetTarget = null
+                val outcome = UserStore.shared.dislike(targetGif)
+                model.removeDisliked(targetGif, purgeUpcomingOF = outcome.newlyHiddenGenders.isNotEmpty())
+                if (outcome.newlyHiddenGenders.isNotEmpty()) {
+                    showToast("Blocked ${outcome.newlyHiddenGenders.joinToString(", ")} from feeds")
+                } else if (outcome.autoSuppressedTag != null) {
+                    showToast("Hidden #${outcome.autoSuppressedTag} from discovery")
+                } else {
+                    showToast("Not interested · Showing less like this", outcome.primaryTag)
+                }
+                if (targetGif.isOnlyFansPost) {
+                    scope.launch {
+                        val creator = OnlyFansAPI.lookupCreator(targetGif.onlyFansCreatorId, targetGif.author)
+                        if (creator != null) {
+                            val hidden = SmartTasteEngine.shared.applyCreatorDislikeResolution(creator)
+                            if (hidden.isNotEmpty()) {
+                                model.purgeSuppressedItems(afterCurrentID = targetGif.id, purgeUpcomingOF = true)
+                                showToast("Blocked ${hidden.joinToString(", ")} from feeds")
+                            }
+                        }
+                    }
+                }
+                if (model.items.value.size - pageIdx < 10 && model.canLoadMore) {
+                    scope.launch { model.loadMore() }
+                }
+            },
+            onJustSkip = {
+                dislikeSheetTarget = null
+                val next = pageIdx + 1
+                if (next < items.size) {
+                    scope.launch { pagerState.animateScrollToPage(next) }
+                }
+            },
+            onDismiss = { dislikeSheetTarget = null }
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class, UnstableApi::class)
@@ -314,6 +387,7 @@ fun GoonedReelCell(
     isCurrentPage: Boolean = isActive,
     sort: FeedSort,
     tinted: Boolean,
+    onPausedOrSheetChanged: (Boolean) -> Unit = {},
     onSelectSort: (FeedSort) -> Unit,
     onShuffle: () -> Unit,
     onOpenCategories: () -> Unit,
@@ -323,6 +397,7 @@ fun GoonedReelCell(
     onSelectIGUser: (String) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
     onSelectOFCreator: (String, String) -> Unit,
+    onMoreLikeThis: () -> Unit = {},
     onDislike: () -> Unit,
     onShare: () -> Unit,
     onAutoScrollNext: () -> Unit = {}
@@ -362,6 +437,11 @@ fun GoonedReelCell(
     var isFirstFrameRendered by remember(gif.id, albumIndex, urlIndex, retryToken) { mutableStateOf(false) }
     var playbackFailed by remember(gif.id, albumIndex) { mutableStateOf(false) }
     var localFitOverride by remember(gif.id) { mutableStateOf<Boolean?>(null) }
+    var loadOriginalHd by remember(gif.id) { mutableStateOf(false) }
+
+    LaunchedEffect(userPaused, showMoreSheet) {
+        onPausedOrSheetChanged(userPaused || showMoreSheet)
+    }
 
     // Smart Fill Screen: only fill portrait videos (aspect < 0.68) by default so landscape videos aren't cropped
     val defaultFill = (userData.settings.fillScreen || !userData.settings.videoFitScreen) && (gif.knownAspect?.let { it < 0.68 } ?: true)
@@ -378,6 +458,12 @@ fun GoonedReelCell(
             if (urls.isNotEmpty()) resolvedUrls = urls
             val album = MediaMetaRegistry.albumItems(gif.id)
             if (album.isNotEmpty()) albumItems = album
+            resolvingLongVideo = false
+        } else if (gif.isRule34VideoPost && resolvedUrls.isEmpty()) {
+            // R2: Lazy MP4 resolution for rule34video.com
+            resolvingLongVideo = true
+            val urls = Rule34VideoAPI.resolvePlayableURLs(gif)
+            if (urls.isNotEmpty()) resolvedUrls = urls
             resolvingLongVideo = false
         }
     }
@@ -501,7 +587,10 @@ fun GoonedReelCell(
                     isBuffering = playbackState == Player.STATE_BUFFERING
                     if (playbackState == Player.STATE_READY) playbackFailed = false
                     if (playbackState == Player.STATE_ENDED) {
-                        UserStore.shared.recordLoopSignal(gif)
+                        // A1: Only fire loop signal on STATE_ENDED when REPEAT_MODE_OFF (auto-scroll), never double-firing with AUTO_TRANSITION
+                        if (exoPlayer.repeatMode == Player.REPEAT_MODE_OFF && !autoScrollState.value) {
+                            UserStore.shared.recordLoopSignal(gif)
+                        }
                         if (isActive && autoScrollState.value && playToEndState.value) {
                             onAutoScrollNextState.value()
                         }
@@ -509,7 +598,7 @@ fun GoonedReelCell(
                 }
 
                 override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) {
+                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) {
                         UserStore.shared.recordLoopSignal(gif)
                     }
                 }
@@ -735,8 +824,11 @@ fun GoonedReelCell(
                 }
             }
         } else if (isShowingImage) {
+            val origHd = if (loadOriginalHd) MediaMetaRegistry.originalFileUrl(gif.id) else null
+            val imageUrls = currentAlbumItem?.let { listOf(it.url) }
+                ?: if (!origHd.isNullOrEmpty()) (listOf(origHd) + gif.imageFallbackURLs).distinct() else gif.imageFallbackURLs
             TallOrNormalImage(
-                urls = currentAlbumItem?.let { listOf(it.url) } ?: gif.imageFallbackURLs,
+                urls = imageUrls,
                 fill = effectiveFill,
                 knownAspect = gif.knownAspect
             )
@@ -1098,13 +1190,20 @@ fun GoonedReelCell(
                                 IconButton(
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val willFollow = !isFollowed
                                         when {
                                             gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, gif.author ?: it, null) }
                                             gif.isXPost -> gif.author?.let { UserStore.shared.toggleFollowXUser(it) }
                                             gif.isIGPost -> gif.author?.let { UserStore.shared.toggleFollowIGUser(it) }
+                                            gif.isRule34Post -> {
+                                                val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
+                                                if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
+                                            }
                                             !gif.subreddit.isNullOrEmpty() -> UserStore.shared.toggleFollowSubreddit(gif.subreddit!!)
                                             else -> gif.author?.let { UserStore.shared.toggleFollowUser(it) }
                                         }
+                                        // A1: Wire Follow (+6.0) / Unfollow (-4.0) into algorithm
+                                        UserStore.shared.recordFollowSignal(gif, willFollow)
                                     },
                                     modifier = Modifier.size(34.dp).liquidGlassCircle(tinted, active = isFollowed)
                                 ) {
@@ -1168,7 +1267,12 @@ fun GoonedReelCell(
                         }
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             IconButton(
-                                onClick = { UserStore.shared.updateSettings { it.copy(muted = !it.muted) } },
+                                onClick = {
+                                    val wasMuted = userData.settings.muted
+                                    UserStore.shared.updateSettings { it.copy(muted = !it.muted) }
+                                    // A1: Wire Unmute (+1.5) into algorithm
+                                    if (wasMuted) UserStore.shared.recordUnmuteSignal(gif)
+                                },
                                 modifier = Modifier.size(38.dp).liquidGlassCircle(tinted)
                             ) {
                                 Icon(
@@ -1317,12 +1421,15 @@ fun GoonedReelCell(
         PostMoreSheet(
             gif = gif,
             activeDownloadGif = activeDownloadGif,
+            isOriginalHdLoaded = loadOriginalHd,
+            onLoadOriginalHd = { loadOriginalHd = true; showMoreSheet = false },
             onSelectRule34Tag = { tag -> showMoreSheet = false; onSelectRule34Tag(tag) },
             onSelectSubreddit = { s -> showMoreSheet = false; onSelectSubreddit(s) },
             onSelectUser = { u -> showMoreSheet = false; onSelectUser(u) },
             onSelectXUser = { u -> showMoreSheet = false; onSelectXUser(u) },
             onSelectIGUser = { u -> showMoreSheet = false; onSelectIGUser(u) },
             onSelectOFCreator = { id, h -> showMoreSheet = false; onSelectOFCreator(id, h) },
+            onMoreLikeThis = { showMoreSheet = false; onMoreLikeThis() },
             onDislike = { showMoreSheet = false; onDislike() },
             onShare = { showMoreSheet = false; onShare() },
             onDismiss = { showMoreSheet = false }
@@ -1609,12 +1716,15 @@ fun FeedStateView(
 fun PostMoreSheet(
     gif: Gif,
     activeDownloadGif: Gif = gif,
+    isOriginalHdLoaded: Boolean = false,
+    onLoadOriginalHd: () -> Unit = {},
     onSelectRule34Tag: (String) -> Unit,
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
     onSelectIGUser: (String) -> Unit,
     onSelectOFCreator: (String, String) -> Unit,
+    onMoreLikeThis: () -> Unit = {},
     onDislike: () -> Unit = {},
     onShare: () -> Unit,
     onDismiss: () -> Unit
@@ -1622,10 +1732,23 @@ fun PostMoreSheet(
     val ctx = LocalContext.current
     val settings by UserStore.shared.data.collectAsState()
     val tinted = settings.settings.tintedGlass
+    // R8: Store & display ALL post tags (not just first 8 truncated into title)
     val r34Tags = remember(gif.id) {
         if (!gif.isRule34Post) emptyList()
-        else (gif.title ?: "").split(" ").map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
+        else {
+            val full = MediaMetaRegistry.fullTags(gif.id)
+            if (full.isNotEmpty()) full
+            else (gif.title ?: "").split(" ").map { it.removePrefix("#").trim() }.filter { it.isNotEmpty() }
+        }
     }
+    var selectedTagAction by remember(gif.id) { mutableStateOf<String?>(null) }
+    var showTasteInspector by remember(gif.id) { mutableStateOf(false) }
+    val tasteInfo = remember(gif.id, settings.algorithm.boostedTags, settings.algorithm.blockedTags) {
+        SmartTasteEngine.shared.explainPost(gif, UserStore.shared.categories.value)
+    }
+    val originalFileUrl = remember(gif.id) { MediaMetaRegistry.originalFileUrl(gif.id) }
+    val externalSourceUrl = remember(gif.id) { MediaMetaRegistry.originalSourceUrl(gif.id) }
+    val qualityBadge = remember(gif.id) { MediaMetaRegistry.qualityBadge(gif.id) }
     val downloaded = OfflineManager.isDownloaded(activeDownloadGif)
     val localFile = remember(activeDownloadGif.id, downloaded) {
         OfflineManager.localMediaURL(activeDownloadGif.id)?.removePrefix("file://")?.let { File(it) }?.takeIf { it.exists() }
@@ -1645,7 +1768,7 @@ fun PostMoreSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.76f)
+                    .fillMaxHeight(0.82f)
                     .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
                     .background(if (tinted) Color(0xFF1F0812) else Color(0xFF12080E))
                     .border(1.dp, Color.White.copy(0.14f), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
@@ -1655,7 +1778,7 @@ fun PostMoreSheet(
             ) {
                 Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Post Info & Offline", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("Post Info & Taste", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White) }
             }
@@ -1664,12 +1787,137 @@ fun PostMoreSheet(
                 Text(t, color = Color.White.copy(0.9f), fontSize = 13.5.sp)
             }
 
-            // Author Card + Follow Toggle
+            // R8: Rich Post Metadata Bar (resolution, file type, score, source domain, external link)
+            val metaChips = buildList {
+                if ((gif.width ?: 0) > 0 && (gif.height ?: 0) > 0) add("${gif.width}×${gif.height}")
+                if (!qualityBadge.isNullOrEmpty()) add(qualityBadge)
+                else add(if (gif.isImage) "IMG" else "VIDEO")
+                gif.upvotes?.takeIf { it > 0 }?.let { add("★ ${Gif.shortCount(it)}") }
+                gif.duration?.takeIf { it > 1.0 }?.let { add(formatTime(it)) }
+                gif.subreddit?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+            if (metaChips.isNotEmpty()) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    metaChips.forEach { chip ->
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(0.10f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(chip, color = Theme.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+
+            // R4: Load Original Uncompressed HD option for Rule34 images
+            if (gif.isRule34Post && gif.isImage && !originalFileUrl.isNullOrEmpty() && originalFileUrl != gif.mediaUrl && !isOriginalHdLoaded) {
+                OutlinedButton(
+                    onClick = onLoadOriginalHd,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.Hd, contentDescription = null, tint = Color(0xFF9EE493), modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Load Original Uncompressed HD", color = Color(0xFF9EE493), fontWeight = FontWeight.Bold)
+                }
+            }
+
+            // R8: External Original Source Link (Pixiv / Twitter / Patreon)
+            if (!externalSourceUrl.isNullOrEmpty()) {
+                OutlinedButton(
+                    onClick = {
+                        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(externalSourceUrl))) }
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.OpenInNew, contentDescription = null, tint = Theme.accentBright, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Open Original Source", color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            // U2: "Why am I seeing this?" Compact Taste Inspector
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassCard(16.dp, tinted)
+                    .clickable { showTasteInspector = !showTasteInspector }
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Theme.accentBright, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Why am I seeing this?", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, modifier = Modifier.weight(1f))
+                    Text(String.format("Score %.1f", tasteInfo.totalScore), color = Theme.accentBright, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Icon(
+                        if (showTasteInspector) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = Theme.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                if (showTasteInspector) {
+                    Text(
+                        "Source: ${tasteInfo.platform.label} (×${String.format("%.2f", tasteInfo.sourceWeight)}) · Creator affinity: ${String.format("%+.1f", tasteInfo.creatorAffinity)}" +
+                            if (tasteInfo.visualScore != 0.0) " · Visual: ${String.format("%+.1f", tasteInfo.visualScore)}" else "",
+                        color = Theme.textSecondary,
+                        fontSize = 11.5.sp
+                    )
+                    if (tasteInfo.matchedTags.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            tasteInfo.matchedTags.forEach { (tag, weight) ->
+                                val isPinned = tag in settings.algorithm.boostedTags
+                                val isBlocked = tag in settings.algorithm.blockedTags
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (isPinned) Theme.accent.copy(0.45f) else if (isBlocked) Color(0xFFB91C1C).copy(0.55f) else Color.White.copy(0.12f))
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text("#$tag ${String.format("%+.1f", weight)}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "+",
+                                        color = Color(0xFF8BE280),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable { UserStore.shared.addBoostedTags(tag) }.padding(horizontal = 3.dp)
+                                    )
+                                    Text(
+                                        "−",
+                                        color = Color(0xFFFFB74D),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable { SmartTasteEngine.shared.lessTag(tag) }.padding(horizontal = 3.dp)
+                                    )
+                                    Text(
+                                        "×",
+                                        color = Color(0xFFFF6B6B),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 12.sp,
+                                        modifier = Modifier.clickable { UserStore.shared.addBlockedTags(tag) }.padding(horizontal = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        Text("General discovery / exploration slot.", color = Theme.textMuted, fontSize = 11.5.sp)
+                    }
+                }
+            }
+
+            // Author / Uploader Card + Follow Toggle (R8: Fix Uploader vs Artist — don't follow R34 uploader as Reddit user!)
             gif.author?.takeIf { it.isNotBlank() }?.let { u ->
                 val isFollowed = when {
                     gif.isOnlyFansPost -> UserStore.shared.isFollowingOFCreator(gif.onlyFansCreatorId, u)
                     gif.isXPost -> UserStore.shared.isFollowingXUser(u)
                     gif.isIGPost -> UserStore.shared.isFollowingIGUser(u)
+                    gif.isRule34Post -> false
                     else -> UserStore.shared.isFollowingUser(u)
                 }
                 Row(
@@ -1682,7 +1930,7 @@ fun PostMoreSheet(
                                 gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: u).let { onSelectOFCreator(it, u) }
                                 gif.isXPost -> onSelectXUser(u)
                                 gif.isIGPost -> onSelectIGUser(u)
-                                gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true)) "user:$u" else "")
+                                gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true) && !u.equals("rule34video.com", true)) "user:$u" else "")
                                 !gif.isLongVideoPost -> onSelectUser(u)
                                 else -> {}
                             }
@@ -1690,23 +1938,36 @@ fun PostMoreSheet(
                         .padding(14.dp)
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(if (gif.isRule34Post) "Artist @$u" else "@$u", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.5.sp)
-                        Text("Tap to open profile", color = Theme.textSecondary, fontSize = 11.5.sp)
+                        Text(
+                            if (gif.isRule34Post) "Uploader: $u" else "@$u",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.5.sp
+                        )
+                        Text(
+                            if (gif.isRule34Post) "Tap to browse uploads (not artist tag)" else "Tap to open profile",
+                            color = Theme.textSecondary,
+                            fontSize = 11.5.sp
+                        )
                     }
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = isFollowed)
-                            .clickable {
-                                when {
-                                    gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: u).let { UserStore.shared.toggleFollowOFCreator(it, u, null) }
-                                    gif.isXPost -> UserStore.shared.toggleFollowXUser(u)
-                                    gif.isIGPost -> UserStore.shared.toggleFollowIGUser(u)
-                                    else -> UserStore.shared.toggleFollowUser(u)
+                    if (!gif.isRule34Post && !gif.isLongVideoPost) {
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = isFollowed)
+                                .clickable {
+                                    val willFollow = !isFollowed
+                                    when {
+                                        gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: u).let { UserStore.shared.toggleFollowOFCreator(it, u, null) }
+                                        gif.isXPost -> UserStore.shared.toggleFollowXUser(u)
+                                        gif.isIGPost -> UserStore.shared.toggleFollowIGUser(u)
+                                        else -> UserStore.shared.toggleFollowUser(u)
+                                    }
+                                    UserStore.shared.recordFollowSignal(gif, willFollow)
                                 }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text(if (isFollowed) "Following" else "Follow", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(if (isFollowed) "Following" else "Follow", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }
@@ -1729,7 +1990,11 @@ fun PostMoreSheet(
                     Box(
                         modifier = Modifier
                             .liquidGlassCapsule(tinted, active = joined)
-                            .clickable { UserStore.shared.toggleFollowSubreddit(sub) }
+                            .clickable {
+                                val willFollow = !joined
+                                UserStore.shared.toggleFollowSubreddit(sub)
+                                UserStore.shared.recordFollowSignal(gif, willFollow)
+                            }
                             .padding(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Text(if (joined) "Joined" else "Join", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -1766,28 +2031,65 @@ fun PostMoreSheet(
                 }
             }
 
+            // R8: ALL Rule34 tags with 1-tap +Include / -Exclude / Search / Bookmark
             if (r34Tags.isNotEmpty()) {
-                Text("RULE34 TAGS", color = Theme.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("ALL RULE34 TAGS (${r34Tags.size})", color = Color(0xFF9EE493), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                selectedTagAction?.let { activeTag ->
+                    val isSaved = UserStore.shared.isSavedRule34Tag(activeTag)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .liquidGlassCard(12.dp, tinted)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Text("#$activeTag", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text("Search", color = Color(0xFF9EE493), fontWeight = FontWeight.Bold, fontSize = 11.5.sp, modifier = Modifier.clickable { onSelectRule34Tag(activeTag) }.padding(horizontal = 4.dp))
+                        Text("+Boost", color = Color(0xFF60A5FA), fontWeight = FontWeight.Bold, fontSize = 11.5.sp, modifier = Modifier.clickable { UserStore.shared.addBoostedTags(activeTag); selectedTagAction = null }.padding(horizontal = 4.dp))
+                        Text("-Hide", color = Color(0xFFFF6B6B), fontWeight = FontWeight.Bold, fontSize = 11.5.sp, modifier = Modifier.clickable { UserStore.shared.addBlockedTags(activeTag); selectedTagAction = null }.padding(horizontal = 4.dp))
+                        Text(if (isSaved) "★" else "☆", color = Color(0xFFFACC15), fontSize = 15.sp, modifier = Modifier.clickable { UserStore.shared.toggleSavedRule34Tag(activeTag) }.padding(horizontal = 4.dp))
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (t in r34Tags) {
+                        val isSelected = selectedTagAction == t
                         Box(
                             modifier = Modifier
-                                .liquidGlassCapsule(tinted = tinted)
-                                .clickable { onSelectRule34Tag(t) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .liquidGlassCapsule(tinted = tinted, active = isSelected)
+                                .clickable { selectedTagAction = if (isSelected) null else t }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text("#$t", color = Color.White, fontSize = 12.sp)
+                            Text("#$t", color = Color.White, fontSize = 11.5.sp)
                         }
                     }
                 }
             }
 
-            Button(onClick = onShare, colors = ButtonDefaults.buttonColors(containerColor = Theme.accent), shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                Text("Share Encrypted Drop", fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Button(
+                    onClick = onMoreLikeThis,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.ThumbUp, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("More Like This", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                }
+                Button(
+                    onClick = onShare,
+                    colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Share Drop", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
+                }
             }
 
             OutlinedButton(
                 onClick = {
+                    UserStore.shared.recordShareSignal(gif)
                     val send = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, gif.webURL)
@@ -1807,8 +2109,111 @@ fun PostMoreSheet(
             ) {
                 Icon(Icons.Default.ThumbDown, contentDescription = null, tint = Color(0xFFFF6B6B), modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Not Interested · Show Less Like This", color = Color(0xFFFF6B6B), fontWeight = FontWeight.Bold)
+                Text("Not Interested · Feedback Options", color = Color(0xFFFF6B6B), fontWeight = FontWeight.Bold)
             }
+                }
+            }
+        }
+    }
+}
+
+// U1: In-feed Granular "More Like This" & "Not Interested" Sheet
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun GranularFeedbackSheet(
+    gif: Gif,
+    tinted: Boolean,
+    onMoreLikeThis: () -> Unit,
+    onLessTag: (String) -> Unit,
+    onHideCreator: () -> Unit,
+    onFullDislike: () -> Unit,
+    onJustSkip: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val tags = remember(gif.id) {
+        SmartTasteEngine.extractDirectTagsOnly(gif, UserStore.shared.categories.value).take(6)
+    }
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = onDismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.62f))
+                .clickable(onClick = onDismiss),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                    .background(if (tinted) Color(0xFF1F0812) else Color(0xFF12080E))
+                    .border(1.dp, Color.White.copy(0.14f), RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                    .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {}
+                    .navigationBarsPadding()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Tune This Clip", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White) }
+                }
+
+                Button(
+                    onClick = onMoreLikeThis,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.ThumbUp, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("More Like This (Boost Tags & Vibe)", fontWeight = FontWeight.Bold)
+                }
+
+                if (tags.isNotEmpty()) {
+                    Text("SHOW LESS OF A TAG", color = Theme.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        tags.forEach { t ->
+                            Box(
+                                modifier = Modifier
+                                    .liquidGlassCapsule(tinted)
+                                    .clickable { onLessTag(t) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text("Less #$t", color = Color(0xFFFFB74D), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                if (!gif.author.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = onHideCreator,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.PersonOff, contentDescription = null, tint = Color(0xFFFFB74D), modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Hide Creator @${gif.author}", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onFullDislike,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.ThumbDown, contentDescription = null, tint = Color(0xFFFF6B6B), modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Not Interested (Hide Clip & Downrank)", color = Color(0xFFFF6B6B), fontWeight = FontWeight.Bold)
+                }
+
+                TextButton(
+                    onClick = onJustSkip,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Just Skip This Clip", color = Theme.textSecondary, fontWeight = FontWeight.SemiBold)
                 }
             }
         }

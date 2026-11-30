@@ -22,6 +22,7 @@ enum FeedSource: Hashable {
     case redditSaved
     case redditUpvoted
     case rule34(String) // "" for general Rule34.xxx feed, or tag name
+    case rule34Sub(Rule34SubChannel, String) // R3: Rule34 sub-channel (All / Videos / Animated / Images / Saved) + optional tag query
     case ofForYou
     case ofTrending
     case ofLatest
@@ -65,6 +66,10 @@ enum FeedSource: Hashable {
                 return extra.isEmpty ? "R34 @\(artist)" : "@\(artist) · \(extra)"
             }
             return "R34: \(trimmed)"
+        case .rule34Sub(let sub, let tag):
+            let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return "R34 \(sub.title): \(trimmed)" }
+            return sub == .all ? "Rule34" : "R34 \(sub.title)"
         case .ofForYou: return "OF For You"
         case .ofTrending: return "OF Trending"
         case .ofLatest: return "OF Latest"
@@ -108,8 +113,12 @@ enum FeedSource: Hashable {
     }
 
     var isRule34Feed: Bool {
-        if case .rule34 = self { return true }
-        return false
+        switch self {
+        case .rule34, .rule34Sub:
+            return true
+        default:
+            return false
+        }
     }
 
     var isOFFeed: Bool {
@@ -158,6 +167,7 @@ enum FeedSource: Hashable {
         case .redditSaved: return ("redditsaved", "redditsaved")
         case .redditUpvoted: return ("redditupvoted", "redditupvoted")
         case .rule34(let tag): return ("rule34", tag.isEmpty ? "all" : tag)
+        case .rule34Sub(let sub, let tag): return ("rule34_\(sub.rawValue)", tag.isEmpty ? sub.rawValue : tag)
         case .ofForYou: return ("offoryou", "offoryou")
         case .ofTrending: return ("oftrending", "oftrending")
         case .ofLatest: return ("oflatest", "oflatest")
@@ -208,6 +218,8 @@ final class FeedModel: ObservableObject {
     private var igMixAfterCursor: String? = nil
     private var ofMixAfterCursor: String? = nil
     private var redditMixAfterCursor: String? = nil
+    private var r34MixAfterCursor: String? = nil
+    private var longMixAfterCursor: String? = nil
     private var ofMixOffset: Int = 0
     private var hasMore = true
     private var ids = Set<String>()
@@ -218,6 +230,8 @@ final class FeedModel: ObservableObject {
     private var lastAppearedIndex = 0
     private var followingRoundRobin = 0
     private var followingCursors: [String: String] = [:]
+    private var tasteCursors: [String: String] = [:]
+    private var visualObserver: NSObjectProtocol?
 
     init(source: FeedSource = .forYou, items: [Gif] = []) {
         self.source = source
@@ -226,6 +240,17 @@ final class FeedModel: ObservableObject {
         self.mediaKeys = Set(self.items.map(\.canonicalDedupeKey))
         self.seenSimKeys = Set(self.items.compactMap(\.contentSimilarityKey))
         if case .list = source { hasMore = false }
+
+        // A5: Asynchronously re-rank unviewed queue tail when visual similarity scores finish computing
+        visualObserver = NotificationCenter.default.addObserver(
+            forName: SmartTasteEngine.visualScoresUpdatedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.rerankUnviewedTail()
+            }
+        }
 
         if items.isEmpty && !source.isList {
             let key = "\(source.swipeKey.kind):\(source.swipeKey.name.lowercased()):\(FeedSort.hot.rawValue)"
@@ -250,6 +275,25 @@ final class FeedModel: ObservableObject {
         }
     }
 
+    deinit {
+        if let obs = visualObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    /// A5 / U3: Re-ranks unviewed tail (`index > currentIndex + 1`) cleanly without interrupting playback.
+    func rerankUnviewedTail() {
+        guard !source.isList, !isProfileOrSavedSource else { return }
+        let startIdx = min(items.count, lastAppearedIndex + 2)
+        guard items.count - startIdx >= 4 else { return }
+        let head = Array(items.prefix(startIdx))
+        let tail = Array(items.suffix(from: startIdx))
+        let store = UserStore.shared
+        let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) }
+        let reranked = store.rankWithAlgorithm(filteredTail, triggerVisualPrecompute: false)
+        items = head + reranked
+    }
+
     var currentAfterCursor: String? { afterCursor }
 
     var canLoadMore: Bool {
@@ -260,6 +304,14 @@ final class FeedModel: ObservableObject {
     private var isInfiniteSource: Bool {
         if case .list = source { return false }
         if isProfileOrSavedSource { return false }
+        // R5: Never spin endlessly on specific Rule34 tag searches or empty Saved Tags
+        if case .rule34(let tag) = source, !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        if case .rule34Sub(let sub, let tag) = source {
+            if !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+            if sub == .savedTags { return false }
+        }
         return true
     }
 
@@ -342,6 +394,7 @@ final class FeedModel: ObservableObject {
         lastAppearedIndex = 0
         followingRoundRobin = 0
         followingCursors = [:]
+        tasteCursors = [:]
         if !initialItems.isEmpty {
             items = initialItems
             ids = Set(initialItems.map(\.id))
@@ -353,6 +406,8 @@ final class FeedModel: ObservableObject {
             igMixAfterCursor = nil
             ofMixAfterCursor = nil
             redditMixAfterCursor = nil
+            r34MixAfterCursor = nil
+            longMixAfterCursor = nil
             ofMixOffset = 0
             errorText = nil
         } else {
@@ -430,6 +485,7 @@ final class FeedModel: ObservableObject {
         lastAppearedIndex = 0
         followingRoundRobin = 0
         followingCursors = [:]
+        tasteCursors = [:]
         if isProfileOrSavedSource {
             afterCursor = nil
         } else if rotateCursor {
@@ -445,6 +501,8 @@ final class FeedModel: ObservableObject {
         igMixAfterCursor = nil
         ofMixAfterCursor = nil
         redditMixAfterCursor = nil
+        r34MixAfterCursor = nil
+        longMixAfterCursor = nil
         ofMixOffset = 0
         hasMore = true
         errorText = nil
@@ -545,6 +603,8 @@ final class FeedModel: ObservableObject {
                     return true
                 case .rule34(let tag):
                     return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .rule34Sub(_, let tag):
+                    return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 default:
                     return false
                 }
@@ -564,7 +624,7 @@ final class FeedModel: ObservableObject {
 
                 let isDiscoverySource: Bool = {
                     switch source {
-                    case .forYou, .redditHome, .xForYou, .igReels, .category, .rule34, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                    case .forYou, .redditHome, .xForYou, .igReels, .category, .rule34, .rule34Sub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
                         return true
                     default:
                         return false
@@ -582,7 +642,7 @@ final class FeedModel: ObservableObject {
                     if isInfiniteSource {
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...12) * 25)
-                        } else if case .rule34 = source {
+                        } else if source.isRule34Feed {
                             let nextP = (Int(afterCursor ?? "0") ?? 0) + 1
                             afterCursor = "\(nextP)"
                         } else if case .longVideos = source {
@@ -616,10 +676,10 @@ final class FeedModel: ObservableObject {
 
                 switch source {
                 case .forYou:
-                    // fetchBalancedForYou already ranks per-bucket before DRR interleaving; preserve DRR balance!
+                    // fetchBalancedForYou already ranks per-bucket + diversity re-ranks; preserve balance!
                     SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(batchUnseen, categories: store.categories)
                     SmartTasteEngine.shared.precomputeVisualSimilarity(for: batchUnseen)
-                case .redditHome, .xForYou, .igReels, .category, .rule34, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                case .redditHome, .xForYou, .igReels, .category, .rule34, .rule34Sub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
                     batchUnseen = store.rankWithAlgorithm(batchUnseen)
                 default:
                     break
@@ -640,7 +700,7 @@ final class FeedModel: ObservableObject {
                     if isInfiniteSource {
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...16) * 25)
-                        } else if case .rule34 = source {
+                        } else if source.isRule34Feed {
                             let nextP = (Int(afterCursor ?? "0") ?? 0) + 1
                             afterCursor = "\(nextP)"
                         } else if case .longVideos = source {
@@ -867,6 +927,14 @@ final class FeedModel: ObservableObject {
                 after: cursor,
                 credentials: store.data.r34Credentials
             )
+        case .rule34Sub(let subChannel, let tag):
+            return await Rule34API.shared.fetchSubChannel(
+                subChannel: subChannel,
+                tag: tag.isEmpty ? nil : tag,
+                sort: sort.rawValue,
+                after: cursor,
+                credentials: store.data.r34Credentials
+            )
         case .ofForYou:
             var seeds: [String] = []
             for ofc in store.data.followedOFCreators {
@@ -931,37 +999,54 @@ final class FeedModel: ObservableObject {
         self.ofMixOffset += 1
 
         let curPR = self.redditMixAfterCursor
+        let tagPickForHome: String? = !activeTasteTags.isEmpty
+            ? activeTasteTags[rot % activeTasteTags.count].replacingOccurrences(of: "_", with: "")
+            : nil
+        let subPickForHome: String? = !topSubs.isEmpty ? topSubs[rot % topSubs.count] : nil
+        let catCursor = tagPickForHome.flatMap { tasteCursors["cat:\($0)"] }
+        let tagSubCursor = tagPickForHome.flatMap { tasteCursors["tsub:\($0)"] }
+        let subCursor = subPickForHome.flatMap { tasteCursors["sub:\($0)"] }
+
         async let personalTask: GoonedFeedResponse? = store.data.redditSession.isConnected
             ? (try? await RedditPersonalAPI.shared.homeFeed(after: curPR))
             : nil
         async let generalNsfwTask: GoonedFeedResponse? = try? await api.forYou(sort: self.sort.rawValue, after: cursor, limit: 24)
-        async let tasteTask: [Gif] = {
+        async let tasteTask: (posts: [Gif], nextCat: String?, nextTagSub: String?, nextSub: String?) = {
             var batch: [Gif] = []
-            if !activeTasteTags.isEmpty {
-                let pinned = algo.boostedTags.filter { !MediaMetaRegistry.isStopTag($0) }
-                let pool = !pinned.isEmpty ? pinned : activeTasteTags
-                let pick = pool[rot % pool.count].replacingOccurrences(of: "_", with: "")
-                if let cat = try? await api.category(pick, sort: self.sort.rawValue, after: nil, limit: 16), !cat.posts.isEmpty {
+            var outCat: String? = nil
+            var outTagSub: String? = nil
+            var outSub: String? = nil
+            if let pick = tagPickForHome {
+                if let cat = try? await api.category(pick, sort: self.sort.rawValue, after: catCursor, limit: 16), !cat.posts.isEmpty {
                     batch.append(contentsOf: cat.posts)
-                } else if let sub = try? await api.subreddit(pick, sort: self.sort.rawValue, after: nil, limit: 16) {
+                    outCat = cat.after
+                } else if let sub = try? await api.subreddit(pick, sort: self.sort.rawValue, after: tagSubCursor, limit: 16) {
                     batch.append(contentsOf: sub.posts)
+                    outTagSub = sub.after
                 }
             }
-            if !topSubs.isEmpty {
-                let subPick = topSubs[rot % topSubs.count]
-                if let subResp = try? await api.subreddit(subPick, sort: self.sort.rawValue, after: nil, limit: 14) {
+            if let subPick = subPickForHome {
+                if let subResp = try? await api.subreddit(subPick, sort: self.sort.rawValue, after: subCursor, limit: 14) {
                     batch.append(contentsOf: subResp.posts)
+                    outSub = subResp.after
                 }
             }
-            return batch
+            return (batch, outCat, outTagSub, outSub)
         }()
 
-        let (pResp, gResp, tPosts) = await (personalTask, generalNsfwTask, tasteTask)
+        let (pResp, gResp, tRes) = await (personalTask, generalNsfwTask, tasteTask)
         if let pa = pResp?.after { self.redditMixAfterCursor = pa }
+        if let pick = tagPickForHome {
+            if let c = tRes.nextCat { tasteCursors["cat:\(pick)"] = c }
+            if let ts = tRes.nextTagSub { tasteCursors["tsub:\(pick)"] = ts }
+        }
+        if let subPick = subPickForHome, let s = tRes.nextSub {
+            tasteCursors["sub:\(subPick)"] = s
+        }
 
         var combined: [Gif] = []
         var seen = Set<String>()
-        let buckets = [pResp?.posts ?? [], tPosts, gResp?.posts ?? []]
+        let buckets = [pResp?.posts ?? [], tRes.posts, gResp?.posts ?? []]
         let maxLen = buckets.map(\.count).max() ?? 0
         for i in 0..<maxLen {
             for b in buckets where i < b.count {
@@ -988,11 +1073,15 @@ final class FeedModel: ObservableObject {
         let wantOF = settings.includeOnlyFans
         let wantX = settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou
         let wantIG = settings.includeInstagram && store.data.igSession.isConnected && store.data.igSession.mixIntoForYou
+        let wantRule34 = settings.includeRule34
+        let wantLong = settings.includeLongVideos
         let wantPersonalReddit = store.data.redditSession.isConnected && store.data.redditSession.mixIntoForYou
 
         let curX = self.xMixAfterCursor
         let curIG = self.igMixAfterCursor
         let curOFCursor = self.ofMixAfterCursor
+        let curR34Cursor = self.r34MixAfterCursor
+        let curLongCursor = self.longMixAfterCursor
         let curOF = self.ofMixOffset
 
         let algo = store.data.algorithm
@@ -1011,31 +1100,42 @@ final class FeedModel: ObservableObject {
             ofSeeds.append(s)
         }
 
+        // A4: Per-tag / per-sub pagination cursors so Reddit Taste never repeats Page 1
+        let tagPickForYou: String? = !activeTasteTags.isEmpty
+            ? activeTasteTags[curOF % activeTasteTags.count].replacingOccurrences(of: "_", with: "")
+            : nil
+        let subPickForYou: String? = !topLearnedSubs.isEmpty ? topLearnedSubs[curOF % topLearnedSubs.count] : nil
+        let fyCatCursor = tagPickForYou.flatMap { tasteCursors["fycat:\($0)"] }
+        let fyTagSubCursor = tagPickForYou.flatMap { tasteCursors["fytsub:\($0)"] }
+        let fySubCursor = subPickForYou.flatMap { tasteCursors["fysub:\($0)"] }
+        let r34Creds = store.data.r34Credentials
+
         async let redditTask: GoonedFeedResponse? = wantReddit
             ? (try? await api.forYou(sort: sort.rawValue, after: cursor, limit: 20))
             : nil
-        async let redditTasteTask: [Gif] = {
-            guard wantReddit else { return [] }
+        async let redditTasteTask: (posts: [Gif], nextCat: String?, nextTagSub: String?, nextSub: String?) = {
+            guard wantReddit else { return ([], nil, nil, nil) }
             var tasteBatch: [Gif] = []
-            if !activeTasteTags.isEmpty {
-                let pinned = algo.boostedTags.filter { !MediaMetaRegistry.isStopTag($0) }
-                let pool = !pinned.isEmpty ? pinned : activeTasteTags
-                let tagPick = pool[curOF % pool.count]
-                    .replacingOccurrences(of: "_", with: "")
-                if let catResp = try? await api.category(tagPick, sort: self.sort.rawValue, after: nil, limit: 14),
+            var outCat: String? = nil
+            var outTagSub: String? = nil
+            var outSub: String? = nil
+            if let tagPick = tagPickForYou {
+                if let catResp = try? await api.category(tagPick, sort: self.sort.rawValue, after: fyCatCursor, limit: 14),
                    !catResp.posts.isEmpty {
                     tasteBatch.append(contentsOf: catResp.posts)
-                } else if let subResp = try? await api.subreddit(tagPick, sort: self.sort.rawValue, after: nil, limit: 14) {
+                    outCat = catResp.after
+                } else if let subResp = try? await api.subreddit(tagPick, sort: self.sort.rawValue, after: fyTagSubCursor, limit: 14) {
                     tasteBatch.append(contentsOf: subResp.posts)
+                    outTagSub = subResp.after
                 }
             }
-            if !topLearnedSubs.isEmpty {
-                let subPick = topLearnedSubs[curOF % topLearnedSubs.count]
-                if let subResp = try? await api.subreddit(subPick, sort: self.sort.rawValue, after: nil, limit: 12) {
+            if let subPick = subPickForYou {
+                if let subResp = try? await api.subreddit(subPick, sort: self.sort.rawValue, after: fySubCursor, limit: 12) {
                     tasteBatch.append(contentsOf: subResp.posts)
+                    outSub = subResp.after
                 }
             }
-            return tasteBatch
+            return (tasteBatch, outCat, outTagSub, outSub)
         }()
         async let ofTask: GoonedFeedResponse? = wantOF
             ? await OnlyFansAPI.shared.forYou(
@@ -1050,31 +1150,48 @@ final class FeedModel: ObservableObject {
         async let igTask: GoonedFeedResponse? = wantIG
             ? await InstagramAPI.reels(after: curIG)
             : nil
+        async let r34Task: GoonedFeedResponse? = wantRule34
+            ? await Rule34API.shared.fetchSubChannel(subChannel: .all, tag: nil, sort: sort.rawValue, after: curR34Cursor, credentials: r34Creds)
+            : nil
+        async let longTask: GoonedFeedResponse? = wantLong
+            ? await LongVideoAPI.shared.fetchFeed(site: .all, sort: sort.rawValue, query: nil, after: curLongCursor)
+            : nil
         let curPRForYou = self.redditMixAfterCursor
         async let personalRedditTask: GoonedFeedResponse? = wantPersonalReddit
             ? (try? await RedditPersonalAPI.shared.homeFeed(after: curPRForYou))
             : nil
 
-        let (rResp, rTastePosts, ofResp, xResp, igResp, prResp) = await (redditTask, redditTasteTask, ofTask, xTask, igTask, personalRedditTask)
+        let (rResp, rTasteRes, ofResp, xResp, igResp, r34Resp, longResp, prResp) = await (
+            redditTask, redditTasteTask, ofTask, xTask, igTask, r34Task, longTask, personalRedditTask
+        )
 
         if let xa = xResp?.after { self.xMixAfterCursor = xa }
         if let ia = igResp?.after { self.igMixAfterCursor = ia }
         if let ofa = ofResp?.after { self.ofMixAfterCursor = ofa }
+        if let r34a = r34Resp?.after { self.r34MixAfterCursor = r34a }
+        if let lga = longResp?.after { self.longMixAfterCursor = lga }
         if let pra = prResp?.after { self.redditMixAfterCursor = pra }
+        if let tagPick = tagPickForYou {
+            if let c = rTasteRes.nextCat { tasteCursors["fycat:\(tagPick)"] = c }
+            if let ts = rTasteRes.nextTagSub { tasteCursors["fytsub:\(tagPick)"] = ts }
+        }
+        if let subPick = subPickForYou, let s = rTasteRes.nextSub {
+            tasteCursors["fysub:\(subPick)"] = s
+        }
         self.ofMixOffset += 1
 
         func prep(_ posts: [Gif]?) -> [Gif] {
             guard let posts else { return [] }
-            let scored = posts
-                .filter { !store.isBlockedByAlgorithm($0) }
-                .map { ($0, store.scorePost($0)) }
-            return scored.sorted { $0.1 > $1.1 }.map(\.0)
+            let filtered = posts.filter { !store.isBlockedByAlgorithm($0) }
+            return store.rankWithAlgorithm(filtered, triggerVisualPrecompute: false)
         }
 
-        let rPosts = prep((rTastePosts + (rResp?.posts ?? [])))
+        let rPosts = prep((rTasteRes.posts + (rResp?.posts ?? [])))
         let ofPosts = prep(ofResp?.posts)
         let xPosts = prep(xResp?.posts)
         let igPosts = prep(igResp?.posts)
+        let r34Posts = prep(r34Resp?.posts)
+        let longPosts = prep(longResp?.posts)
         let prPosts = prep(prResp?.posts)
 
         var rawActive: [(key: String, weight: Double, posts: [Gif])] = []
@@ -1082,6 +1199,8 @@ final class FeedModel: ObservableObject {
         if !ofPosts.isEmpty { rawActive.append(("onlyfans", max(0.20, rawWeights["onlyfans"] ?? 1.0), ofPosts)) }
         if !xPosts.isEmpty { rawActive.append(("x", max(0.20, rawWeights["x"] ?? 1.0), xPosts)) }
         if !igPosts.isEmpty { rawActive.append(("instagram", max(0.15, rawWeights["instagram"] ?? 0.65), igPosts)) }
+        if !r34Posts.isEmpty { rawActive.append(("rule34", max(0.20, rawWeights["rule34"] ?? 0.9), r34Posts)) }
+        if !longPosts.isEmpty { rawActive.append(("long", max(0.20, rawWeights["long"] ?? 0.9), longPosts)) }
         if !prPosts.isEmpty { rawActive.append(("reddit_personal", 0.55, prPosts)) }
 
         let totalW = max(0.1, rawActive.reduce(0.0) { $0 + $1.weight })
@@ -1114,8 +1233,10 @@ final class FeedModel: ObservableObject {
             }
         }
 
+        // A2: Enforce sliding-window diversity across the final blended batch
+        let diversified = store.applyDiversityReranker(mixed)
         let nextCursor = rResp?.after ?? GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
-        return GoonedFeedResponse(posts: mixed, after: nextCursor)
+        return GoonedFeedResponse(posts: diversified, after: nextCursor)
     }
 
     // MARK: - Unified Multi-Platform Search
@@ -1150,7 +1271,8 @@ final class FeedModel: ObservableObject {
         let tokens = clean.lowercased()
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { $0.count >= 2 }
-        let r34Tag = clean.lowercased().replacingOccurrences(of: " ", with: "_")
+        // R6: Keep space-separated multi-tags intact for Rule34 ("overwatch mercy" -> "overwatch mercy", not "overwatch_mercy")
+        let r34Tag = Rule34API.parseTags(clean).joined(separator: " ")
         let pageNum = max(1, Int(cursor ?? "1") ?? 1)
         let xConnected = store.data.xSession.isConnected
         let r34Creds = store.data.r34Credentials

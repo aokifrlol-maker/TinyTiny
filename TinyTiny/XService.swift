@@ -1499,17 +1499,23 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 @MainActor
 enum XAPI {
     private static var tasteRoundRobin: Int = 0
+    private static var tasteSearchCursors: [String: String] = [:]
 
     static func forYou(after: String? = nil) async -> GoonedFeedResponse {
+        if after == nil {
+            tasteSearchCursors.removeAll()
+        }
         let store = UserStore.shared
-        let pinnedTags = store.data.algorithm.boostedTags.filter { !MediaMetaRegistry.isStopTag($0) }
-        let learnedTags = store.topAlgorithmTags.prefix(4).map(\.tag).filter { !MediaMetaRegistry.isStopTag($0) }
-        let activeTags = !pinnedTags.isEmpty ? pinnedTags : learnedTags
+        let activeTags = SmartTasteEngine.shared.activeQueryTags(
+            pinned: store.data.algorithm.boostedTags,
+            blocked: store.data.algorithm.blockedTags,
+            count: 6
+        )
 
         // When user has tags in Edit #Tags & Taste (or learned tags) and Algorithm is on, blend matching X videos directly into X For You!
         if store.data.settings.algorithmEnabled, !activeTags.isEmpty, !XWebEngine.isRateLimitedNow {
-            let pick = activeTags[tasteRoundRobin % activeTags.count]
-                .replacingOccurrences(of: "_", with: " ")
+            let pickKey = activeTags[tasteRoundRobin % activeTags.count]
+            let pick = pickKey.replacingOccurrences(of: "_", with: " ")
             tasteRoundRobin += 1
             let blocked = Set(store.data.algorithm.blockedTags + SmartTasteEngine.shared.state.suppressedTags)
                 .filter { !MediaMetaRegistry.isStopTag($0) }
@@ -1517,6 +1523,7 @@ enum XAPI {
                 .map { "-\($0)" }
                 .joined(separator: " ")
             let q = "nsfw \(pick) \(blocked)".trimmingCharacters(in: .whitespaces)
+            let tagCursor = tasteSearchCursors[pickKey]
 
             // If the Search lane is idle, fetch HomeTimeline (on .home lane) and the user's #Tag search (on .shared lane) in parallel!
             if !XWebEngine.shared.isCurrentlyBusy {
@@ -1532,8 +1539,11 @@ enum XAPI {
                         isRefresh: after == nil
                     )
                 }()
-                async let tagTask = XWebEngine.shared.searchFast(query: q, sort: "Top", after: nil)
+                async let tagTask = XWebEngine.shared.searchFast(query: q, sort: "Top", after: tagCursor)
                 let (h, t) = await (homeTask, tagTask)
+                if let ta = t.after, !ta.isEmpty {
+                    tasteSearchCursors[pickKey] = ta
+                }
                 if !t.posts.isEmpty {
                     var merged: [Gif] = []
                     var seen = Set<String>()

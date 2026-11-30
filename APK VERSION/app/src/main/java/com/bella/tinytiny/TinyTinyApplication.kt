@@ -12,6 +12,8 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import okhttp3.Cache
 import okhttp3.OkHttpClient
 import java.io.File
@@ -67,7 +69,6 @@ class TinyTinyApplication : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         val headerClient = sharedHttpClient.newBuilder()
-            .cache(null)
             .addInterceptor { chain ->
                 val req = chain.request()
                 val urlStr = req.url.toString()
@@ -88,6 +89,18 @@ class TinyTinyApplication : Application(), ImageLoaderFactory {
 
         return ImageLoader.Builder(this)
             .okHttpClient(headerClient)
+            .memoryCache {
+                MemoryCache.Builder(this)
+                    .maxSizePercent(0.22)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(cacheDir, "coil_image_cache"))
+                    .maxSizeBytes(180L * 1024L * 1024L)
+                    .build()
+            }
+            .respectCacheHeaders(false)
             .components {
                 if (Build.VERSION.SDK_INT >= 28) {
                     add(ImageDecoderDecoder.Factory())

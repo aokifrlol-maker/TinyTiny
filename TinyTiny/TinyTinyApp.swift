@@ -126,7 +126,7 @@ struct RootView: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.86), value: app.passcodeChoiceCompleted)
         .animation(.easeInOut(duration: 0.2), value: app.isLocked)
         .task {
-            if license.status.isActivated {
+            if license.status.isActivated && !license.status.isExpiredOrRevoked {
                 await license.verifySilently()
                 app.licenseActivated = license.isValidAccess
             }
@@ -153,7 +153,7 @@ struct RootView: View {
         .onChange(of: phase) { _, p in
             if p == .active {
                 license.startLiveAutoSync()
-                if license.status.isActivated {
+                if license.status.isActivated && !license.status.isExpiredOrRevoked {
                     Task {
                         await license.verifySilently()
                         app.licenseActivated = license.isValidAccess
@@ -345,12 +345,19 @@ struct GoonedMainShell: View {
         let creatorGridSource: FeedSource?
     }
 
+    @ObservedObject private var taste = SmartTasteEngine.shared
     @State private var activeChannel: HomeChannel = .forYou
     @State private var lastXChannel: HomeChannel = .xForYou
     @State private var lastRedditChannel: HomeChannel = .redditHome
     @State private var lastIGChannel: HomeChannel = .igReels
     @State private var lastOFChannel: HomeChannel = .ofForYou
     @State private var lastLongChannel: HomeChannel = .longAll
+    @State private var r34SubChannel: Rule34SubChannel = .all
+    @State private var r34Query: String = ""
+    @State private var r34Sort: String = "hot"
+    @State private var r34GridMode: Bool = false
+    @State private var showR34FilterBar: Bool = false
+    @State private var showColdStartPicker: Bool = false
     @State private var slotPostIDs: [HomeChannel: String] = [:]
     @State private var customBackStack: [CustomBackHistoryItem] = []
     @State private var activeTab: GoonedDockTab = .home
@@ -432,7 +439,7 @@ struct GoonedMainShell: View {
             // 1. Main Full-Screen Feed Scroller (persistent per-channel models + instant horizontal swipe)
             FeedView(
                 model: activeModel,
-                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showIGLoginSheet && !showRedditLoginSheet && !showR34KeySheet && creatorGridSource == nil,
+                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showIGLoginSheet && !showRedditLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
                 currentID: currentPostIDBinding,
                 onOpenCategories: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
@@ -488,10 +495,56 @@ struct GoonedMainShell: View {
             .opacity(activeTab == .home ? 1 : 0)
             .allowsHitTesting(activeTab == .home)
 
+            // R7: Persistent Rule34 Gallery Grid View (opacity-toggled so scroll position is preserved on Back!)
+            if activeChannel == .rule34 && activeTab == .home {
+                Rule34MainGridView(model: r34Model) { tappedPost in
+                    slotPostIDs[.rule34] = tappedPost.id
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        r34GridMode = false
+                    }
+                }
+                .padding(.top, showR34FilterBar ? 235 : 108)
+                .opacity(r34GridMode ? 1 : 0)
+                .allowsHitTesting(r34GridMode)
+            }
+
             // 2. Top Bar on Home (auto-hides alongside bottom dock when controls are collapsed)
             if activeTab == .home && !store.data.settings.controlsCollapsed {
                 VStack(spacing: 8) {
                     homeTopBar
+
+                    // U5: Compact 10-second Cold-Start Taste Picker Banner when user has 0 signals
+                    if activeChannel == .forYou,
+                       store.data.algorithm.totalSignals == 0,
+                       !store.data.algorithm.hasCompletedColdStart,
+                       store.data.algorithm.boostedTags.isEmpty,
+                       !showSettingsModal,
+                       creatorGridSource == nil {
+                        Button {
+                            showColdStartPicker = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(Theme.accentBright)
+                                Text("Personalize in 10s · Pick your favorite niches")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                Spacer()
+                                Text("Tune")
+                                    .font(.caption.bold())
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .liquidGlassCapsule(active: true)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .liquidGlassCard(cornerRadius: 16, tinted: tinted)
+                            .padding(.horizontal, 14)
+                        }
+                        .buttonStyle(ScalePressButtonStyle())
+                    }
                     if activeChannel == .forYou,
                        !showSettingsModal,
                        !showXLoginSheet,
@@ -769,6 +822,14 @@ struct GoonedMainShell: View {
             Rule34KeySheet()
                 .environmentObject(store)
         }
+        .sheet(isPresented: $showColdStartPicker) {
+            ColdStartTastePickerSheet {
+                forYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.forYou])
+            }
+            .environmentObject(store)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .onChange(of: shareService.pendingReceivedPost) { _, post in
             if let post {
                 openSharedPost(post)
@@ -986,10 +1047,19 @@ struct GoonedMainShell: View {
         case .rule34(let tag) where tag.isEmpty:
             customBackStack.removeAll()
             activeChannel = .rule34
-            if forceReload {
+            if r34Model.source != .rule34Sub(r34SubChannel, r34Query) {
+                r34Model.switchSource(.rule34Sub(r34SubChannel, r34Query))
+            } else if forceReload {
                 slotPostIDs[.rule34] = nil
                 Task { await r34Model.refresh(rotateCursor: true) }
             }
+        case .rule34Sub(let sub, let q):
+            customBackStack.removeAll()
+            activeChannel = .rule34
+            r34SubChannel = sub
+            r34Query = q
+            slotPostIDs[.rule34] = nil
+            r34Model.switchSource(.rule34Sub(sub, q))
         case .igReels:
             customBackStack.removeAll()
             activeChannel = .igReels
@@ -1195,7 +1265,11 @@ struct GoonedMainShell: View {
             .padding(.top, 8)
 
             // Secondary sub-feed switcher directly beneath the centered channel
-            if isXChannel {
+            if activeChannel == .forYou {
+                forYouSessionModeBar
+            } else if activeChannel == .rule34 {
+                rule34SubChannelBar
+            } else if isXChannel {
                 subChannelBar([
                     (.xForYou, "For You", .xForYou),
                     (.xFollowing, "Following", .xFollowing),
@@ -1417,6 +1491,106 @@ struct GoonedMainShell: View {
         }
         .buttonStyle(ScalePressButtonStyle())
         .id(id)
+    }
+
+    /// U3: Compact Session Mode / Vibe Switcher Pill in For You header (Incognito pauses learning).
+    private var forYouSessionModeBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                ForEach(TasteSessionMode.allCases) { mode in
+                    let active = taste.sessionMode == mode
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        taste.sessionMode = mode
+                        forYouModel.rerankUnviewedTail()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode.icon)
+                                .font(.system(size: 10, weight: .bold))
+                            Text(mode.shortTitle)
+                                .font(.system(size: 11.5, weight: active ? .bold : .medium))
+                        }
+                        .foregroundStyle(active ? (mode == .incognito ? Color.orange : .white) : .white.opacity(0.62))
+                        .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 5)
+        }
+        .fixedSize(horizontal: true, vertical: true)
+        .liquidGlassCapsule(tinted: tinted)
+    }
+
+    /// R3 / R6 / R7: Rule34 Sub-Channel Switcher (All · Videos · Animated · Images · Saved) + Feed↔Grid & Tag Search toggles.
+    private var rule34SubChannelBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 12) {
+                        ForEach(Rule34SubChannel.allCases) { sub in
+                            let active = r34SubChannel == sub
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                r34SubChannel = sub
+                                slotPostIDs[.rule34] = nil
+                                r34Model.switchSource(.rule34Sub(sub, r34Query))
+                            } label: {
+                                Text(sub.title)
+                                    .font(.system(size: 12, weight: active ? .bold : .medium))
+                                    .foregroundStyle(active ? .white : .white.opacity(0.60))
+                                    .fixedSize()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 5)
+                }
+                .liquidGlassCapsule(tinted: tinted)
+
+                // R6: In-section Tag Search & Filter toggle
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showR34FilterBar.toggle()
+                    }
+                } label: {
+                    Image(systemName: showR34FilterBar || !r34Query.isEmpty ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(showR34FilterBar || !r34Query.isEmpty ? Theme.accentBright : .white)
+                        .frame(width: 30, height: 30)
+                        .liquidGlassCircle(tinted: tinted)
+                }
+
+                // R7: Feed <-> Grid toggle right on main Rule34 screen
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        r34GridMode.toggle()
+                    }
+                } label: {
+                    Image(systemName: r34GridMode ? "rectangle.portrait.fill" : "square.grid.2x2.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(r34GridMode ? Theme.accentBright : .white)
+                        .frame(width: 30, height: 30)
+                        .liquidGlassCircle(tinted: tinted)
+                }
+            }
+            .padding(.horizontal, 14)
+
+            if showR34FilterBar {
+                Rule34SearchFilterBar(activeQuery: $r34Query, activeSort: $r34Sort) { newQ, newSort in
+                    r34Query = newQ
+                    r34Sort = newSort
+                    let mappedSort: FeedSort = newSort == "top" ? .top : (newSort == "new" ? .new : .hot)
+                    r34Model.sort = mappedSort
+                    slotPostIDs[.rule34] = nil
+                    r34Model.switchSource(.rule34Sub(r34SubChannel, newQ))
+                }
+                .padding(.horizontal, 14)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
     }
 
     private func subChannelBar(

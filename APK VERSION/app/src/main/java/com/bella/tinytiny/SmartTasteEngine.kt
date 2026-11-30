@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonNames
 import okhttp3.Request
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 // Exact iOS rawValues: reddit, x, onlyfans, instagram, rule34, long
@@ -29,6 +30,26 @@ enum class SourcePlatform(val rawValue: String, val label: String) {
     RULE34("rule34", "Rule34"),
     LONGVIDEO("long", "Long Videos")
 }
+
+// U3: Session Mode / Vibe Switcher
+enum class FeedVibeMode(val label: String, val shortLabel: String) {
+    BALANCED("Balanced", "Balanced"),
+    DEEP_DIVE("Deep Dive", "Deep Dive"),
+    EXPLORE("Explore New", "Explore"),
+    INCOGNITO("Incognito", "Incognito")
+}
+
+// U2: Compact Taste Inspector explanation model
+data class TasteExplanation(
+    val matchedTags: List<Pair<String, Double>>,
+    val pinnedMatches: List<String>,
+    val creatorKey: String?,
+    val creatorAffinity: Double,
+    val platform: SourcePlatform,
+    val sourceWeight: Double,
+    val visualScore: Double,
+    val totalScore: Double
+)
 
 // Exact iOS JSON keys (includeReddit, includeX, includeOnlyFans, includeInstagram) + legacy Android @JsonNames
 @OptIn(ExperimentalSerializationApi::class)
@@ -74,7 +95,8 @@ data class TasteV2Data(
     val tagPenalties: Map<String, Double> = emptyMap(),
     val hiddenOFGenders: List<String> = emptyList(),
     val androidPosVisualVectors: List<List<Float>> = emptyList(),
-    val androidNegVisualVectors: List<List<Float>> = emptyList()
+    val androidNegVisualVectors: List<List<Float>> = emptyList(),
+    val lastDecayAtSec: Double = 0.0
 ) {
     val forYouSources: ForYouSourceSettings get() = sourceSettings
 }
@@ -171,8 +193,9 @@ object AndroidVisualTasteAnalyzer {
             val s = cosineSim(candidate, n)
             if (s > bestNeg) bestNeg = s
         }
-        if (bestNeg >= 0.93 && bestNeg > bestPos + 0.03) return -42.0
-        return (bestPos * 12.5) - (bestNeg * 19.0)
+        // A5: Softened visual similarity penalty (no aggressive -42.0 hard-drop at 0.93 that false-positives on skin tones)
+        if (bestNeg >= 0.96 && bestNeg > bestPos + 0.03) return -8.0
+        return (bestPos * 8.0) - (bestNeg * 10.0)
     }
 }
 
@@ -272,10 +295,11 @@ class SmartTasteEngine private constructor() {
             }
             val combined = "$title ${post.author ?: ""} ${post.subreddit ?: ""}".lowercase()
             for (t in PornTagCatalog.extractRecognizedTagsFromQuery(combined)) add(t)
+            // A3: Strict word-boundary matching for ALL niche rules (fixes "anal" matching "canal")
             for ((canonical, keywords) in extraOrientationAndNicheRules) {
                 if (keywords.any { kw ->
-                        if (kw.length >= 5) combined.contains(kw)
-                        else Regex("\\b${Regex.escape(kw.trim())}\\b").containsMatchIn(combined)
+                        val cleanKw = kw.trim()
+                        cleanKw.isNotEmpty() && wordBoundaryRegex(cleanKw).containsMatchIn(combined)
                     }
                 ) {
                     add(canonical)
@@ -283,12 +307,22 @@ class SmartTasteEngine private constructor() {
             }
             // Gender-derived tag (with femboy/trans rescue)
             val gender = MediaMetaRegistry.creatorGender(post.id, post.author)?.lowercase()
-            if (gender == "man") {
-                val hasRescue = out.any { it in femboyOrTransRescueTags }
-                if (!hasRescue) add("gay")
+            when (gender) {
+                "man" -> {
+                    val hasRescue = out.any { it in femboyOrTransRescueTags }
+                    if (!hasRescue) add("gay")
+                }
+                "trans_woman" -> add("trans_woman")
+                "trans_man" -> add("trans_man")
             }
             return out
         }
+
+        private val boundaryRegexCache = ConcurrentHashMap<String, Regex>()
+        fun wordBoundaryRegex(term: String): Regex =
+            boundaryRegexCache.computeIfAbsent(term.lowercase()) { t ->
+                Regex("(?<![a-z0-9_])${Regex.escape(t)}(?![a-z0-9_])", RegexOption.IGNORE_CASE)
+            }
 
         fun extractExtendedTags(post: Gif, categories: List<GoonedCategory>): List<String> {
             val direct = extractDirectTagsOnly(post, categories).toMutableList()
@@ -319,11 +353,36 @@ class SmartTasteEngine private constructor() {
     private val saveFileLock = Any()
 
     val state = MutableStateFlow(TasteV2Data())
+    val vibeMode = MutableStateFlow(FeedVibeMode.BALANCED)
+    val visualScoreVersion = MutableStateFlow(0)
     private val sessionContextTags = ConcurrentHashMap<String, Double>()
+    private val sessionContextUpdatedAtMs = ConcurrentHashMap<String, Long>()
     private val visualScoreMirror = ConcurrentHashMap<String, Double>()
     private val visualInFlight = ConcurrentHashMap.newKeySet<String>()
 
+    val isIncognito: Boolean get() = vibeMode.value == FeedVibeMode.INCOGNITO
+
+    fun setVibeMode(mode: FeedVibeMode) {
+        vibeMode.value = mode
+    }
+
+    private fun decayedSessionTagWeight(tag: String, nowMs: Long = System.currentTimeMillis()): Double {
+        val raw = sessionContextTags[tag] ?: return 0.0
+        val updatedAt = sessionContextUpdatedAtMs[tag] ?: nowMs
+        val elapsedHours = ((nowMs - updatedAt).coerceAtLeast(0L)) / 3_600_000.0
+        // A3: 2-hour exponential half-life for sessionContextTags
+        val factor = 0.5.pow(elapsedHours / 2.0)
+        val v = raw * factor
+        if (v < 0.15) {
+            sessionContextTags.remove(tag)
+            sessionContextUpdatedAtMs.remove(tag)
+            return 0.0
+        }
+        return v
+    }
+
     fun captureVisualPrototype(post: Gif, isPositive: Boolean) {
+        if (isIncognito) return
         val url = post.thumbURL ?: post.posterURL ?: return
         scope.launch {
             val vec = AndroidVisualTasteAnalyzer.extractVectorFromUrl(url) ?: return@launch
@@ -339,7 +398,15 @@ class SmartTasteEngine private constructor() {
         }
     }
 
-    fun precomputeVisualSimilarity(posts: List<Gif>) {
+    fun clearVisualTaste() {
+        visualScoreMirror.clear()
+        visualInFlight.clear()
+        state.update { it.copy(androidPosVisualVectors = emptyList(), androidNegVisualVectors = emptyList()) }
+        scheduleSave()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun precomputeVisualSimilarity(posts: List<Gif>, onBatchComplete: (() -> Unit)? = null) {
         val s = state.value
         if (s.androidPosVisualVectors.isEmpty() && s.androidNegVisualVectors.isEmpty()) return
         val pos = s.androidPosVisualVectors
@@ -351,16 +418,22 @@ class SmartTasteEngine private constructor() {
         }
         if (candidates.isEmpty()) return
         scope.launch {
+            var updated = false
             for ((pid, url) in candidates) {
                 try {
                     val vec = AndroidVisualTasteAnalyzer.extractVectorFromUrl(url)
                     if (vec != null) {
                         visualScoreMirror[pid] = AndroidVisualTasteAnalyzer.evaluate(vec, pos, neg)
+                        updated = true
                         if (visualScoreMirror.size > 1500) visualScoreMirror.clear()
                     }
                 } finally {
                     visualInFlight.remove(pid)
                 }
+            }
+            if (updated) {
+                visualScoreVersion.update { it + 1 }
+                onBatchComplete?.invoke()
             }
         }
     }
@@ -398,9 +471,42 @@ class SmartTasteEngine private constructor() {
             TasteV2Data()
         }
         suppressSaveDueToDecryptError = decryptFailed
-        state.value = sanitizeStopTags(loaded)
+        state.value = applyWallClockDecay(sanitizeStopTags(loaded))
         rebuildSets()
         mirrorHiddenGendersToPrefs()
+    }
+
+    // A3: Exponential 14-day wall-clock half-life decay for long-term taste weights
+    private fun applyWallClockDecay(raw: TasteV2Data): TasteV2Data {
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val last = raw.lastDecayAtSec
+        if (last <= 0.0) return raw.copy(lastDecayAtSec = nowSec)
+        val elapsedSec = nowSec - last
+        if (elapsedSec < 21_600.0) return raw // apply at most once every 6 hours
+        val elapsedDays = elapsedSec / 86_400.0
+        val factor = 0.5.pow(elapsedDays / 14.0)
+        val decayedWatch = raw.creatorWatchStats.mapValues { (_, v) -> v * factor }.filterValues { kotlin.math.abs(it) > 0.1 }
+        val decayedPen = raw.tagPenalties.mapValues { (_, v) -> v * factor }.filterValues { kotlin.math.abs(it) > 0.15 }
+        val decayedSources = raw.sourceWeights.mapValues { (_, v) -> 1.0 + (v - 1.0) * factor }
+        val decayedClusters = raw.creatorLatentClusters.mapValues { (_, inner) ->
+            inner.mapValues { (_, v) -> v * factor }.filterValues { it > 0.2 }
+        }.filterValues { it.isNotEmpty() }
+        return raw.copy(
+            creatorWatchStats = decayedWatch,
+            tagPenalties = decayedPen,
+            sourceWeights = decayedSources,
+            creatorLatentClusters = decayedClusters,
+            lastDecayAtSec = nowSec
+        )
+    }
+
+    fun applyDecayIfNeeded() {
+        val cur = state.value
+        val next = applyWallClockDecay(cur)
+        if (next !== cur) {
+            state.value = next
+            scheduleSave()
+        }
     }
 
     private fun sanitizeStopTags(raw: TasteV2Data): TasteV2Data {
@@ -515,21 +621,29 @@ class SmartTasteEngine private constructor() {
     }
 
     fun recordPositiveEngagement(post: Gif, intensity: Double, categories: List<GoonedCategory>) {
+        if (isIncognito) return
+        applyDecayIfNeeded()
         val s = state.value
         val plat = platform(post).rawValue
         val nextWeights = s.sourceWeights.toMutableMap()
         nextWeights[plat] = minOf(2.4, (nextWeights[plat] ?: 1.0) + minOf(0.22, intensity * 0.03))
 
-        // Decay rolling session context tags & add current post's tags
-        val it = sessionContextTags.entries.iterator()
-        while (it.hasNext()) {
-            val e = it.next()
-            val decayed = e.value * 0.88
-            if (decayed <= 0.25) it.remove() else e.setValue(decayed)
+        // Decay rolling session context tags with 2-hour half-life & add current post's tags
+        val nowMs = System.currentTimeMillis()
+        for (k in sessionContextTags.keys.toList()) {
+            val dec = decayedSessionTagWeight(k, nowMs) * 0.90
+            if (dec <= 0.2) {
+                sessionContextTags.remove(k)
+                sessionContextUpdatedAtMs.remove(k)
+            } else {
+                sessionContextTags[k] = dec
+                sessionContextUpdatedAtMs[k] = nowMs
+            }
         }
         val tags = extractDirectTagsOnly(post, categories)
         for (t in tags) {
             sessionContextTags[t] = minOf(15.0, (sessionContextTags[t] ?: 0.0) + intensity * 0.65)
+            sessionContextUpdatedAtMs[t] = nowMs
         }
 
         // Update creatorWatchStats & SimClusters
@@ -537,7 +651,7 @@ class SmartTasteEngine private constructor() {
         val nextClusters = s.creatorLatentClusters.toMutableMap()
         val cKey = creatorClusterKey(post)
         if (cKey != null) {
-            nextWatch[cKey] = minOf(50.0, (nextWatch[cKey] ?: 0.0) + intensity * 1.4)
+            nextWatch[cKey] = minOf(40.0, (nextWatch[cKey] ?: 0.0) + intensity * 1.1)
             val inner = (nextClusters[cKey] ?: emptyMap()).toMutableMap()
             if (tags.isNotEmpty()) {
                 for (t in tags) inner[t] = minOf(25.0, (inner[t] ?: 0.0) + intensity * 0.5)
@@ -560,6 +674,7 @@ class SmartTasteEngine private constructor() {
     }
 
     fun recordFastSkip(post: Gif, categories: List<GoonedCategory>) {
+        if (isIncognito) return
         val cKey = creatorClusterKey(post) ?: return
         val s = state.value
         val nextWatch = s.creatorWatchStats.toMutableMap()
@@ -599,11 +714,11 @@ class SmartTasteEngine private constructor() {
 
     fun isSuppressedInDiscovery(post: Gif, categories: List<GoonedCategory>): Boolean {
         if (isDisliked(post)) return true
-        if ((visualScoreMirror[post.id] ?: 0.0) <= -35.0) return true
         val author = post.author?.trim()?.lowercase()?.replace("@", "")
         if (!author.isNullOrEmpty() && author !in genericAuthors && suppressedCreatorSet.contains(author)) return true
 
-        val tags = extractDirectTagsOnly(post, categories)
+        // A6: Use extractExtendedTags for full creator-cluster + direct tag coverage
+        val tags = extractExtendedTags(post, categories)
         val hasRescue = tags.any { it in femboyOrTransRescueTags }
 
         val g = MediaMetaRegistry.creatorGender(post.id, post.author)?.lowercase()
@@ -614,11 +729,11 @@ class SmartTasteEngine private constructor() {
         return false
     }
 
+    // A3: Raise immunity threshold from 0.8 to >= 6.0 (or explicit pin) so accidental dwells don't immunize tags
     private fun isUserLikedOrPinnedTag(tag: String): Boolean {
         val algo = UserStore.shared.data.value.algorithm
         if (algo.boostedTags.any { it.equals(tag, ignoreCase = true) }) return true
-        if ((algo.tagWeights[tag] ?: 0.0) >= 0.8) return true
-        if ((sessionContextTags[tag] ?: 0.0) >= 2.0) return true
+        if ((algo.tagWeights[tag] ?: 0.0) >= 6.0) return true
         return false
     }
 
@@ -650,7 +765,8 @@ class SmartTasteEngine private constructor() {
         val nextSourceWeights = s.sourceWeights.toMutableMap()
         nextSourceWeights[plat] = maxOf(0.35, (nextSourceWeights[plat] ?: 1.0) * 0.93)
 
-        val tags = extractDirectTagsOnly(post, categories)
+        // A6: Use extractExtendedTags in recordDislike
+        val tags = extractExtendedTags(post, categories)
         val nextPenalties = s.tagPenalties.toMutableMap()
         val nextCounts = s.tagDislikeCounts.toMutableMap()
         val nextSuppressedTags = s.suppressedTags.toMutableList()
@@ -673,13 +789,22 @@ class SmartTasteEngine private constructor() {
         }
         captureVisualPrototype(post, isPositive = false)
 
+        // A6: Handle all OF genders (man, trans_man, trans_woman, nonbinary)
         val newlyHiddenGenders = mutableListOf<String>()
         val nextHiddenGenders = s.hiddenOFGenders.toMutableList()
         val g = MediaMetaRegistry.creatorGender(post.id, post.author)?.lowercase()
-        if (g == "man" && !tags.any { it in femboyOrTransRescueTags } && !isUserLikedOrPinnedTag("gay")) {
-            if (hiddenOFGenderSet.add("man")) {
-                nextHiddenGenders.add("man")
-                newlyHiddenGenders.add("man")
+        val hasRescue = tags.any { it in femboyOrTransRescueTags }
+        if (g != null) {
+            val shouldHide = when (g) {
+                "man" -> !hasRescue && !isUserLikedOrPinnedTag("gay")
+                "trans_man" -> !isUserLikedOrPinnedTag("trans_man") && !isUserLikedOrPinnedTag("gay")
+                "trans_woman" -> !isUserLikedOrPinnedTag("trans_woman") && !isUserLikedOrPinnedTag("femboy")
+                "nonbinary" -> !hasRescue && !isUserLikedOrPinnedTag("nonbinary")
+                else -> false
+            }
+            if (shouldHide && hiddenOFGenderSet.add(g)) {
+                nextHiddenGenders.add(g)
+                newlyHiddenGenders.add(g)
             }
         }
 
@@ -705,14 +830,100 @@ class SmartTasteEngine private constructor() {
         )
     }
 
+    // A6: Handle all OF genders (man, trans_man, trans_woman, nonbinary) + creatorTags on dislike
     fun applyCreatorDislikeResolution(creator: OFCreator): List<String> {
-        val g = creator.gender?.lowercase()?.trim() ?: return emptyList()
-        val tags = (creator.creatorTags ?: emptyList()).map { it.lowercase() }
-        if (g == "man" && !tags.any { it in femboyOrTransRescueTags } && !isUserLikedOrPinnedTag("gay")) {
-            hideOFGender("man")
-            return listOf("man")
+        val g = creator.gender?.lowercase()?.trim()
+        val tags = (creator.creatorTags ?: emptyList()).map { PornTagCatalog.normalize(it) }.filter { it.isNotEmpty() }
+        val hidden = mutableListOf<String>()
+        val hasRescue = tags.any { it in femboyOrTransRescueTags }
+        if (g != null) {
+            val shouldHide = when (g) {
+                "man" -> !hasRescue && !isUserLikedOrPinnedTag("gay")
+                "trans_man" -> !isUserLikedOrPinnedTag("trans_man") && !isUserLikedOrPinnedTag("gay")
+                "trans_woman" -> !isUserLikedOrPinnedTag("trans_woman") && !isUserLikedOrPinnedTag("femboy")
+                "nonbinary" -> !hasRescue && !isUserLikedOrPinnedTag("nonbinary")
+                else -> false
+            }
+            if (shouldHide) {
+                hideOFGender(g)
+                hidden.add(g)
+            }
         }
-        return emptyList()
+        if (tags.isNotEmpty()) {
+            val s = state.value
+            val nextPen = s.tagPenalties.toMutableMap()
+            for (t in tags) {
+                if (!MediaMetaRegistry.isStopTag(t) && !isUserLikedOrPinnedTag(t)) {
+                    nextPen[t] = maxOf(-45.0, (nextPen[t] ?: 0.0) - 4.0)
+                }
+            }
+            state.value = s.copy(tagPenalties = nextPen)
+            scheduleSave()
+        }
+        return hidden
+    }
+
+    // U1: Granular in-feed actions
+    fun muteCreatorOnly(post: Gif) {
+        val s = state.value
+        val nextSup = s.suppressedCreators.toMutableList()
+        val nextWatch = s.creatorWatchStats.toMutableMap()
+        val authorClean = post.author?.trim()?.lowercase()?.replace("@", "")
+        if (!authorClean.isNullOrEmpty() && authorClean !in genericAuthors) {
+            if (suppressedCreatorSet.add(authorClean)) nextSup.add(authorClean)
+        }
+        creatorClusterKey(post)?.let { nextWatch[it] = -30.0 }
+        state.value = s.copy(suppressedCreators = nextSup, creatorWatchStats = nextWatch)
+        scheduleSave()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun unmuteCreator(creator: String) {
+        val clean = creator.trim().lowercase().replace("@", "")
+        suppressedCreatorSet.remove(clean)
+        state.update { s ->
+            val nextSup = s.suppressedCreators.filterNot { it.equals(clean, ignoreCase = true) }
+            val nextWatch = s.creatorWatchStats.toMutableMap().apply {
+                remove("creator:$clean")
+            }
+            s.copy(suppressedCreators = nextSup, creatorWatchStats = nextWatch)
+        }
+        scheduleSave()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun setSourceWeight(platformRaw: String, weight: Double) {
+        val clamped = weight.coerceIn(0.2, 2.4)
+        state.update { s ->
+            val next = s.sourceWeights.toMutableMap().apply { put(platformRaw, clamped) }
+            s.copy(sourceWeights = next)
+        }
+        scheduleSave()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun lessTag(tag: String) {
+        val clean = PornTagCatalog.normalize(tag)
+        if (clean.isEmpty() || MediaMetaRegistry.isStopTag(clean)) return
+        state.update { s ->
+            val nextPen = s.tagPenalties.toMutableMap()
+            nextPen[clean] = maxOf(-45.0, (nextPen[clean] ?: 0.0) - 10.0)
+            s.copy(tagPenalties = nextPen)
+        }
+        UserStore.shared.adjustLearnedTag(clean, -4.0)
+        scheduleSave()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun boostMoreLikeThis(post: Gif, categories: List<GoonedCategory>) {
+        UserStore.shared.recordAlgorithmSignal(post, 7.5)
+        val tags = extractDirectTagsOnly(post, categories)
+        val nowMs = System.currentTimeMillis()
+        for (t in tags.take(5)) {
+            sessionContextTags[t] = minOf(15.0, (sessionContextTags[t] ?: 0.0) + 5.0)
+            sessionContextUpdatedAtMs[t] = nowMs
+        }
+        captureVisualPrototype(post, isPositive = true)
     }
 
     fun blockDislikedTag(tag: String): String {
@@ -743,23 +954,30 @@ class SmartTasteEngine private constructor() {
         if (isDisliked(post)) return -1000.0
         val s = state.value
         var score = 0.0
-        val tags = extractDirectTagsOnly(post, categories)
+        // A6: Use extractExtendedTags & read sessionContextTags (with 2-hour decay)
+        val tags = extractExtendedTags(post, categories)
+        val nowMs = System.currentTimeMillis()
+        var sessionBoost = 0.0
         for (t in tags) {
             score += (s.tagPenalties[t] ?: 0.0) // negative values added directly like iOS!
             if (suppressedTagSet.contains(t)) score -= 40.0
+            sessionBoost += decayedSessionTagWeight(t, nowMs) * 0.45
         }
+        score += minOf(8.0, sessionBoost)
+
         val cKey = creatorClusterKey(post)
         if (cKey != null) {
-            score += (s.creatorWatchStats[cKey] ?: 0.0) * 1.35
+            // A2: Stop creator triple-counting (lower watchStats & cluster overlap with creatorWeights)
+            score += (s.creatorWatchStats[cKey] ?: 0.0) * 0.65
             val cluster = s.creatorLatentClusters[cKey]
             if (!cluster.isNullOrEmpty()) {
                 val userTagWeights = UserStore.shared.data.value.algorithm.tagWeights
                 var clusterMatch = 0.0
                 for ((ct, cw) in cluster) {
                     val uw = userTagWeights[ct] ?: 0.0
-                    if (uw != 0.0) clusterMatch += (uw * minOf(1.0, cw / 5.0))
+                    if (uw != 0.0) clusterMatch += (uw * minOf(1.0, cw / 5.0)) * 0.55
                 }
-                score += clusterMatch.coerceIn(-30.0, 24.0)
+                score += clusterMatch.coerceIn(-18.0, 14.0)
             }
         }
         val authorClean = post.author?.trim()?.lowercase()?.replace("@", "")
@@ -772,24 +990,66 @@ class SmartTasteEngine private constructor() {
         return score
     }
 
+    // U2: Explain why a post was recommended
+    fun explainPost(post: Gif, categories: List<GoonedCategory>): TasteExplanation {
+        val s = state.value
+        val algo = UserStore.shared.data.value.algorithm
+        val tags = extractExtendedTags(post, categories)
+        val boostedSet = algo.boostedTags.map { PornTagCatalog.normalize(it) }.toSet()
+        val pinnedMatches = tags.filter { it in boostedSet }
+        val matchedTags = tags.map { t ->
+            val w = (algo.tagWeights[t] ?: 0.0) + (s.tagPenalties[t] ?: 0.0) + decayedSessionTagWeight(t) * 0.45
+            t to w
+        }.sortedByDescending { kotlin.math.abs(it.second) }.take(8)
+        val cKey = creatorClusterKey(post)
+        val authorClean = post.author?.trim()?.lowercase()?.replace("@", "")
+        val creAff = (cKey?.let { s.creatorWatchStats[it] } ?: 0.0) * 0.65 +
+            (authorClean?.let { algo.creatorWeights[it] } ?: 0.0) * 0.95
+        val plat = platform(post)
+        val sw = s.sourceWeights[plat.rawValue] ?: 1.0
+        val vis = visualScoreMirror[post.id] ?: 0.0
+        val total = UserStore.shared.scorePost(post)
+        return TasteExplanation(
+            matchedTags = matchedTags,
+            pinnedMatches = pinnedMatches,
+            creatorKey = post.author ?: post.subreddit,
+            creatorAffinity = creAff,
+            platform = plat,
+            sourceWeight = sw,
+            visualScore = vis,
+            totalScore = total
+        )
+    }
+
+    // A2: Blend pinned (60%) + learned (40%) tags instead of letting pinned starve learned tags!
     fun activeQueryTags(pinned: List<String>, blocked: List<String>, count: Int = 6): List<String> {
         val blockedSet = (blocked.map { it.lowercase() } + suppressedTagSet).toSet()
-        val out = mutableListOf<String>()
-        fun addIfOk(raw: String) {
-            val clean = raw.lowercase().trim().replace(" ", "_")
-            if (clean.isNotEmpty() && !MediaMetaRegistry.isStopTag(clean) && clean !in blockedSet && !out.contains(clean)) {
-                out.add(clean)
-            }
-        }
-        for (p in pinned) addIfOk(p)
+        val pinnedClean = pinned.map { it.lowercase().trim().replace(" ", "_") }
+            .filter { it.isNotEmpty() && !MediaMetaRegistry.isStopTag(it) && it !in blockedSet }
+            .distinct()
         val algoWeights = UserStore.shared.data.value.algorithm.tagWeights
-        for ((k, v) in algoWeights.entries.filter { it.value > 0.35 }.sortedByDescending { it.value }) {
-            if (out.size >= count) break
-            addIfOk(k)
-        }
-        for ((k, v) in sessionContextTags.entries.filter { it.value > 0.25 }.sortedByDescending { it.value }) {
-            if (out.size >= count) break
-            addIfOk(k)
+        val nowMs = System.currentTimeMillis()
+        val learnedClean = (
+            algoWeights.entries.filter { it.value > 0.35 }.sortedByDescending { it.value }.map { it.key } +
+                sessionContextTags.keys.map { it to decayedSessionTagWeight(it, nowMs) }
+                    .filter { it.second > 0.25 }.sortedByDescending { it.second }.map { it.first }
+            ).map { it.lowercase().trim().replace(" ", "_") }
+            .filter { it.isNotEmpty() && !MediaMetaRegistry.isStopTag(it) && it !in blockedSet && it !in pinnedClean }
+            .distinct()
+
+        val out = mutableListOf<String>()
+        if (pinnedClean.isNotEmpty() && learnedClean.isNotEmpty()) {
+            val pinSlots = maxOf(1, (count * 0.6).toInt())
+            val learnSlots = maxOf(1, count - pinSlots)
+            out.addAll(pinnedClean.take(pinSlots))
+            out.addAll(learnedClean.take(learnSlots))
+            // Fill any remaining slots
+            for (t in pinnedClean.drop(pinSlots) + learnedClean.drop(learnSlots)) {
+                if (out.size >= count) break
+                if (t !in out) out.add(t)
+            }
+        } else {
+            out.addAll((pinnedClean + learnedClean).distinct().take(count))
         }
         return out.take(count)
     }

@@ -449,19 +449,29 @@ struct GoonedBrowseOverlay: View {
         .buttonStyle(ScalePressButtonStyle())
     }
 
-    private func r34Chip(label: String, tag: String) -> some View {
-        Button {
-            store.recordSearchSignal(tag)
-            onSelectFeed(.rule34(tag))
-        } label: {
-            Text(label)
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .liquidGlassCapsule()
+    /// R9: Curated quick-discovery Rule34 tags (replaces dead `r34Chip` code, dynamically respects blocked/AI filters).
+    private func r34QuickDiscoveryStrip() -> some View {
+        let blocked = Set(store.data.algorithm.blockedTags.map { $0.lowercased() })
+            .union(SmartTasteEngine.shared.state.suppressedTags.map { $0.lowercased() })
+        let filtered = Rule34API.curatedQuickTags.filter { !blocked.contains($0.lowercased()) }
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(filtered, id: \.self) { tag in
+                    Button {
+                        store.recordSearchSignal(tag)
+                        onSelectFeed(.rule34(tag))
+                    } label: {
+                        Text("#\(tag)")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .liquidGlassCapsule()
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+                }
+            }
         }
-        .buttonStyle(ScalePressButtonStyle())
     }
 
     private func ofFeedChip(label: String, source: FeedSource) -> some View {
@@ -2541,9 +2551,29 @@ struct GoonedSettingsModal: View {
                                 Toggle("𝕏 (When connected)", isOn: $taste.state.sourceSettings.includeX)
                                 Toggle("OnlyFans", isOn: $taste.state.sourceSettings.includeOnlyFans)
                                 Toggle("Instagram Reels (When connected)", isOn: $taste.state.sourceSettings.includeInstagram)
+                                Toggle("Rule34", isOn: $taste.state.sourceSettings.includeRule34)
+                                Toggle("Long Videos", isOn: $taste.state.sourceSettings.includeLongVideos)
                             }
                             .font(.system(size: 14.5, weight: .semibold))
                             .tint(Theme.accent)
+
+                            Divider().overlay(Color.white.opacity(0.12))
+
+                            HStack {
+                                Text("Rule34 AI Filter")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Spacer()
+                                Picker("Rule34 AI Filter", selection: Binding(
+                                    get: { store.data.r34AiFilterMode },
+                                    set: { store.setR34AiFilterMode($0) }
+                                )) {
+                                    Text("Hide AI").tag("hide")
+                                    Text("Show All").tag("all")
+                                    Text("AI Only").tag("only")
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 210)
+                            }
                         }
 
                         // 3. PLAYBACK & VIDEO DROPDOWN
@@ -3301,6 +3331,9 @@ struct AlgorithmEditorSheet: View {
                         }
                         .padding(16)
                         .liquidGlassCard(cornerRadius: 20)
+
+                        // U4: Exploration Slider, Source Mix Sliders, Muted Creators & Visual Taste Status
+                        AlgorithmStudioControlsCard()
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 28)
@@ -3518,8 +3551,22 @@ struct CreatorProfileGridView: View {
     @State private var activeRemoteFilter = ""
 
     private var isRule34: Bool {
-        if case .rule34 = source { return true }
-        return false
+        source.isRule34Feed
+    }
+
+    private var r34BookmarkTarget: String? {
+        switch source {
+        case .rule34(let tag):
+            let q = activeRemoteFilter.isEmpty ? tag : (tag.isEmpty ? activeRemoteFilter : "\(tag) \(activeRemoteFilter)")
+            let clean = Rule34API.parseTags(q).joined(separator: " ")
+            return clean.isEmpty ? nil : clean
+        case .rule34Sub(_, let tag):
+            let q = activeRemoteFilter.isEmpty ? tag : (tag.isEmpty ? activeRemoteFilter : "\(tag) \(activeRemoteFilter)")
+            let clean = Rule34API.parseTags(q).joined(separator: " ")
+            return clean.isEmpty ? nil : clean
+        default:
+            return nil
+        }
     }
 
     private var displayedItems: [Gif] {
@@ -3533,11 +3580,18 @@ struct CreatorProfileGridView: View {
     }
 
     private func applyRule34TagSearch() {
-        guard case .rule34(let base) = source else { return }
-        let clean = tagFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        activeRemoteFilter = clean
-        let combined = clean.isEmpty ? base : (base.isEmpty ? clean : "\(base) \(clean)")
-        model.switchSource(.rule34(combined))
+        let cleanTags = Rule34API.parseTags(tagFilterText).joined(separator: " ")
+        activeRemoteFilter = cleanTags
+        switch source {
+        case .rule34(let base):
+            let combined = cleanTags.isEmpty ? base : (base.isEmpty ? cleanTags : "\(base) \(cleanTags)")
+            model.switchSource(.rule34(combined))
+        case .rule34Sub(let sub, let base):
+            let combined = cleanTags.isEmpty ? base : (base.isEmpty ? cleanTags : "\(base) \(cleanTags)")
+            model.switchSource(.rule34Sub(sub, combined))
+        default:
+            break
+        }
     }
 
     init(
@@ -3621,6 +3675,19 @@ struct CreatorProfileGridView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                                 .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: isFollowed)
+                        }
+                    } else if let r34Tag = r34BookmarkTarget {
+                        let isSaved = store.isSavedRule34Tag(r34Tag)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            store.toggleSavedRule34Tag(r34Tag)
+                        } label: {
+                            Label(isSaved ? "Saved" : "Save Tag", systemImage: isSaved ? "bookmark.fill" : "bookmark")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: isSaved)
                         }
                     }
                 }
@@ -3743,5 +3810,659 @@ struct CreatorProfileGridView: View {
         .task {
             await model.refresh(keepSavedCursor: false)
         }
+    }
+}
+
+// MARK: - U4: Algorithm Studio Controls (Exploration, Source Mix, Muted Creators, Visual Taste)
+
+struct AlgorithmStudioControlsCard: View {
+    @EnvironmentObject var store: UserStore
+    @ObservedObject private var taste = SmartTasteEngine.shared
+
+    private var explorationPercent: Int {
+        Int((taste.state.explorationRatio * 100.0).rounded())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // 1. Exploration Slider
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("EXPLORATION MIX")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .tracking(1.2)
+                        .foregroundStyle(.white.opacity(0.58))
+                    Spacer()
+                    Text("\(explorationPercent)% novel")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(Theme.accentBright)
+                }
+                HStack(spacing: 8) {
+                    Text("Familiar")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.white.opacity(0.6))
+                    Slider(value: $taste.state.explorationRatio, in: 0.0...0.5, step: 0.02)
+                        .tint(Theme.accent)
+                    Text("Adventurous")
+                        .font(.caption2.bold())
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.12))
+
+            // 2. Source Mix Weight Sliders
+            VStack(alignment: .leading, spacing: 10) {
+                Text("SOURCE MIX WEIGHTS")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .tracking(1.2)
+                    .foregroundStyle(.white.opacity(0.58))
+
+                sourceWeightSlider(title: "Reddit", key: "reddit")
+                sourceWeightSlider(title: "OnlyFans", key: "onlyfans")
+                sourceWeightSlider(title: "𝕏", key: "x")
+                sourceWeightSlider(title: "Instagram", key: "instagram")
+                sourceWeightSlider(title: "Rule34", key: "rule34")
+                sourceWeightSlider(title: "Long Videos", key: "long")
+            }
+
+            Divider().overlay(Color.white.opacity(0.12))
+
+            // 3. Muted Creators Manager
+            VStack(alignment: .leading, spacing: 8) {
+                Text("MUTED CREATORS (\(taste.state.suppressedCreators.count))")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .tracking(1.2)
+                    .foregroundStyle(.white.opacity(0.58))
+                if taste.state.suppressedCreators.isEmpty {
+                    Text("No muted creators. Disliking a creator hides them from discovery; you can unmute them here anytime.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.55))
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], spacing: 6) {
+                        ForEach(taste.state.suppressedCreators.prefix(24), id: \.self) { creator in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                taste.unmuteCreator(creator)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("@\(creator)")
+                                        .lineLimit(1)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .frame(maxWidth: .infinity)
+                                .liquidGlassCapsule()
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.12))
+
+            // 4. Visual Taste Status & Reset
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("ON-DEVICE VISUAL TASTE")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .tracking(1.2)
+                        .foregroundStyle(.white.opacity(0.58))
+                    Text("\(taste.positiveVisualCount) liked · \(taste.negativeVisualCount) disliked visual prints")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                Spacer()
+                if taste.positiveVisualCount > 0 || taste.negativeVisualCount > 0 {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        taste.clearVisualTaste()
+                    } label: {
+                        Text("Reset Visual")
+                            .font(.caption.bold())
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule()
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .liquidGlassCard(cornerRadius: 20)
+    }
+
+    private func sourceWeightSlider(title: String, key: String) -> some View {
+        let binding = Binding<Double>(
+            get: { taste.state.sourceWeights[key] ?? 1.0 },
+            set: { taste.state.sourceWeights[key] = $0 }
+        )
+        return HStack(spacing: 10) {
+            Text(title)
+                .font(.caption.bold())
+                .frame(width: 82, alignment: .leading)
+            Slider(value: binding, in: 0.2...2.2, step: 0.1)
+                .tint(Theme.accent)
+            Text(String(format: "%.1fx", binding.wrappedValue))
+                .font(.caption2.monospaced())
+                .foregroundStyle(.white.opacity(0.7))
+                .frame(width: 34, alignment: .trailing)
+        }
+    }
+}
+
+// MARK: - U5: 10-Second Cold-Start Taste Picker Sheet
+
+struct ColdStartTastePickerSheet: View {
+    @EnvironmentObject var store: UserStore
+    @Environment(\.dismiss) private var dismiss
+    var onComplete: () -> Void
+
+    @State private var selectedTags: Set<String> = []
+    @State private var hideGay = false
+    @State private var hideYaoi = false
+
+    private let quickNiches = Array(PornTagCatalog.quickPickerCategories.prefix(18))
+
+    var body: some View {
+        ZStack {
+            Color.clear.liquidGlassBackground(tinted: store.data.settings.tintedGlass)
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Tune Your For You")
+                            .font(.title3.bold())
+                        Text("Pick 3–5 favorites so your feed starts dialed in.")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                    Spacer()
+                    Button("Skip") {
+                        store.data.algorithm.hasCompletedColdStart = true
+                        onComplete()
+                        dismiss()
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white.opacity(0.7))
+                }
+
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
+                            ForEach(quickNiches, id: \.self) { tag in
+                                let picked = selectedTags.contains(tag)
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    if picked { selectedTags.remove(tag) } else { selectedTags.insert(tag) }
+                                } label: {
+                                    Text(PornTagCatalog.displayTitle(for: tag))
+                                        .font(.caption.bold())
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 9)
+                                        .frame(maxWidth: .infinity)
+                                        .liquidGlassCapsule(active: picked)
+                                }
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("OPTIONAL FILTERS")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.58))
+                            HStack(spacing: 8) {
+                                Button {
+                                    hideGay.toggle()
+                                } label: {
+                                    Label("Hide Gay (M/M)", systemImage: hideGay ? "checkmark.circle.fill" : "circle")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .liquidGlassCapsule(active: hideGay)
+                                }
+                                Button {
+                                    hideYaoi.toggle()
+                                } label: {
+                                    Label("Hide Yaoi / Bara", systemImage: hideYaoi ? "checkmark.circle.fill" : "circle")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .liquidGlassCapsule(active: hideYaoi)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    for tag in selectedTags {
+                        store.addBoostedTags(tag)
+                    }
+                    if hideGay {
+                        store.addBlockedTags("gay")
+                        SmartTasteEngine.shared.hideOFGender("man")
+                        SmartTasteEngine.shared.hideOFGender("trans_man")
+                    }
+                    if hideYaoi {
+                        store.addBlockedTags("yaoi")
+                        store.addBlockedTags("bara")
+                    }
+                    store.data.algorithm.hasCompletedColdStart = true
+                    onComplete()
+                    dismiss()
+                } label: {
+                    Text(selectedTags.isEmpty ? "Continue" : "Save \(selectedTags.count) Favorites & Tune Feed")
+                        .font(.system(size: 15, weight: .bold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 13)
+                        .liquidGlassCapsule(active: true)
+                }
+            }
+            .padding(20)
+            .foregroundStyle(.white)
+        }
+    }
+}
+
+// MARK: - R6 / R9: In-Section Rule34 Tag Search, Removable +/- Chips & Quick Filter Bar
+
+struct Rule34SearchFilterBar: View {
+    @Binding var activeQuery: String
+    @Binding var activeSort: String
+    var onApply: (_ query: String, _ sort: String) -> Void
+
+    @EnvironmentObject var store: UserStore
+    @State private var inputText = ""
+    @State private var suggestions: [Rule34TagSuggestion] = []
+    @State private var acTask: Task<Void, Never>?
+
+    private var chips: [String] {
+        Rule34API.parseTags(activeQuery)
+    }
+
+    private func toggleQuickToken(_ token: String) {
+        var current = chips
+        if let idx = current.firstIndex(where: { $0.lowercased() == token.lowercased() }) {
+            current.remove(at: idx)
+        } else {
+            current.append(token)
+        }
+        activeQuery = current.joined(separator: " ")
+        onApply(activeQuery, activeSort)
+    }
+
+    private func appendTag(_ raw: String, exclude: Bool = false) {
+        let parsed = Rule34API.parseTags(raw)
+        guard !parsed.isEmpty else { return }
+        var current = chips
+        for t in parsed {
+            let clean = t.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            let finalTok = exclude ? "-\(clean)" : t
+            current.removeAll { $0 == clean || $0 == "-\(clean)" }
+            current.append(finalTok)
+        }
+        activeQuery = current.joined(separator: " ")
+        inputText = ""
+        suggestions = []
+        onApply(activeQuery, activeSort)
+    }
+
+    private func flipOrRemoveChip(_ chip: String) {
+        var current = chips
+        guard let idx = current.firstIndex(of: chip) else { return }
+        current.remove(at: idx)
+        activeQuery = current.joined(separator: " ")
+        onApply(activeQuery, activeSort)
+    }
+
+    private func flipChipSign(_ chip: String) {
+        var current = chips
+        guard let idx = current.firstIndex(of: chip) else { return }
+        if chip.hasPrefix("-") {
+            current[idx] = String(chip.dropFirst())
+        } else {
+            current[idx] = "-\(chip)"
+        }
+        activeQuery = current.joined(separator: " ")
+        onApply(activeQuery, activeSort)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // Search input + Bookmark button
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                TextField("Add tags (e.g. overwatch, animated, -furry)", text: $inputText)
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(.white)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .onSubmit { appendTag(inputText) }
+
+                if !inputText.isEmpty {
+                    Button {
+                        appendTag(inputText)
+                    } label: {
+                        Text("Add")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .liquidGlassCapsule(active: true)
+                    }
+                }
+                if !activeQuery.isEmpty {
+                    let isSaved = store.isSavedRule34Tag(activeQuery)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleSavedRule34Tag(activeQuery)
+                    } label: {
+                        Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(isSaved ? Theme.accentBright : .white.opacity(0.8))
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
+
+            // Live autocomplete strip
+            if !suggestions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(suggestions.prefix(8)) { s in
+                            HStack(spacing: 0) {
+                                Button {
+                                    appendTag(s.value, exclude: false)
+                                } label: {
+                                    Text("+\(s.value)")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.green)
+                                        .padding(.leading, 9)
+                                        .padding(.trailing, 5)
+                                        .padding(.vertical, 6)
+                                }
+                                Button {
+                                    appendTag(s.value, exclude: true)
+                                } label: {
+                                    Text("−")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 6)
+                                }
+                            }
+                            .liquidGlassCapsule(tinted: true)
+                        }
+                    }
+                }
+            }
+
+            // Active removable green +tag / red -tag chips
+            if !chips.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(chips, id: \.self) { chip in
+                            let isNeg = chip.hasPrefix("-")
+                            HStack(spacing: 5) {
+                                Button {
+                                    flipChipSign(chip)
+                                } label: {
+                                    Text(isNeg ? chip : "+\(chip)")
+                                        .font(.caption2.bold())
+                                        .foregroundStyle(isNeg ? Color.red.opacity(0.95) : Color.green.opacity(0.95))
+                                }
+                                Button {
+                                    flipOrRemoveChip(chip)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.75))
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background((isNeg ? Color.red : Color.green).opacity(0.18), in: Capsule())
+                            .overlay(Capsule().stroke((isNeg ? Color.red : Color.green).opacity(0.45), lineWidth: 0.8))
+                        }
+                    }
+                }
+            }
+
+            // Quick filter pills: No AI / Sound / Score 50+ / Sort
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    // R1: 3-state AI filter cycle button
+                    let aiMode = store.data.r34AiFilterMode
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        let next = aiMode == "hide" ? "all" : (aiMode == "all" ? "only" : "hide")
+                        store.setR34AiFilterMode(next)
+                        onApply(activeQuery, activeSort)
+                    } label: {
+                        let label = aiMode == "hide" ? "No AI" : (aiMode == "only" ? "AI Only" : "All AI")
+                        Label(label, systemImage: aiMode == "hide" ? "wand.and.stars.inverse" : "sparkles")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(tinted: true, active: aiMode != "all")
+                    }
+
+                    let hasSound = chips.contains("sound")
+                    Button { toggleQuickToken("sound") } label: {
+                        Label("Sound", systemImage: "speaker.wave.2.fill")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(tinted: true, active: hasSound)
+                    }
+
+                    let hasScore50 = chips.contains("score:>50")
+                    Button { toggleQuickToken("score:>50") } label: {
+                        Text("★ 50+")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(tinted: true, active: hasScore50)
+                    }
+
+                    Menu {
+                        Button("Top (All-Time)") { activeSort = "top"; onApply(activeQuery, "top") }
+                        Button("Trending") { activeSort = "hot"; onApply(activeQuery, "hot") }
+                        Button("New") { activeSort = "new"; onApply(activeQuery, "new") }
+                        Button("Random") { activeSort = "random"; onApply(activeQuery, "random") }
+                    } label: {
+                        let sortLabel = activeSort == "top" ? "Top" : (activeSort == "new" ? "New" : (activeSort == "random" ? "Random" : "Trending"))
+                        Label("Sort: \(sortLabel)", systemImage: "arrow.up.arrow.down")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .liquidGlassCapsule(tinted: true)
+                    }
+                }
+            }
+
+            // R9: Curated quick-discovery strip
+            let blocked = Set(store.data.algorithm.blockedTags.map { $0.lowercased() })
+                .union(SmartTasteEngine.shared.state.suppressedTags.map { $0.lowercased() })
+            let quickTags = Rule34API.curatedQuickTags.filter { !blocked.contains($0.lowercased()) && !chips.contains($0) }
+            if !quickTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(quickTags.prefix(12), id: \.self) { tag in
+                            Button {
+                                appendTag(tag)
+                            } label: {
+                                Text("#\(tag)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.white.opacity(0.08), in: Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .foregroundStyle(.white)
+        .onChange(of: inputText) { _, val in
+            acTask?.cancel()
+            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { suggestions = []; return }
+            acTask = Task {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                let fetched = await Rule34API.shared.autocomplete(trimmed)
+                await MainActor.run { suggestions = fetched }
+            }
+        }
+    }
+}
+
+// MARK: - R7: Aspect-Aware Rule34 Masonry / Gallery Grid View (Preserves Scroll Position)
+
+struct Rule34MainGridView: View {
+    @ObservedObject var model: FeedModel
+    var onSelectPost: (Gif) -> Void
+
+    @EnvironmentObject var store: UserStore
+    @State private var columnCount: Int = 2
+
+    private func formatDuration(_ sec: Double?) -> String? {
+        guard let sec, sec > 0 else { return nil }
+        let s = Int(sec)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if model.items.isEmpty && model.isLoading {
+                Spacer()
+                ProgressView().tint(Theme.accent).scaleEffect(1.2)
+                Spacer()
+            } else if model.items.isEmpty {
+                Spacer()
+                VStack(spacing: 10) {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 32))
+                        .foregroundStyle(.white.opacity(0.55))
+                    Text(model.errorText ?? "No Rule34 posts found.")
+                        .font(.subheadline)
+                        .foregroundStyle(.white.opacity(0.75))
+                    Button("Retry") {
+                        Task { await model.refresh() }
+                    }
+                    .font(.caption.bold())
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .liquidGlassCapsule(active: true)
+                }
+                Spacer()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVGrid(
+                        columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columnCount),
+                        spacing: 6
+                    ) {
+                        ForEach(model.items) { gif in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onSelectPost(gif)
+                            } label: {
+                                r34GridTile(gif)
+                            }
+                            .buttonStyle(.plain)
+                            .onAppear { model.onItemAppear(gif) }
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
+                    .padding(.bottom, 120)
+
+                    if model.isLoading {
+                        ProgressView().tint(Theme.accent).padding(.vertical, 16)
+                    }
+                }
+            }
+        }
+        .background(Color.black)
+    }
+
+    private func r34GridTile(_ gif: Gif) -> some View {
+        let aspect = min(max(gif.knownAspect ?? 0.85, 0.6), 1.45)
+        let hasSound = (gif.title ?? "").lowercased().contains("sound") || gif.isRule34VideoPost
+        return ZStack(alignment: .bottomLeading) {
+            Color.white.opacity(0.06)
+                .aspectRatio(aspect, contentMode: .fit)
+                .overlay(
+                    RemoteImageView(
+                        url: gif.thumbURL,
+                        fallbackURLs: gif.posterFallbackURLs,
+                        fill: true,
+                        showSpinnerOnLoad: false,
+                        maxPixelSize: 420
+                    )
+                )
+                .clipped()
+
+            // Top-right media badges (MP4 / GIF / 🔊 / HD)
+            VStack {
+                HStack(spacing: 4) {
+                    Spacer()
+                    if !gif.isImage {
+                        Text(gif.isRule34VideoPost ? "HD MP4" : "MP4")
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                    } else if gif.isAnimatedGif {
+                        Text("GIF")
+                            .font(.system(size: 9.5, weight: .heavy))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.purple.opacity(0.8), in: Capsule())
+                    }
+                    if hasSound {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(4)
+                            .background(Color.black.opacity(0.72), in: Circle())
+                    }
+                }
+                .padding(6)
+                Spacer()
+            }
+
+            // Bottom overlay: duration + score ★
+            HStack {
+                if let dur = formatDuration(gif.duration) {
+                    Text(dur)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.7), in: Capsule())
+                }
+                Spacer()
+                if let score = gif.upvotes, score > 0 {
+                    Text("★ \(shortCount(score))")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.7), in: Capsule())
+                }
+            }
+            .padding(6)
+        }
+        .foregroundStyle(.white)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

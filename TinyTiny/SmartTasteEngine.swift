@@ -2,7 +2,6 @@ import Foundation
 import SwiftUI
 import UIKit
 import Vision
-import NaturalLanguage
 
 enum SourcePlatform: String, Codable, CaseIterable, Identifiable {
     case reddit
@@ -26,11 +25,87 @@ enum SourcePlatform: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TasteSessionMode: String, Codable, CaseIterable, Identifiable {
+    case balanced
+    case deepDive
+    case explore
+    case incognito
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .balanced: return "Balanced"
+        case .deepDive: return "Deep Dive"
+        case .explore: return "Explore"
+        case .incognito: return "Incognito"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .balanced: return "Balanced"
+        case .deepDive: return "Deep Dive"
+        case .explore: return "Explore"
+        case .incognito: return "Incognito"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .balanced: return "sparkles"
+        case .deepDive: return "target"
+        case .explore: return "safari.fill"
+        case .incognito: return "eye.slash.fill"
+        }
+    }
+}
+
+struct PostTasteBreakdown {
+    let totalScore: Double
+    let matchedTags: [(tag: String, weight: Double, isPinned: Bool)]
+    let creatorName: String?
+    let creatorScore: Double
+    let subredditName: String?
+    let subredditScore: Double
+    let platform: SourcePlatform
+    let sourceWeight: Double
+    let visualScore: Double?
+}
+
 struct ForYouSourceSettings: Codable, Equatable {
     var includeReddit: Bool = true
     var includeX: Bool = true
     var includeOnlyFans: Bool = true
     var includeInstagram: Bool = false
+    var includeRule34: Bool = false
+    var includeLongVideos: Bool = false
+
+    init(
+        includeReddit: Bool = true,
+        includeX: Bool = true,
+        includeOnlyFans: Bool = true,
+        includeInstagram: Bool = false,
+        includeRule34: Bool = false,
+        includeLongVideos: Bool = false
+    ) {
+        self.includeReddit = includeReddit
+        self.includeX = includeX
+        self.includeOnlyFans = includeOnlyFans
+        self.includeInstagram = includeInstagram
+        self.includeRule34 = includeRule34
+        self.includeLongVideos = includeLongVideos
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        includeReddit = (try? c.decodeIfPresent(Bool.self, forKey: .includeReddit)) ?? true
+        includeX = (try? c.decodeIfPresent(Bool.self, forKey: .includeX)) ?? true
+        includeOnlyFans = (try? c.decodeIfPresent(Bool.self, forKey: .includeOnlyFans)) ?? true
+        includeInstagram = (try? c.decodeIfPresent(Bool.self, forKey: .includeInstagram)) ?? false
+        includeRule34 = (try? c.decodeIfPresent(Bool.self, forKey: .includeRule34)) ?? false
+        includeLongVideos = (try? c.decodeIfPresent(Bool.self, forKey: .includeLongVideos)) ?? false
+    }
 }
 
 struct TasteV2Data: Codable {
@@ -56,6 +131,8 @@ struct TasteV2Data: Codable {
         "long": 0.95
     ]
     var sourceSettings: ForYouSourceSettings = ForYouSourceSettings()
+    var explorationRatio: Double = 0.18
+    var lastDecayAt: TimeInterval = 0
 
     init() {}
 
@@ -78,6 +155,8 @@ struct TasteV2Data: Codable {
             "reddit": 1.0, "x": 1.0, "onlyfans": 1.0, "instagram": 0.75, "rule34": 0.9, "long": 0.95
         ]
         sourceSettings = (try? c.decodeIfPresent(ForYouSourceSettings.self, forKey: .sourceSettings)) ?? ForYouSourceSettings()
+        explorationRatio = min(max((try? c.decodeIfPresent(Double.self, forKey: .explorationRatio)) ?? 0.18, 0.0), 0.5)
+        lastDecayAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .lastDecayAt)) ?? 0
     }
 }
 
@@ -191,6 +270,15 @@ final class SmartTasteEngine: ObservableObject {
     @Published var state: TasteV2Data {
         didSet { scheduleSave() }
     }
+    @Published var sessionMode: TasteSessionMode = .balanced
+
+    var isIncognito: Bool { sessionMode == .incognito }
+
+    var positiveVisualCount: Int { state.positiveVisualPrints.count }
+    var negativeVisualCount: Int { state.negativeVisualPrints.count }
+
+    /// Posted whenever a batch of visual similarity scores finishes computing so FeedModel can re-rank the unviewed queue tail.
+    static let visualScoresUpdatedNotification = Notification.Name("TinyTiny.VisualScoresUpdated")
 
     private static let hiddenOFGendersDefaultsKey = "tinytiny.of.hidden_genders.v1"
 
@@ -212,9 +300,8 @@ final class SmartTasteEngine: ObservableObject {
     private var hiddenOFGenderSet = Set<String>()
     private var visualScoreMirror: [String: Double] = [:]
     private var sessionContextTags: [String: Double] = [:] // Rolling co-visitation vector for tagless videos
+    private var sessionContextUpdatedAt: TimeInterval = Date().timeIntervalSince1970
     private var saveTask: Task<Void, Never>?
-    nonisolated(unsafe) private static var cachedWordEmbedding: NLEmbedding?
-    nonisolated(unsafe) private static var didWarmWordEmbedding = false
 
     /// Broad anatomical / generic descriptors that can shift ranking weight slightly
     /// but must NEVER be auto-blocked by pressing Dislike on a video.
@@ -270,12 +357,72 @@ final class SmartTasteEngine: ObservableObject {
         }
         self.suppressSaveDueToDecryptError = decryptFailed
         sanitizeStopTagsFromState()
+        applyWallClockDecayIfNeeded()
         rebuildSets()
         let pos = state.positiveVisualPrints
         let neg = state.negativeVisualPrints
         Task.detached(priority: .utility) {
             await VisualTasteAnalyzer.shared.hydrate(positiveData: pos, negativeData: neg)
         }
+    }
+
+    /// A3: Exponential wall-clock half-life decay (14-day half-life for long-term taste signals).
+    func applyWallClockDecayIfNeeded() {
+        let now = Date().timeIntervalSince1970
+        if state.lastDecayAt <= 0 {
+            state.lastDecayAt = now
+            return
+        }
+        let elapsed = now - state.lastDecayAt
+        guard elapsed >= 3600 else { return }
+        let days = elapsed / 86_400.0
+        let factor = pow(0.5, days / 14.0)
+
+        var next = state
+        next.creatorWatchStats = next.creatorWatchStats
+            .mapValues { $0 * factor }
+            .filter { abs($0.value) >= 0.15 }
+        next.tagPenalties = next.tagPenalties
+            .mapValues { $0 * factor }
+            .filter { abs($0.value) >= 0.5 }
+        next.sourceWeights = next.sourceWeights.mapValues { 1.0 + ($0 - 1.0) * factor }
+        var decayedClusters: [String: [String: Double]] = [:]
+        for (ck, map) in next.creatorLatentClusters {
+            let trimmed = map.mapValues { $0 * factor }.filter { $0.value >= 0.2 }
+            if !trimmed.isEmpty { decayedClusters[ck] = trimmed }
+        }
+        next.creatorLatentClusters = decayedClusters
+        next.lastDecayAt = now
+        state = next
+    }
+
+    /// A3: 2-hour half-life decay for rolling `sessionContextTags`.
+    private func decaySessionContextIfNeeded() {
+        let now = Date().timeIntervalSince1970
+        let elapsed = max(0, now - sessionContextUpdatedAt)
+        guard elapsed >= 60 else { return }
+        let hours = elapsed / 3600.0
+        let factor = pow(0.5, hours / 2.0)
+        sessionContextTags = sessionContextTags
+            .mapValues { $0 * factor }
+            .filter { $0.value > 0.2 }
+        sessionContextUpdatedAt = now
+    }
+
+    /// Word-boundary matcher so blocked/niche terms like "anal" never match "canal".
+    nonisolated static func matchesWordBoundary(_ keyword: String, in text: String, wordSet: Set<String>) -> Bool {
+        let kw = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !kw.isEmpty else { return false }
+        if wordSet.contains(kw) { return true }
+        let spaced = kw.replacingOccurrences(of: "_", with: " ")
+        if spaced != kw {
+            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: spaced) + "\\b"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+                return true
+            }
+        }
+        return false
     }
 
     /// Cleans out any previously polluted stop-tags (like `#onlyfans`, `#rule34`, `#ass`) from auto-suppressed lists.
@@ -388,6 +535,9 @@ final class SmartTasteEngine: ObservableObject {
     /// Called when the user positively engages (Like, Loop, Full Watch >= 8s, Bookmark, Download).
     /// Performs Co-Visitation transfer onto tagless posts & extracts Neural Vision FeaturePrint prototype.
     func recordPositiveEngagement(for post: Gif, intensity: Double, categories: [GoonedCategory]) {
+        guard !isIncognito else { return }
+        applyWallClockDecayIfNeeded()
+        decaySessionContextIfNeeded()
         recordPositivePlatformSignal(post, boost: min(0.22, intensity * 0.03))
         let directTags = Self.extractDirectTagsOnly(from: post, categories: categories)
 
@@ -396,6 +546,7 @@ final class SmartTasteEngine: ObservableObject {
         for t in directTags where !MediaMetaRegistry.isStopTag(t) {
             sessionContextTags[t] = min(15.0, (sessionContextTags[t] ?? 0) + intensity)
         }
+        sessionContextUpdatedAt = Date().timeIntervalSince1970
 
         if let cKey = Self.creatorClusterKey(for: post) {
             state.creatorWatchStats[cKey] = min(50.0, (state.creatorWatchStats[cKey] ?? 0) + intensity * 1.4)
@@ -420,6 +571,7 @@ final class SmartTasteEngine: ObservableObject {
     }
 
     func recordFastSkip(for post: Gif, categories: [GoonedCategory]) {
+        guard !isIncognito else { return }
         if let cKey = Self.creatorClusterKey(for: post) {
             let cur = state.creatorWatchStats[cKey] ?? 0
             state.creatorWatchStats[cKey] = max(-18.0, cur - 1.1)
@@ -451,16 +603,18 @@ final class SmartTasteEngine: ObservableObject {
         }
     }
 
-    /// Pre-evaluates visual feature-print similarity for a batch of candidate posts in background.
-    func precomputeVisualSimilarity(for posts: [Gif]) {
+    /// A5: Pre-evaluates visual feature-print similarity for a batch of candidate posts in background,
+    /// then notifies observers so the unviewed queue tail can be re-ranked asynchronously.
+    func precomputeVisualSimilarity(for posts: [Gif], onBatchComplete: (() -> Void)? = nil) {
         guard !state.positiveVisualPrints.isEmpty || !state.negativeVisualPrints.isEmpty else { return }
-        let candidates: [(String, URL)] = posts.prefix(12).compactMap { post in
+        let candidates: [(String, URL)] = posts.prefix(16).compactMap { post in
             guard visualScoreMirror[post.id] == nil,
                   let thumbURL = post.thumbURL ?? post.posterURL else { return nil }
             return (post.id, thumbURL)
         }
         guard !candidates.isEmpty else { return }
         Task.detached(priority: .utility) {
+            var updatedAny = false
             for (pid, thumbURL) in candidates {
                 let img: UIImage?
                 if let cached = await MediaImageLoader.shared.cached(thumbURL, maxPixelSize: 320) {
@@ -473,7 +627,14 @@ final class SmartTasteEngine: ObservableObject {
                 await MainActor.run {
                     self.visualScoreMirror[pid] = s
                 }
+                updatedAny = true
                 await Task.yield()
+            }
+            if updatedAny {
+                await MainActor.run {
+                    onBatchComplete?()
+                    NotificationCenter.default.post(name: Self.visualScoresUpdatedNotification, object: nil)
+                }
             }
         }
     }
@@ -507,7 +668,7 @@ final class SmartTasteEngine: ObservableObject {
         return false
     }
 
-    /// Checks whether the user has positive affinity for a tag/archetype (via Likes, Watch Time, or Pinned Tags).
+    /// A3: Checks whether the user has strong positive affinity for a tag/archetype (via explicit Pin or weight >= 6.0).
     /// Protected tags are NEVER auto-blocked or penalized when the user dislikes a mixed-tag video.
     func isUserLikedOrPinnedTag(_ tag: String) -> Bool {
         let lower = tag.lowercased()
@@ -515,10 +676,7 @@ final class SmartTasteEngine: ObservableObject {
         if algo.boostedTags.contains(where: { $0.caseInsensitiveCompare(lower) == .orderedSame }) {
             return true
         }
-        if (algo.tagWeights[lower] ?? 0) >= 0.8 {
-            return true
-        }
-        if (sessionContextTags[lower] ?? 0) >= 2.0 {
+        if (algo.tagWeights[lower] ?? 0) >= 6.0 {
             return true
         }
         return false
@@ -831,6 +989,71 @@ final class SmartTasteEngine: ObservableObject {
         state.tagPenalties.removeValue(forKey: lower)
     }
 
+    func muteCreatorOnly(_ creator: String) {
+        let lower = creator.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "@", with: "")
+        guard !lower.isEmpty,
+              !["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(lower) else { return }
+        if suppressedCreatorSet.insert(lower).inserted {
+            state.suppressedCreators.append(lower)
+        }
+        state.creatorWatchStats["creator:\(lower)"] = -20.0
+    }
+
+    func unmuteCreator(_ creator: String) {
+        let lower = creator.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            .replacingOccurrences(of: "@", with: "")
+        suppressedCreatorSet.remove(lower)
+        state.suppressedCreators.removeAll { $0.lowercased() == lower }
+        state.creatorWatchStats.removeValue(forKey: "creator:\(lower)")
+    }
+
+    func clearVisualTaste() {
+        var next = state
+        next.positiveVisualPrints.removeAll()
+        next.negativeVisualPrints.removeAll()
+        state = next
+        visualScoreMirror.removeAll()
+        Task.detached(priority: .utility) {
+            await VisualTasteAnalyzer.shared.reset()
+        }
+    }
+
+    func visualScore(for postId: String) -> Double? {
+        visualScoreMirror[postId]
+    }
+
+    /// U2: Generates a human-readable breakdown of why a post was ranked for the user.
+    func explainScore(for post: Gif, store: UserStore) -> PostTasteBreakdown {
+        let algo = store.data.algorithm
+        let tags = Self.extractExtendedTags(from: post, categories: store.categories)
+        let pinnedSet = Set(algo.boostedTags.map { (PornTagCatalog.normalize($0, categories: store.categories) ?? $0).lowercased() })
+        let matchedTags: [(tag: String, weight: Double, isPinned: Bool)] = tags.map { t in
+            let w = (algo.tagWeights[t] ?? 0) + (state.tagPenalties[t] ?? 0)
+            let isPinned = pinnedSet.contains(t)
+            return (tag: t, weight: w, isPinned: isPinned)
+        }
+        .sorted { abs($0.weight) + ($0.isPinned ? 20 : 0) > abs($1.weight) + ($1.isPinned ? 20 : 0) }
+
+        let authorLower = post.author?.lowercased() ?? ""
+        let creatorScore = authorLower.isEmpty ? 0 : (algo.creatorWeights[authorLower] ?? 0)
+        let subLower = post.subreddit?.lowercased() ?? ""
+        let subScore = subLower.isEmpty ? 0 : (algo.subredditWeights[subLower] ?? 0)
+        let plat = Self.platform(for: post)
+        let sw = state.sourceWeights[plat.rawValue] ?? 1.0
+        return PostTasteBreakdown(
+            totalScore: store.scorePost(post),
+            matchedTags: matchedTags,
+            creatorName: post.author,
+            creatorScore: creatorScore,
+            subredditName: post.subreddit,
+            subredditScore: subScore,
+            platform: plat,
+            sourceWeight: sw,
+            visualScore: visualScoreMirror[post.id]
+        )
+    }
+
     func recordPositivePlatformSignal(_ post: Gif, boost: Double = 0.08) {
         let plat = Self.platform(for: post).rawValue
         let cur = state.sourceWeights[plat] ?? 1.0
@@ -841,6 +1064,7 @@ final class SmartTasteEngine: ObservableObject {
 
     func scoreAdjustment(for post: Gif, categories: [GoonedCategory]) -> Double {
         if isDisliked(post) { return -1000.0 }
+        decaySessionContextIfNeeded()
         var adj = 0.0
 
         // 1. Direct + Inherited Creator-Cluster Tags (`SimClusters`)
@@ -858,24 +1082,30 @@ final class SmartTasteEngine: ObservableObject {
         }
 
         // 2. Tagless Video Recovery via Creator Latent Cluster & Session Co-Visitation
+        // A2: Avoid creator triple-counting (UserStore already scores creatorWeights * 1.6).
         if let cKey = Self.creatorClusterKey(for: post) {
             if let watchScore = state.creatorWatchStats[cKey] {
-                adj += watchScore * 1.35
+                let authorLower = post.author?.lowercased() ?? ""
+                let hasDirectCreatorWeight = !authorLower.isEmpty && (UserStore.shared.data.algorithm.creatorWeights[authorLower] ?? 0) != 0
+                let factor = hasDirectCreatorWeight ? 0.35 : 0.85
+                adj += min(max(watchScore * factor, -16.0), 10.0)
             }
             if let cluster = state.creatorLatentClusters[cKey] {
                 var clusterMatch = 0.0
                 for (cTag, cStrength) in cluster {
                     let userW = algoWeights[cTag] ?? 0
                     if userW > 0 {
-                        clusterMatch += min(userW * (cStrength / 10.0), 8.0)
+                        clusterMatch += min(userW * (cStrength / 12.0), 6.0)
                     } else if suppressedTagSet.contains(cTag) {
                         clusterMatch -= 18.0
                     }
                     if let sW = sessionContextTags[cTag] {
-                        clusterMatch += min(sW * 0.45, 4.5)
+                        clusterMatch += min(sW * 0.40, 4.0)
                     }
                 }
-                adj += min(max(clusterMatch, -30.0), 24.0)
+                // Dampen cluster bonus when post already has direct tags to prevent double-counting
+                let directTagDampen = tags.count >= 2 ? 0.5 : 1.0
+                adj += min(max(clusterMatch * directTagDampen, -24.0), 14.0)
             }
         }
 
@@ -1054,7 +1284,7 @@ final class SmartTasteEngine: ObservableObject {
         )
         for rule in extraOrientationAndNicheRules {
             for kw in rule.keywords {
-                if words.contains(kw) || (kw.count >= 5 && blob.contains(kw)) {
+                if Self.matchesWordBoundary(kw, in: blob, wordSet: words) {
                     add(rule.canonical)
                     break
                 }
@@ -1079,7 +1309,6 @@ final class SmartTasteEngine: ObservableObject {
                 add("trans_man")
                 if !isFemboyOrTrans { add("gay") }
             case "trans_woman":
-                add("trans")
                 add("trans_woman")
             case "nonbinary":
                 if !isFemboyOrTrans { add("nonbinary") }
@@ -1097,65 +1326,73 @@ final class SmartTasteEngine: ObservableObject {
         return tags
     }
 
+    /// A2: Blends pinned tags (60%) + learned/session tags (40%) so pinning tags never starves learned taste.
     func activeQueryTags(pinned: [String], blocked: [String], count: Int = 6) -> [String] {
+        decaySessionContextIfNeeded()
         let blockedLower = Set(blocked.map { $0.lowercased() }).union(suppressedTagSet)
         var result: [String] = []
         var seen = Set<String>()
 
-        func appendIfValid(_ raw: String) {
+        func appendIfValid(_ raw: String) -> Bool {
             let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .replacingOccurrences(of: " ", with: "_")
             guard !clean.isEmpty,
                   !seen.contains(clean),
                   !blockedLower.contains(clean),
-                  !MediaMetaRegistry.isStopTag(clean) else { return }
+                  !MediaMetaRegistry.isStopTag(clean) else { return false }
             seen.insert(clean)
             result.append(clean)
-        }
-
-        for p in pinned {
-            appendIfValid(p)
-            if result.count >= count { return result }
+            return true
         }
 
         let weighted = UserStore.shared.data.algorithm.tagWeights
             .filter { $0.value > 0.35 }
             .sorted { $0.value > $1.value }
             .map(\.key)
-        for t in weighted {
-            appendIfValid(t)
-            if result.count >= count { return result }
-        }
-
         let sessionSorted = sessionContextTags
             .filter { $0.value > 0.25 }
             .sorted { $0.value > $1.value }
             .map(\.key)
-        for t in sessionSorted {
-            appendIfValid(t)
+        let learnedPool = weighted + sessionSorted
+
+        // Reserve 60% for pinned tags when learned tags exist; otherwise fill freely
+        let pinnedLimit = learnedPool.isEmpty ? count : max(1, Int(round(Double(count) * 0.6)))
+        var pinnedAdded = 0
+        for p in pinned {
+            if pinnedAdded >= pinnedLimit || result.count >= count { break }
+            if appendIfValid(p) { pinnedAdded += 1 }
+        }
+
+        for t in learnedPool {
             if result.count >= count { return result }
+            _ = appendIfValid(t)
+        }
+
+        // Top up from any remaining pinned tags if learned pool didn't fill all slots
+        for p in pinned {
+            if result.count >= count { return result }
+            _ = appendIfValid(p)
         }
 
         return result
     }
 
+    /// A4: Strictly emits ONLY valid OnlyFans creator IDs (`of:` watch stats + followed OF creators),
+    /// never leaking Reddit/X `creator:` or `sub:` keys into `/similar` API calls!
     func topOnlyFansSeedHandles(limit: Int = 8) -> [String] {
         var scores: [String: Double] = [:]
         for (raw, w) in state.creatorWatchStats where w > 0.3 {
             let lower = raw.lowercased()
-            if lower.hasPrefix("r/") || lower.hasPrefix("x:") || lower.hasPrefix("ig:") { continue }
-            let clean = lower.hasPrefix("of:") ? String(lower.dropFirst(3)) : raw
-            let trimmed = clean.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !suppressedCreatorSet.contains(trimmed.lowercased()) else { continue }
-            scores[trimmed, default: 0] += w
+            guard lower.hasPrefix("of:") else { continue }
+            let clean = String(raw.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, !suppressedCreatorSet.contains(clean.lowercased()) else { continue }
+            scores[clean, default: 0] += w
         }
-        for (raw, w) in UserStore.shared.data.algorithm.creatorWeights where w > 0.5 {
-            let lower = raw.lowercased()
-            if lower.hasPrefix("r/") || lower.hasPrefix("x:") || lower.hasPrefix("ig:") { continue }
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, !suppressedCreatorSet.contains(trimmed.lowercased()) else { continue }
-            scores[trimmed, default: 0] += w
+        for creator in UserStore.shared.data.followedOFCreators {
+            let cleanId = creator.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanId.isEmpty, !suppressedCreatorSet.contains(cleanId.lowercased()) else { continue }
+            scores[cleanId, default: 0] += 8.0
         }
         return scores
             .sorted { $0.value > $1.value }

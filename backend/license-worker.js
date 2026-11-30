@@ -104,8 +104,22 @@ function formatRemaining(rec) {
   return `${h}h ${m}m left`;
 }
 
+function canonicalizeLicenseKey(rawKey) {
+  const cleaned = String(rawKey || "")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD\u00A0]/g, "")
+    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-")
+    .toUpperCase();
+  const embedded = cleaned.match(/TT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}/);
+  if (embedded) return embedded[0];
+  const alnum = cleaned.replace(/[^A-Z0-9]/g, "");
+  if (/^TT[A-Z0-9]{12}$/.test(alnum)) {
+    return `${alnum.slice(0, 2)}-${alnum.slice(2, 6)}-${alnum.slice(6, 10)}-${alnum.slice(10, 14)}`;
+  }
+  return cleaned.trim();
+}
+
 async function getLicense(env, rawKey) {
-  const key = String(rawKey || "").trim().toUpperCase();
+  const key = canonicalizeLicenseKey(rawKey);
   if (!key) return null;
   const raw = await env.LICENSES.get(`lic:${key}`);
   return safeJsonParse(raw, null);
@@ -431,7 +445,7 @@ function formatKeyDetails(rec) {
     return `  ${statusDot} ${platIcon} <b>${escapeHtmlTg(info.model || (isAndroid ? "Android" : "iPhone"))}</b> (${escapeHtmlTg(osLabel)}, v${escapeHtmlTg(info.app || "1.0")}) · <i>${agoStr}</i>`;
   });
   return [
-    `<b>${rec.key}</b>`,
+    `<code>${rec.key}</code>`,
     rec.admin ? `Role: <b>ADMIN</b>` : `Role: Standard`,
     `Status: <b>${formatRemaining(rec)}</b>`,
     `Devices: ${(rec.deviceIds || []).length}/${rec.maxDevices || 1}`,
@@ -2375,10 +2389,10 @@ function createHybridStore(db, kv) {
       if (row.expires_at !== null && row.expires_at <= nowSec()) {
         return { value: null, metadata: null };
       }
-      const metadata = row.metadata ? JSON.parse(row.metadata) : null;
+      const metadata = row.metadata ? safeJsonParse(row.metadata, null) : null;
       if (row.is_blob === 0) {
         const str = row.value ?? "";
-        if (type === "json") return { value: JSON.parse(str), metadata };
+        if (type === "json") return { value: safeJsonParse(str, null), metadata };
         if (type === "arrayBuffer") return { value: new TextEncoder().encode(str).buffer, metadata };
         return { value: str, metadata };
       }
@@ -2398,13 +2412,17 @@ function createHybridStore(db, kv) {
       }
       if (type === "arrayBuffer") return { value: merged.buffer, metadata };
       const decoded = new TextDecoder().decode(merged);
-      if (type === "json") return { value: JSON.parse(decoded), metadata };
+      if (type === "json") return { value: safeJsonParse(decoded, null), metadata };
       return { value: decoded, metadata };
     }
 
     // Fallback read from legacy KV so all existing keys/backups keep working seamlessly
     if (kv) {
-      return await kv.getWithMetadata(key, typeOrOptions);
+      try {
+        return await kv.getWithMetadata(key, typeOrOptions);
+      } catch {
+        return { value: null, metadata: null };
+      }
     }
     return { value: null, metadata: null };
   };
@@ -2562,6 +2580,7 @@ async function cleanupExpiredD1Keys(rawEnv) {
 
 export default {
   async fetch(request, rawEnv, ctx) {
+    try {
     const env = wrapEnvWithD1Store(rawEnv);
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -2624,10 +2643,12 @@ export default {
       const config = await getRemoteConfig(env);
       return json({
         valid: true,
+        key: rec.key,
         admin: Boolean(rec.admin),
         lifetime: Boolean(rec.lifetime),
         expiresAt: rec.expiresAt,
         durationLabel: rec.durationLabel,
+        serverTime: nowSec(),
         config,
       });
     }
@@ -2637,7 +2658,7 @@ export default {
       const body = await request.json().catch(() => ({}));
       const rec = await getLicense(env, body.key);
       const check = validateRecordAccess(rec, body.deviceId, { requireDeviceId: true, requireBoundDevice: true });
-      if (!check.ok) return json({ valid: false, error: check.error }, 200);
+      if (!check.ok) return json({ valid: false, error: check.error, serverTime: nowSec() }, 200);
 
       const dev = String(body.deviceId || "").trim();
       if (dev && (rec.deviceIds || []).includes(dev) && recordDeviceTelemetry(rec, dev, body.deviceInfo)) {
@@ -2647,10 +2668,12 @@ export default {
       const config = await getRemoteConfig(env);
       return json({
         valid: true,
+        key: rec.key,
         admin: Boolean(rec.admin),
         lifetime: Boolean(rec.lifetime),
         expiresAt: rec.expiresAt,
         durationLabel: rec.durationLabel,
+        serverTime: nowSec(),
         config,
       });
     }
@@ -3591,6 +3614,9 @@ export default {
       return json({ ok: true, service: "tinytiny-license" });
     }
     return json({ error: "Not found" }, 404);
+    } catch (err) {
+      return json({ valid: false, error: "Temporary server error. Please try again." }, 503);
+    }
   },
 
   async scheduled(event, rawEnv, ctx) {

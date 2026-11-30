@@ -22,6 +22,8 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 // iOS Swift JSONEncoder encodes Date as seconds since Jan 1, 2001 (Apple Reference Date = Unix - 978307200.0).
@@ -70,7 +72,9 @@ data class AlgorithmProfile(
     var subredditWeights: Map<String, Double> = emptyMap(),
     var creatorWeights: Map<String, Double> = emptyMap(),
     var videoPreference: Double = 0.5,
-    var totalSignals: Int = 0
+    var totalSignals: Int = 0,
+    var lastDecayAtSec: Double = 0.0,
+    var explorationRatio: Double = 0.18
 )
 
 @Serializable
@@ -106,7 +110,10 @@ data class UserData(
     var algorithm: AlgorithmProfile = AlgorithmProfile(),
     var removedLikedIDs: Map<String, Double> = emptyMap(),
     var removedDownloadedIDs: Map<String, Double> = emptyMap(),
-    var removedFollows: Map<String, Double> = emptyMap()
+    var removedFollows: Map<String, Double> = emptyMap(),
+    var r34AiFilterMode: String = "hide",
+    var savedRule34Tags: List<String> = emptyList(),
+    var coldStartDismissed: Boolean = false
 )
 
 class UserStore private constructor() {
@@ -122,6 +129,7 @@ class UserStore private constructor() {
     private val seenSet = ConcurrentHashMap.newKeySet<String>()
     private val seenList = mutableListOf<String>()
     val localAddedTimestamps = ConcurrentHashMap<String, Double>()
+    private val loopCountsByPost = ConcurrentHashMap<String, Int>()
 
     val data = MutableStateFlow(UserData())
     val categories = MutableStateFlow(GoonedCategory.defaultCategories)
@@ -577,6 +585,44 @@ class UserStore private constructor() {
         LicenseManager.scheduleCloudSync()
     }
 
+    // R1: Persistent Rule34 AI Filter mode ("hide" | "all" | "only")
+    fun setR34AiFilterMode(mode: String) {
+        val clean = if (mode in setOf("hide", "all", "only")) mode else "hide"
+        data.update { it.copy(r34AiFilterMode = clean) }
+        saveNow()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    // R9: Follow / Bookmark Rule34 tags (cloud-synced)
+    fun isSavedRule34Tag(tag: String): Boolean {
+        val clean = Rule34API.parseTags(tag).joinToString(" ")
+        if (clean.isEmpty()) return false
+        return data.value.savedRule34Tags.any { it.equals(clean, ignoreCase = true) }
+    }
+
+    fun toggleSavedRule34Tag(tag: String) {
+        val clean = Rule34API.parseTags(tag).joinToString(" ")
+        if (clean.isEmpty()) return
+        data.update { cur ->
+            val next = cur.savedRule34Tags.toMutableList()
+            val idx = next.indexOfFirst { it.equals(clean, ignoreCase = true) }
+            if (idx >= 0) next.removeAt(idx) else next.add(0, clean)
+            cur.copy(savedRule34Tags = next.distinct().take(60))
+        }
+        saveNow()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun dismissColdStart() {
+        data.update { it.copy(coldStartDismissed = true) }
+        saveNow()
+    }
+
+    fun setExplorationRatio(ratio: Double) {
+        val clamped = ratio.coerceIn(0.05, 0.45)
+        updateAlgorithm { it.copy(explorationRatio = clamped) }
+    }
+
     fun updateAlgorithm(transform: (AlgorithmProfile) -> AlgorithmProfile) {
         val cur = data.value
         data.value = cur.copy(algorithm = transform(cur.algorithm))
@@ -600,22 +646,33 @@ class UserStore private constructor() {
         scheduleSave()
     }
 
-    // Full iOS algorithm signal pipeline with 35-signal 0.92 decay, contrastive protection & videoPreference EMA
+    // A3: Exponential 14-day wall-clock half-life decay for AlgorithmProfile weights
+    private fun applyAlgorithmDecay(algo: AlgorithmProfile): AlgorithmProfile {
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val last = algo.lastDecayAtSec
+        if (last <= 0.0) return algo.copy(lastDecayAtSec = nowSec)
+        val elapsedSec = nowSec - last
+        if (elapsedSec < 21_600.0) return algo
+        val factor = 0.5.pow((elapsedSec / 86_400.0) / 14.0)
+        return algo.copy(
+            tagWeights = algo.tagWeights.mapValues { (_, v) -> v * factor }.filterValues { kotlin.math.abs(it) > 0.08 },
+            subredditWeights = algo.subredditWeights.mapValues { (_, v) -> v * factor }.filterValues { kotlin.math.abs(it) > 0.08 },
+            creatorWeights = algo.creatorWeights.mapValues { (_, v) -> v * factor }.filterValues { kotlin.math.abs(it) > 0.08 },
+            lastDecayAtSec = nowSec
+        )
+    }
+
+    // Full algorithm signal pipeline with 14-day wall-clock decay, contrastive protection & videoPreference EMA
     fun recordAlgorithmSignal(post: Gif, weight: Double) {
+        if (SmartTasteEngine.shared.isIncognito) return
         val cur = data.value
         if (!cur.settings.algorithmEnabled) return
         val cats = categories.value
-        val algo = cur.algorithm
-        var total = algo.totalSignals + 1
-        var subW = algo.subredditWeights.toMutableMap()
-        var creW = algo.creatorWeights.toMutableMap()
-        var tagW = algo.tagWeights.toMutableMap()
-
-        if (total % 35 == 0) {
-            subW = subW.mapValues { (_, v) -> v * 0.92 }.filterValues { kotlin.math.abs(it) > 0.08 }.toMutableMap()
-            creW = creW.mapValues { (_, v) -> v * 0.92 }.filterValues { kotlin.math.abs(it) > 0.08 }.toMutableMap()
-            tagW = tagW.mapValues { (_, v) -> v * 0.92 }.filterValues { kotlin.math.abs(it) > 0.08 }.toMutableMap()
-        }
+        val algo = applyAlgorithmDecay(cur.algorithm)
+        val total = algo.totalSignals + 1
+        val subW = algo.subredditWeights.toMutableMap()
+        val creW = algo.creatorWeights.toMutableMap()
+        val tagW = algo.tagWeights.toMutableMap()
 
         post.subreddit?.trim()?.lowercase()?.takeIf { it.isNotEmpty() && !MediaMetaRegistry.isStopTag(it) }?.let { sub ->
             subW[sub] = ((subW[sub] ?: 0.0) + weight).coerceIn(-12.0, 45.0)
@@ -627,7 +684,7 @@ class UserStore private constructor() {
         val tags = SmartTasteEngine.extractDirectTagsOnly(post, cats)
         val pinnedSet = algo.boostedTags.map { it.lowercase() }.toSet()
         for (t in tags) {
-            if (weight < 0 && (t in pinnedSet || (tagW[t] ?: 0.0) >= 2.2)) continue // contrastive protection
+            if (weight < 0 && (t in pinnedSet || (tagW[t] ?: 0.0) >= 6.0)) continue // A3: contrastive protection >= 6.0
             tagW[t] = ((tagW[t] ?: 0.0) + weight * 0.75).coerceIn(-12.0, 45.0)
         }
 
@@ -651,21 +708,80 @@ class UserStore private constructor() {
         scheduleSave()
     }
 
-    fun recordDwellSignal(post: Gif, secondsWatched: Double) {
-        if (!data.value.settings.algorithmEnabled) return
-        when {
-            secondsWatched >= 9.0 -> recordAlgorithmSignal(post, 3.2)
-            secondsWatched >= 3.8 -> recordAlgorithmSignal(post, 1.6)
-            secondsWatched < 1.6 -> {
-                recordAlgorithmSignal(post, -1.1)
-                SmartTasteEngine.shared.recordFastSkip(post, categories.value)
+    // A1: Duration-normalized engagement (short clips <= 6s watched to completion positive; long > 60s need >= 15s or >= 15%)
+    fun recordDwellSignal(post: Gif, secondsWatched: Double, isAutoScroll: Boolean = false) {
+        if (SmartTasteEngine.shared.isIncognito || !data.value.settings.algorithmEnabled) return
+        val dur = post.duration?.takeIf { it > 0.0 }
+        if (dur != null && !post.isImage) {
+            val completion = secondsWatched / dur
+            when {
+                dur <= 6.0 -> {
+                    // Short clip: watched to completion counts positive, NEVER fast-skip if >= 60% watched
+                    if (completion >= 0.75 || secondsWatched >= 3.5) {
+                        if (!isAutoScroll) recordAlgorithmSignal(post, 2.2)
+                    } else if (secondsWatched < 1.2 && completion < 0.45) {
+                        recordAlgorithmSignal(post, -0.9)
+                        SmartTasteEngine.shared.recordFastSkip(post, categories.value)
+                    }
+                }
+                dur > 60.0 -> {
+                    // Long video: require >= 15s or >= 15% completion before positive credit
+                    if (secondsWatched >= 30.0 || completion >= 0.30) {
+                        if (!isAutoScroll) recordAlgorithmSignal(post, 3.6)
+                    } else if (secondsWatched >= 15.0 || completion >= 0.15) {
+                        if (!isAutoScroll) recordAlgorithmSignal(post, 2.0)
+                    } else if (secondsWatched < 2.8) {
+                        recordAlgorithmSignal(post, -1.1)
+                        SmartTasteEngine.shared.recordFastSkip(post, categories.value)
+                    }
+                }
+                else -> {
+                    if (completion >= 0.65 || secondsWatched >= 9.0) {
+                        if (!isAutoScroll) recordAlgorithmSignal(post, 3.0)
+                    } else if (completion >= 0.30 || secondsWatched >= 3.8) {
+                        if (!isAutoScroll) recordAlgorithmSignal(post, 1.5)
+                    } else if (secondsWatched < 1.6 && completion < 0.22) {
+                        recordAlgorithmSignal(post, -1.1)
+                        SmartTasteEngine.shared.recordFastSkip(post, categories.value)
+                    }
+                }
+            }
+        } else {
+            when {
+                secondsWatched >= 8.0 -> if (!isAutoScroll) recordAlgorithmSignal(post, 2.8)
+                secondsWatched >= 3.5 -> if (!isAutoScroll) recordAlgorithmSignal(post, 1.4)
+                secondsWatched < 1.4 -> {
+                    recordAlgorithmSignal(post, -1.0)
+                    SmartTasteEngine.shared.recordFastSkip(post, categories.value)
+                }
             }
         }
     }
 
+    // A1: Cap loop credit at max 2 loops per post so leaving a 4s GIF looping doesn't hijack taste
     fun recordLoopSignal(post: Gif) {
-        if (!data.value.settings.algorithmEnabled) return
-        recordAlgorithmSignal(post, 3.8)
+        if (SmartTasteEngine.shared.isIncognito || !data.value.settings.algorithmEnabled) return
+        val count = loopCountsByPost.compute(post.id) { _, prev -> (prev ?: 0) + 1 } ?: 1
+        if (count > 2) return
+        if (loopCountsByPost.size > 500) loopCountsByPost.clear()
+        recordAlgorithmSignal(post, 2.6)
+    }
+
+    // A1: Explicit Follow (+6.0) / Unfollow (-4.0) / Share (+5.5) / Profile Visit (+2.5) / Unmute (+1.5)
+    fun recordFollowSignal(post: Gif, followed: Boolean) {
+        recordAlgorithmSignal(post, if (followed) 6.0 else -4.0)
+    }
+
+    fun recordShareSignal(post: Gif) {
+        recordAlgorithmSignal(post, 5.5)
+    }
+
+    fun recordProfileVisitSignal(post: Gif) {
+        recordAlgorithmSignal(post, 2.5)
+    }
+
+    fun recordUnmuteSignal(post: Gif) {
+        recordAlgorithmSignal(post, 1.5)
     }
 
     fun recordSearchSignal(query: String) {
@@ -694,10 +810,13 @@ class UserStore private constructor() {
         if (SmartTasteEngine.shared.isSuppressedInDiscovery(post, cats)) return true
         if (algo.blockedTags.isEmpty()) return false
         val blockedSet = algo.blockedTags.map { PornTagCatalog.normalize(it) }.toSet()
-        val tags = SmartTasteEngine.extractDirectTagsOnly(post, cats)
+        // A6: Use extractExtendedTags + A3: word-boundary regex matching
+        val tags = SmartTasteEngine.extractExtendedTags(post, cats)
         if (tags.any { it in blockedSet }) return true
         val hay = "${post.title ?: ""} ${post.subreddit ?: ""} ${post.author ?: ""}".lowercase()
-        return blockedSet.any { b -> b.length >= 4 && hay.contains(b.replace("_", " ")) }
+        return blockedSet.any { b ->
+            b.length >= 3 && SmartTasteEngine.wordBoundaryRegex(b.replace("_", " ")).containsMatchIn(hay)
+        }
     }
 
     fun adjustLearnedTag(tag: String, delta: Double) {
@@ -780,6 +899,7 @@ class UserStore private constructor() {
 
     fun resetAlgorithm() {
         updateAlgorithm { AlgorithmProfile() }
+        data.update { it.copy(coldStartDismissed = false) }
         SmartTasteEngine.shared.reset()
     }
 
@@ -788,16 +908,18 @@ class UserStore private constructor() {
         val algo = cur.algorithm
         val cats = categories.value
         val engine = SmartTasteEngine.shared
+        val vibe = engine.vibeMode.value
         var score = engine.scoreAdjustment(post, cats)
 
         val sub = post.subreddit?.trim()?.lowercase()
         if (!sub.isNullOrEmpty()) {
-            score += (algo.subredditWeights[sub] ?: 0.0) * 1.4
+            score += (algo.subredditWeights[sub] ?: 0.0) * 1.15
             if (cur.followedSubreddits.any { it.equals(sub, ignoreCase = true) }) score += 3.5
         }
         val author = post.author?.trim()?.lowercase()?.replace("@", "")
         if (!author.isNullOrEmpty()) {
-            score += (algo.creatorWeights[author] ?: 0.0) * 1.6
+            // A2: Stop creator triple-counting (lowered from 1.6 to 0.95)
+            score += (algo.creatorWeights[author] ?: 0.0) * 0.95
             if (cur.followedUsers.any { it.equals(author, ignoreCase = true) } ||
                 cur.followedXUsers.any { it.equals(author, ignoreCase = true) } ||
                 cur.followedIGUsers.any { it.equals(author, ignoreCase = true) } ||
@@ -808,47 +930,145 @@ class UserStore private constructor() {
         val tags = SmartTasteEngine.extractExtendedTags(post, cats)
         val boostedSet = algo.boostedTags.map { PornTagCatalog.normalize(it) }.toSet()
         val hay = "${post.title ?: ""} ${post.subreddit ?: ""} ${post.author ?: ""}".lowercase()
+        var rawTagSum = 0.0
+        var pinnedHits = 0
         var relatedSynergy = 0.0
         for (t in tags) {
-            if (t in boostedSet) score += 48.0
-            score += (algo.tagWeights[t] ?: 0.0) * 1.9
+            if (t in boostedSet) pinnedHits++
+            rawTagSum += (algo.tagWeights[t] ?: 0.0) * 1.9
             PornTagCatalog.relatedTags[t]?.forEach { rel ->
                 val rw = algo.tagWeights[rel] ?: 0.0
-                if (rw >= 2.5) relatedSynergy += rw * 0.32
+                if (rw >= 2.5) relatedSynergy += rw * 0.28
             }
         }
         for (b in boostedSet) {
-            if (b !in tags && b.length >= 3 && hay.contains(b.replace("_", " "))) score += 48.0
+            if (b !in tags && b.length >= 3 && SmartTasteEngine.wordBoundaryRegex(b.replace("_", " ")).containsMatchIn(hay)) {
+                pinnedHits++
+            }
         }
-        score += minOf(7.0, relatedSynergy)
+        // A2: Dampen multi-tag sum (sum / sqrt(max(1, tagCount))) + lower pinned spike from +48 to +18
+        val dampenedTagScore = rawTagSum / sqrt(maxOf(1, tags.size).toDouble())
+        val pinnedBonus = if (pinnedHits > 0) 18.0 + minOf(12.0, (pinnedHits - 1) * 5.0) else 0.0
+        val affinityMultiplier = when (vibe) {
+            FeedVibeMode.DEEP_DIVE -> 1.35
+            FeedVibeMode.EXPLORE -> 0.72
+            else -> 1.0
+        }
+        score += (dampenedTagScore + pinnedBonus + minOf(7.0, relatedSynergy)) * affinityMultiplier
 
-        if (!post.isImage) score += (algo.videoPreference - 0.5) * 4.0
+        // A2: Fix image preference bonus when videoPreference < 0.5
+        if (!post.isImage) {
+            score += (algo.videoPreference - 0.5) * 4.0
+        } else {
+            score += (0.5 - algo.videoPreference) * 4.0
+        }
         val up = post.upvotes ?: 0
         if (up > 1) score += minOf(2.2, log10(up.toDouble()) * 0.55)
-        score += Random.nextDouble(-0.65, 0.65)
+        score += Random.nextDouble(-0.55, 0.55)
         return score
     }
 
-    // Full iOS 75/25 Exploit-Explore ranking with jitter & blocked filtering
+    // A2: Rebuilt Ranking with High-Quality Novel Exploration + Sliding-Window Diversity Re-Ranker
     fun rankWithAlgorithm(posts: List<Gif>): List<Gif> {
         val filtered = posts.filter { !isBlockedByAlgorithm(it) }
         if (!data.value.settings.algorithmEnabled || filtered.size <= 3) return filtered.shuffled()
         val cats = categories.value
+        val algo = data.value.algorithm
         for (p in filtered) SmartTasteEngine.shared.ingestPostIntoCreatorGraph(p, cats, boost = 0.4)
 
-        val scored = filtered.map { it to scorePost(it) }.sortedByDescending { it.second }.map { it.first }
-        val exploitCut = maxOf(1, (scored.size * 3) / 4)
-        val exploit = scored.take(exploitCut).toMutableList()
-        val explore = scored.drop(exploitCut).shuffled().toMutableList()
+        val scoredPairs = filtered.map { it to scorePost(it) }.sortedByDescending { it.second }
+        val vibe = SmartTasteEngine.shared.vibeMode.value
+        val exploreFrac = when (vibe) {
+            FeedVibeMode.DEEP_DIVE -> 0.06
+            FeedVibeMode.EXPLORE -> 0.35
+            else -> algo.explorationRatio.coerceIn(0.05, 0.45)
+        }
 
-        val result = mutableListOf<Gif>()
-        var counter = 0
-        while (exploit.isNotEmpty() || explore.isNotEmpty()) {
-            val pickExplore = (counter % 4 == 3) && explore.isNotEmpty()
-            if (pickExplore) result.add(explore.removeAt(0))
-            else if (exploit.isNotEmpty()) result.add(exploit.removeAt(0))
-            else result.add(explore.removeAt(0))
-            counter++
+        // Split into exploit vs novel high-quality non-penalized exploration (score >= 0.0, NEVER bottom rejects!)
+        val seenTags = algo.tagWeights.keys
+        val novelGood = mutableListOf<Gif>()
+        val exploitPool = mutableListOf<Gif>()
+        val lowerPool = mutableListOf<Gif>()
+
+        val targetExploreCount = maxOf(1, (scoredPairs.size * exploreFrac).toInt())
+        for ((idx, pair) in scoredPairs.withIndex()) {
+            val (post, sc) = pair
+            val postTags = SmartTasteEngine.extractDirectTagsOnly(post, cats)
+            val isNovel = postTags.isEmpty() || postTags.any { it !in seenTags }
+            if (idx >= 2 && sc >= 0.0 && isNovel && novelGood.size < targetExploreCount) {
+                novelGood.add(post)
+            } else if (sc >= 0.0) {
+                exploitPool.add(post)
+            } else {
+                lowerPool.add(post)
+            }
+        }
+        novelGood.shuffle()
+
+        val interleaved = mutableListOf<Gif>()
+        val exploreInterval = maxOf(3, (1.0 / exploreFrac).toInt())
+        var idx = 0
+        while (exploitPool.isNotEmpty() || novelGood.isNotEmpty()) {
+            val pickExplore = (idx > 0 && idx % exploreInterval == exploreInterval - 1) && novelGood.isNotEmpty()
+            if (pickExplore) interleaved.add(novelGood.removeAt(0))
+            else if (exploitPool.isNotEmpty()) interleaved.add(exploitPool.removeAt(0))
+            else interleaved.add(novelGood.removeAt(0))
+            idx++
+        }
+        interleaved.addAll(lowerPool)
+
+        return applyDiversityReranker(interleaved, cats)
+    }
+
+    // A2: Sliding-window diversity re-ranker:
+    // - Max 1 post per creator in 6 posts
+    // - Max 2 posts per subreddit/niche in 5 posts
+    // - Avoid back-to-back identical primary tag
+    private fun applyDiversityReranker(ordered: List<Gif>, cats: List<GoonedCategory>): List<Gif> {
+        if (ordered.size <= 3) return ordered
+        val remaining = ordered.toMutableList()
+        val result = ArrayList<Gif>(ordered.size)
+        val primaryTagCache = HashMap<String, String?>()
+
+        fun primaryTag(g: Gif): String? = primaryTagCache.getOrPut(g.id) {
+            SmartTasteEngine.extractDirectTagsOnly(g, cats).firstOrNull()
+        }
+        fun creatorId(g: Gif): String? = SmartTasteEngine.creatorClusterKey(g)
+        fun subId(g: Gif): String? = g.subreddit?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        while (remaining.isNotEmpty()) {
+            val recentCreators = result.takeLast(5).mapNotNull { creatorId(it) }.toSet()
+            val recentSubs = result.takeLast(4).mapNotNull { subId(it) }
+            val lastTag = result.lastOrNull()?.let { primaryTag(it) }
+
+            var bestIdx = 0
+            var foundClean = false
+            val lookahead = minOf(remaining.size, 14)
+            for (i in 0 until lookahead) {
+                val cand = remaining[i]
+                val cKey = creatorId(cand)
+                val sKey = subId(cand)
+                val pTag = primaryTag(cand)
+                val creatorClash = cKey != null && cKey in recentCreators
+                val subClash = sKey != null && recentSubs.count { it == sKey } >= 2
+                val tagClash = lastTag != null && pTag != null && pTag == lastTag
+                if (!creatorClash && !subClash && !tagClash) {
+                    bestIdx = i
+                    foundClean = true
+                    break
+                }
+            }
+            if (!foundClean) {
+                // Soft fallback: at least avoid creator clash if possible
+                for (i in 0 until lookahead) {
+                    val cKey = creatorId(remaining[i])
+                    if (cKey == null || cKey !in recentCreators) {
+                        bestIdx = i
+                        break
+                    }
+                }
+            }
+            result.add(remaining.removeAt(bestIdx))
         }
         return result
     }
@@ -1059,10 +1279,10 @@ object PornTagCatalog {
     )
 
     val canonicalTags: Set<String> = setOf(
-        "amateur", "anal", "asian", "ass", "ahegao", "bbw", "bdsm", "big_ass", "big_cock",
+        "amateur", "anal", "asian", "ass", "ahegao", "bara", "bbc", "bbw", "bdsm", "big_ass", "big_cock",
         "big_tits", "bimbo", "blonde", "blowjob", "bondage", "boobs", "brunette", "bukkake",
         "camgirl", "chubby", "college", "cosplay", "couple", "creampie", "cuckold", "cumshot",
-        "curvy", "deepthroat", "doggystyle", "dp", "ebony", "edging", "exhibitionist", "facefuck",
+        "curvy", "deepthroat", "dildo", "doggystyle", "dp", "ebony", "edging", "exhibitionist", "facefuck",
         "facial", "feet", "femboy", "femdom", "fisting", "footjob", "freeuse", "furry", "futanari",
         "gangbang", "gay", "goth", "group", "handjob", "hardcore", "hentai", "homemade", "hotwife",
         "indian", "interracial", "jav", "joi", "latina", "lesbian", "lingerie", "masturbation",
@@ -1070,8 +1290,8 @@ object PornTagCatalog {
         "paizuri", "panties", "pawg", "pegging", "petite", "pierced", "pov", "pregnant", "public",
         "pussy", "redhead", "riding", "rimjob", "rough", "rule34", "selfie", "shemale", "shibari",
         "shower", "sissy", "small_tits", "solo", "sound", "spanking", "squirt", "stepmom",
-        "stockings", "striptease", "tattooed", "tattoos", "tease", "threesome", "titfuck",
-        "toys", "trans_woman", "uniform", "vintage", "voyeur", "yaoi", "3d", "animated"
+        "stockings", "striptease", "tattooed", "tattoos", "tease", "thick", "threesome", "titfuck",
+        "toys", "trans_woman", "twink", "uniform", "vintage", "voyeur", "yaoi", "3d", "animated"
     )
 
     val aliases: Map<String, String> = mapOf(
@@ -1082,7 +1302,7 @@ object PornTagCatalog {
         "bigtits" to "big_tits", "bigboobs" to "big_tits", "busty" to "big_tits", "hugetits" to "big_tits", "stacked" to "big_tits",
         "tits" to "boobs", "titties" to "boobs", "breasts" to "boobs",
         "smalltits" to "small_tits", "ittybitty" to "small_tits", "flatchest" to "small_tits",
-        "bbc" to "interracial", "bwc" to "big_cock", "bigdick" to "big_cock", "hung" to "big_cock",
+        "bwc" to "big_cock", "bigdick" to "big_cock", "hung" to "big_cock",
         "redheads" to "redhead", "ginger" to "redhead",
         "trans" to "trans_woman", "tgirl" to "trans_woman", "transgirl" to "trans_woman", "transwoman" to "trans_woman", "mtf" to "trans_woman", "ladyboy" to "trans_woman",
         "futa" to "futanari", "dickgirl" to "futanari",
@@ -1092,7 +1312,7 @@ object PornTagCatalog {
         "japanese" to "asian", "korean" to "asian", "chinese" to "asian",
         "mexican" to "latina", "colombian" to "latina", "brazilian" to "latina",
         "mommy" to "milf", "cougar" to "milf",
-        "dildo" to "toys", "vibrator" to "toys", "buttplug" to "toys",
+        "vibrator" to "toys", "buttplug" to "toys",
         "cum" to "cumshot", "jizz" to "cumshot", "load" to "cumshot",
         "squirting" to "squirt",
         "cowgirl" to "riding", "reversecowgirl" to "riding",
@@ -1106,8 +1326,8 @@ object PornTagCatalog {
         "foot" to "feet", "soles" to "feet", "toes" to "feet",
         "tattoo" to "tattoos", "inked" to "tattoos", "alt" to "goth",
         "tiny" to "petite", "spinner" to "petite",
-        "thick" to "curvy", "thicc" to "curvy", "slimthick" to "curvy",
-        "bara" to "yaoi", "m4m" to "gay", "twink" to "gay"
+        "thicc" to "thick", "slimthick" to "thick",
+        "m4m" to "gay"
     )
 
     val relatedTags: Map<String, List<String>> = mapOf(

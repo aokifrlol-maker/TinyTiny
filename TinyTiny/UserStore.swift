@@ -43,9 +43,11 @@ struct AlgorithmProfile: Codable {
     var blockedTags: [String] = []
     var videoPreference: Double = 0.5   // > 0.5 favors videos over static images
     var totalSignals: Int = 0
+    var lastDecayAt: TimeInterval = 0
+    var hasCompletedColdStart: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case subredditWeights, creatorWeights, tagWeights, boostedTags, blockedTags, videoPreference, totalSignals
+        case subredditWeights, creatorWeights, tagWeights, boostedTags, blockedTags, videoPreference, totalSignals, lastDecayAt, hasCompletedColdStart
     }
 
     init() {}
@@ -59,6 +61,8 @@ struct AlgorithmProfile: Codable {
         blockedTags = (try? c.decode([String].self, forKey: .blockedTags)) ?? []
         videoPreference = (try? c.decode(Double.self, forKey: .videoPreference)) ?? 0.5
         totalSignals = (try? c.decode(Int.self, forKey: .totalSignals)) ?? 0
+        lastDecayAt = (try? c.decodeIfPresent(TimeInterval.self, forKey: .lastDecayAt)) ?? 0
+        hasCompletedColdStart = (try? c.decodeIfPresent(Bool.self, forKey: .hasCompletedColdStart)) ?? false
     }
 }
 
@@ -92,11 +96,14 @@ struct UserData: Codable {
     var removedLikedIDs: [String: Double] = [:]
     var removedDownloadedIDs: [String: Double] = [:]
     var removedFollows: [String: Double] = [:]
+    var r34AiFilterMode: String = "hide"      // R1: "hide" (default), "all", "only"
+    var savedRule34Tags: [String] = []        // R9: Followed/bookmarked R34 tags & combos
 
     enum CodingKeys: String, CodingKey {
         case liked, downloaded, followedSubreddits, followedUsers, followedXUsers, followedIGUsers, followedOFCreators
         case recentFeeds, seenIDs, savedCursors, swipedTotal, settings, xSession, igSession, redditSession, r34Credentials, algorithm
         case removedLikedIDs, removedDownloadedIDs, removedFollows
+        case r34AiFilterMode, savedRule34Tags
     }
 
     init() {}
@@ -123,6 +130,8 @@ struct UserData: Codable {
         removedLikedIDs = (try? c.decode([String: Double].self, forKey: .removedLikedIDs)) ?? [:]
         removedDownloadedIDs = (try? c.decode([String: Double].self, forKey: .removedDownloadedIDs)) ?? [:]
         removedFollows = (try? c.decode([String: Double].self, forKey: .removedFollows)) ?? [:]
+        r34AiFilterMode = (try? c.decodeIfPresent(String.self, forKey: .r34AiFilterMode)) ?? "hide"
+        savedRule34Tags = (try? c.decodeIfPresent([String].self, forKey: .savedRule34Tags)) ?? []
     }
 }
 
@@ -133,6 +142,7 @@ final class UserStore: ObservableObject {
     private(set) var seenSet: Set<String>
     private var _seenIDs: [String]
     private var _savedCursors: [String: String]
+    private var loopCountsByPost: [String: Int] = [:]
     var localAddedTimestamps: [String: Double] = [:]
     @Published var data: UserData {
         didSet {
@@ -187,6 +197,7 @@ final class UserStore: ObservableObject {
         self.suppressSaveDueToDecryptError = decryptFailed
         self.data = loaded
         sanitizeLearnedProfile()
+        applyWallClockDecayIfNeeded()
         Self.configureAudioSession(muted: loaded.settings.muted)
         Task { await refreshCategories() }
     }
@@ -645,27 +656,67 @@ final class UserStore: ObservableObject {
         LicenseManager.shared.scheduleCloudSync()
     }
 
+    // MARK: - Rule34 Saved Tags & AI Filter (R1, R9)
+
+    func isSavedRule34Tag(_ tag: String) -> Bool {
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return data.savedRule34Tags.contains { $0.lowercased() == clean }
+    }
+
+    func toggleSavedRule34Tag(_ tag: String) {
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        if let idx = data.savedRule34Tags.firstIndex(where: { $0.lowercased() == clean }) {
+            data.savedRule34Tags.remove(at: idx)
+        } else {
+            data.savedRule34Tags.insert(clean, at: 0)
+        }
+        LicenseManager.shared.scheduleCloudSync()
+    }
+
+    func setR34AiFilterMode(_ mode: String) {
+        let valid = ["hide", "all", "only"].contains(mode) ? mode : "hide"
+        guard data.r34AiFilterMode != valid else { return }
+        data.r34AiFilterMode = valid
+        LicenseManager.shared.scheduleCloudSync()
+    }
+
     /// Toggles follow locally AND syncs Follow/Unfollow on the user's connected X or Instagram account.
+    /// A1: Also emits Follow (+6.0) / Unfollow (-4.0) signal into the recommendation algorithm.
     func toggleFollowAndSync(for post: Gif) {
+        let didFollow: Bool
         if post.isOnlyFansPost, let cid = post.onlyFansCreatorId {
+            let was = isFollowingOFCreator(id: cid, handle: post.author)
             toggleFollowOFCreator(id: cid, name: post.author ?? cid)
+            didFollow = !was
         } else if post.isXPost, let u = post.author {
+            let was = isFollowingXUser(u)
             toggleFollowXUser(u)
+            didFollow = !was
             let shouldUnfollow = !isFollowingXUser(u)
             if data.xSession.isConnected {
                 Task { _ = await XWebEngine.shared.followUser(u, unfollow: shouldUnfollow) }
             }
         } else if post.isIGPost, let u = post.author {
+            let was = isFollowingIGUser(u)
             toggleFollowIGUser(u)
+            didFollow = !was
             let shouldUnfollow = !isFollowingIGUser(u)
             if data.igSession.isConnected {
                 Task { _ = await InstagramWebEngine.shared.followUser(u, unfollow: shouldUnfollow) }
             }
         } else if let sub = post.subreddit {
+            let was = isFollowingSubreddit(sub)
             toggleFollowSubreddit(sub)
+            didFollow = !was
         } else if let u = post.author {
+            let was = isFollowingUser(u)
             toggleFollowUser(u)
+            didFollow = !was
+        } else {
+            return
         }
+        recordAlgorithmSignal(for: post, weight: didFollow ? 6.0 : -4.0)
     }
 
     func updateXSession(_ session: XAccountSession) {
@@ -786,19 +837,43 @@ final class UserStore: ObservableObject {
         data.algorithm.blockedTags.removeAll { MediaMetaRegistry.isStopTag($0) }
     }
 
+    /// A3: Wall-clock 14-day exponential half-life decay for long-term weights.
+    func applyWallClockDecayIfNeeded() {
+        let now = Date().timeIntervalSince1970
+        if data.algorithm.lastDecayAt <= 0 {
+            data.algorithm.lastDecayAt = now
+            return
+        }
+        let elapsed = now - data.algorithm.lastDecayAt
+        guard elapsed >= 3600 else { return }
+        let days = elapsed / 86_400.0
+        let factor = pow(0.5, days / 14.0)
+
+        var next = data
+        next.algorithm.subredditWeights = next.algorithm.subredditWeights
+            .mapValues { $0 * factor }
+            .filter { abs($0.value) > 0.15 }
+        next.algorithm.creatorWeights = next.algorithm.creatorWeights
+            .mapValues { $0 * factor }
+            .filter { abs($0.value) > 0.15 }
+        next.algorithm.tagWeights = next.algorithm.tagWeights
+            .mapValues { $0 * factor }
+            .filter { abs($0.value) > 0.15 }
+        next.algorithm.lastDecayAt = now
+        data = next
+    }
+
     func recordAlgorithmSignal(for post: Gif, weight: Double) {
         guard data.settings.algorithmEnabled else { return }
+        // U3: Incognito mode pauses all taste learning!
+        guard !SmartTasteEngine.shared.isIncognito else { return }
 
+        applyWallClockDecayIfNeeded()
         SmartTasteEngine.shared.ingestPostIntoCreatorGraph(post, categories: categories)
 
         // Batch all algorithm mutations into a single UserData assignment to avoid SwiftUI re-render storms
         var next = data
         next.algorithm.totalSignals += 1
-        if next.algorithm.totalSignals % 35 == 0 {
-            next.algorithm.subredditWeights = next.algorithm.subredditWeights.mapValues { $0 * 0.92 }.filter { abs($0.value) > 0.2 }
-            next.algorithm.creatorWeights = next.algorithm.creatorWeights.mapValues { $0 * 0.92 }.filter { abs($0.value) > 0.2 }
-            next.algorithm.tagWeights = next.algorithm.tagWeights.mapValues { $0 * 0.92 }.filter { abs($0.value) > 0.2 }
-        }
 
         if let sub = post.subreddit?.lowercased(), !sub.isEmpty,
            !AdultContentClassifier.sfwBlockedSubreddits.contains(sub),
@@ -817,7 +892,7 @@ final class UserStore: ObservableObject {
             let cur = next.algorithm.tagWeights[tag] ?? 0
             if weight < 0 {
                 let isPinned = next.algorithm.boostedTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
-                if isPinned || cur >= 3.0 {
+                if isPinned || cur >= 6.0 {
                     continue
                 }
                 if SmartTasteEngine.protectedBroadTags.contains(tag) {
@@ -841,25 +916,97 @@ final class UserStore: ObservableObject {
         }
     }
 
+    /// A1: Duration-normalized engagement dwell signal.
     func recordDwellSignal(for post: Gif, secondsWatched: TimeInterval) {
-        if secondsWatched >= 9.0 {
-            recordAlgorithmSignal(for: post, weight: 3.2)
-        } else if secondsWatched >= 3.8 {
-            recordAlgorithmSignal(for: post, weight: 1.6)
-        } else if secondsWatched < 1.6 {
-            // Immediate skip reduces relevance without hurting pinned/loved tags
-            recordAlgorithmSignal(for: post, weight: -1.1)
+        guard data.settings.algorithmEnabled, !SmartTasteEngine.shared.isIncognito else { return }
+        guard secondsWatched > 0.1 else { return }
+
+        let dur = post.duration ?? 0
+        if post.isImage {
+            if secondsWatched >= 5.0 {
+                recordAlgorithmSignal(for: post, weight: 2.2)
+            } else if secondsWatched >= 2.2 {
+                recordAlgorithmSignal(for: post, weight: 1.0)
+            } else if secondsWatched < 0.9 {
+                recordAlgorithmSignal(for: post, weight: -0.8)
+                SmartTasteEngine.shared.recordFastSkip(for: post, categories: categories)
+            }
+            return
+        }
+
+        if dur > 0 && dur <= 6.0 {
+            // Short loop/GIF: watching to completion counts positive and NEVER fast-skips
+            let ratio = secondsWatched / max(dur, 1.5)
+            if ratio >= 0.85 {
+                recordAlgorithmSignal(for: post, weight: 2.4)
+            } else if secondsWatched >= 2.0 {
+                recordAlgorithmSignal(for: post, weight: 1.1)
+            } else if secondsWatched < 0.8 {
+                recordAlgorithmSignal(for: post, weight: -0.7)
+                SmartTasteEngine.shared.recordFastSkip(for: post, categories: categories)
+            }
+            return
+        }
+
+        if dur > 60.0 {
+            // Long video: require >= 15s or >= 15% completion for positive credit
+            let ratio = secondsWatched / dur
+            if secondsWatched >= 45.0 || ratio >= 0.35 {
+                recordAlgorithmSignal(for: post, weight: 3.4)
+            } else if secondsWatched >= 15.0 || ratio >= 0.15 {
+                recordAlgorithmSignal(for: post, weight: 1.8)
+            } else if secondsWatched < 2.5 {
+                recordAlgorithmSignal(for: post, weight: -1.0)
+                SmartTasteEngine.shared.recordFastSkip(for: post, categories: categories)
+            }
+            return
+        }
+
+        // Standard video or unknown duration
+        let effDur = dur > 0 ? dur : 12.0
+        let ratio = secondsWatched / max(effDur, 4.0)
+        if secondsWatched >= 9.0 || ratio >= 0.85 {
+            recordAlgorithmSignal(for: post, weight: 3.0)
+        } else if secondsWatched >= 3.8 || ratio >= 0.45 {
+            recordAlgorithmSignal(for: post, weight: 1.5)
+        } else if secondsWatched < 1.5 {
+            recordAlgorithmSignal(for: post, weight: -1.0)
             SmartTasteEngine.shared.recordFastSkip(for: post, categories: categories)
         }
     }
 
+    /// A1: Cap loop credit at max 2 loops per post so leaving a 4s GIF looping cannot hijack taste.
     func recordLoopSignal(for post: Gif) {
-        // Repeatedly watching / looping a clip is the strongest implicit positive signal (like IG Reels / TikTok)
-        recordAlgorithmSignal(for: post, weight: 3.8)
+        guard data.settings.algorithmEnabled, !SmartTasteEngine.shared.isIncognito else { return }
+        let count = loopCountsByPost[post.id] ?? 0
+        guard count < 2 else { return }
+        loopCountsByPost[post.id] = count + 1
+        if loopCountsByPost.count > 500, let first = loopCountsByPost.keys.first {
+            loopCountsByPost.removeValue(forKey: first)
+        }
+        recordAlgorithmSignal(for: post, weight: count == 0 ? 3.2 : 2.0)
+    }
+
+    /// A1: Additional explicit high-intent signals
+    func recordShareSignal(for post: Gif) {
+        recordAlgorithmSignal(for: post, weight: 5.5)
+    }
+
+    func recordProfileVisitSignal(for post: Gif) {
+        recordAlgorithmSignal(for: post, weight: 2.5)
+    }
+
+    func recordUnmuteSignal(for post: Gif) {
+        recordAlgorithmSignal(for: post, weight: 1.5)
+    }
+
+    /// U1: "More like this" explicit boost
+    func recordMoreLikeThisSignal(for post: Gif) {
+        recordAlgorithmSignal(for: post, weight: 6.5)
     }
 
     func recordSearchSignal(_ rawQuery: String) {
-        guard data.settings.algorithmEnabled else { return }
+        guard data.settings.algorithmEnabled, !SmartTasteEngine.shared.isIncognito else { return }
         var matched = PornTagCatalog.extractRecognizedTags(fromQuery: rawQuery, categories: categories)
         let customTokens = Rule34API.parseTags(rawQuery).filter { !MediaMetaRegistry.isStopTag($0) }
         for tok in customTokens where !matched.contains(tok) {
@@ -896,47 +1043,64 @@ final class UserStore: ObservableObject {
         }
         if !authorLower.isEmpty {
             score += (data.algorithm.creatorWeights[authorLower] ?? 0) * 1.6
-            if isFollowingUser(authorLower) || isFollowingXUser(authorLower) || isFollowingIGUser(authorLower) {
+            if isFollowingUser(authorLower)
+                || isFollowingXUser(authorLower)
+                || isFollowingIGUser(authorLower)
+                || isFollowingOFCreator(id: post.onlyFansCreatorId, handle: authorLower) {
                 score += 4.0
             }
+        } else if post.isOnlyFansPost, isFollowingOFCreator(id: post.onlyFansCreatorId, handle: nil) {
+            score += 4.0
         }
 
+        // A2: Dampen multi-tag sums (`sum / sqrt(max(1, tagCount))`) and cap relatedTagSynergy at 7.0 total outside loop
         let recognizedTags = SmartTasteEngine.extractExtendedTags(from: post, categories: categories)
+        var tagSum = 0.0
+        var totalClusterBonus = 0.0
         for tag in recognizedTags {
             let direct = data.algorithm.tagWeights[tag] ?? 0
-            score += direct * 1.9
+            tagSum += direct * 1.9
 
-            // Cross-tag cluster synergy: consistent interest in related categories boosts companion tags
             if let related = PornTagCatalog.relatedTags[tag] {
-                var clusterBonus = 0.0
                 for rel in related {
                     let relWeight = data.algorithm.tagWeights[rel] ?? 0
                     if relWeight >= 2.5 {
-                        clusterBonus += relWeight * 0.32
+                        totalClusterBonus += relWeight * 0.25
                     }
                 }
-                score += min(clusterBonus, 7.0)
             }
         }
+        if !recognizedTags.isEmpty {
+            score += tagSum / sqrt(Double(max(1, recognizedTags.count)))
+        }
+        score += min(totalClusterBonus, 7.0)
 
+        // A2: Lower pinned-tag spike from +48.0 to +18.0 (capped at 28.0 per post)
+        var pinnedBonus = 0.0
+        let blobWords = Set(
+            "\(subLower) \(authorLower) \(titleLower)"
+                .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted)
+                .filter { !$0.isEmpty }
+        )
+        let combinedBlob = "\(subLower) \(authorLower) \(titleLower)"
         for pinned in data.algorithm.boostedTags {
             let p = pinned.lowercased()
-            let cleanP = p.replacingOccurrences(of: "_", with: "")
-            let spacedP = p.replacingOccurrences(of: "_", with: " ")
             let canonicalPinned = PornTagCatalog.normalize(p, categories: categories) ?? p
             if recognizedTags.contains(canonicalPinned)
                 || recognizedTags.contains(p)
-                || subLower.contains(cleanP)
-                || authorLower.contains(cleanP)
-                || titleLower.contains(p)
-                || titleLower.contains(cleanP)
-                || titleLower.contains(spacedP) {
-                score += 48.0
+                || SmartTasteEngine.matchesWordBoundary(p, in: combinedBlob, wordSet: blobWords) {
+                pinnedBonus += 18.0
             }
         }
+        score += min(pinnedBonus, 28.0)
+
+        // A2: Format preference boosts images when videoPreference < 0.5 as well
         if !post.isImage {
             score += (data.algorithm.videoPreference - 0.5) * 4.0
+        } else {
+            score += (0.5 - data.algorithm.videoPreference) * 4.0
         }
+
         if let up = post.upvotes, up > 0 {
             score += min(log10(Double(up)) * 0.55, 2.2)
         }
@@ -952,11 +1116,20 @@ final class UserStore: ObservableObject {
         let sub = post.subreddit?.lowercased() ?? ""
         let author = post.author?.lowercased() ?? ""
         let title = post.title?.lowercased() ?? ""
+        let blob = "\(sub) \(author) \(title)"
+        let wordSet = Set(
+            blob.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted)
+                .filter { !$0.isEmpty }
+        )
         let postTags = Set(SmartTasteEngine.extractExtendedTags(from: post, categories: categories))
         for blocked in data.algorithm.blockedTags {
             let b = blocked.lowercased()
+            guard !b.isEmpty else { continue }
             let canonicalBlocked = PornTagCatalog.normalize(b, categories: categories) ?? b
-            if !b.isEmpty && (postTags.contains(canonicalBlocked) || sub.contains(b) || author.contains(b) || title.contains(b)) {
+            // A3: Word-boundary matching (prevents "anal" from blocking "canal")
+            if postTags.contains(canonicalBlocked)
+                || postTags.contains(b)
+                || SmartTasteEngine.matchesWordBoundary(b, in: blob, wordSet: wordSet) {
                 return true
             }
         }
@@ -1013,35 +1186,148 @@ final class UserStore: ObservableObject {
         data.algorithm.blockedTags.removeAll { $0.lowercased() == lower }
     }
 
-    /// Ranks posts using an 80/20 Exploit-Explore mix so For You feels personalized yet never repetitive.
-    func rankWithAlgorithm(_ posts: [Gif]) -> [Gif] {
+    /// A2: Ranks posts with high-quality novel Exploration + post-ranking Diversity Re-Ranker (sliding window).
+    func rankWithAlgorithm(_ posts: [Gif], triggerVisualPrecompute: Bool = true) -> [Gif] {
         SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(posts, categories: categories)
-        SmartTasteEngine.shared.precomputeVisualSimilarity(for: posts)
-        guard data.settings.algorithmEnabled, posts.count > 3 else {
-            return posts.shuffled()
+        if triggerVisualPrecompute {
+            SmartTasteEngine.shared.precomputeVisualSimilarity(for: posts)
         }
-        let scored = posts.map { ($0, scorePost($0) + Double.random(in: -0.65...0.65)) }
-            .sorted { $0.1 > $1.1 }
+        guard data.settings.algorithmEnabled, posts.count > 3 else {
+            return applyDiversityReranker(posts.shuffled())
+        }
 
-        // Separate high-affinity matches from discovery posts, interleaving 1 discovery post every 4 items
-        let splitIdx = max(1, (scored.count * 3) / 4)
-        var topPool = Array(scored.prefix(splitIdx).map(\.0))
-        var explorePool = Array(scored.dropFirst(splitIdx).map(\.0)).shuffled()
+        let mode = SmartTasteEngine.shared.sessionMode
+        let baseExplore = SmartTasteEngine.shared.state.explorationRatio
+        let effectiveExplore: Double
+        let jitter: Double
+        switch mode {
+        case .balanced:
+            effectiveExplore = min(max(baseExplore, 0.0), 0.5)
+            jitter = 0.65
+        case .deepDive:
+            effectiveExplore = 0.05
+            jitter = 0.25
+        case .explore:
+            effectiveExplore = max(0.38, baseExplore)
+            jitter = 1.4
+        case .incognito:
+            effectiveExplore = 0.22
+            jitter = 1.0
+        }
 
-        var result: [Gif] = []
+        // Top 3 familiar tags so we can identify genuinely novel high-quality exploration candidates
+        let familiarTags = Set(
+            data.algorithm.boostedTags.prefix(3).map { $0.lowercased() }
+            + data.algorithm.tagWeights.filter { $0.value >= 3.0 }.sorted { $0.value > $1.value }.prefix(3).map(\.key)
+        )
+
+        var exploitCandidates: [(post: Gif, score: Double)] = []
+        var exploreCandidates: [(post: Gif, score: Double)] = []
+
+        for post in posts {
+            let rawScore = scorePost(post)
+            let jittered = rawScore + Double.random(in: -jitter...jitter)
+            let tags = Set(SmartTasteEngine.extractExtendedTags(from: post, categories: categories))
+            let isNovel = familiarTags.isEmpty || tags.isDisjoint(with: familiarTags)
+            // A2: Reserve exploration ONLY for high-quality novel non-penalized posts (score >= 0)
+            if rawScore >= 0.0 && isNovel && (post.upvotes ?? 0) >= 0 {
+                let quality = Double(min(post.upvotes ?? 50, 5000)) / 1000.0 + rawScore * 0.35 + Double.random(in: 0...1.2)
+                exploreCandidates.append((post, quality))
+            } else {
+                exploitCandidates.append((post, jittered))
+            }
+        }
+
+        exploitCandidates.sort { $0.score > $1.score }
+        exploreCandidates.sort { $0.score > $1.score }
+
+        var topPool = exploitCandidates.map(\.post)
+        var explorePool = exploreCandidates.map(\.post)
+
+        // Interleave at effectiveExplore ratio (e.g. 0.18 -> ~1 explore slot every 5-6 posts)
+        let exploreStride = effectiveExplore <= 0.01 ? Int.max : max(2, Int(round(1.0 / effectiveExplore)))
+        var blended: [Gif] = []
+        blended.reserveCapacity(posts.count)
         var counter = 0
         while !topPool.isEmpty || !explorePool.isEmpty {
-            if counter % 4 == 3, let exp = explorePool.first {
-                explorePool.removeFirst()
-                result.append(exp)
-            } else if let top = topPool.first {
-                topPool.removeFirst()
-                result.append(top)
-            } else if let exp = explorePool.first {
-                explorePool.removeFirst()
-                result.append(exp)
+            if exploreStride < Int.max && (counter % exploreStride == exploreStride - 1), !explorePool.isEmpty {
+                blended.append(explorePool.removeFirst())
+            } else if !topPool.isEmpty {
+                blended.append(topPool.removeFirst())
+            } else if !explorePool.isEmpty {
+                blended.append(explorePool.removeFirst())
             }
             counter += 1
+        }
+
+        return applyDiversityReranker(blended)
+    }
+
+    /// A2: Sliding-window diversity re-ranker:
+    /// - Max 1 post per creator in any 6-post window
+    /// - Max 2 posts per subreddit/niche in any 5-post window
+    /// - Avoid back-to-back identical primary tag
+    func applyDiversityReranker(_ posts: [Gif]) -> [Gif] {
+        guard posts.count > 2 else { return posts }
+        var remaining = posts
+        var result: [Gif] = []
+        result.reserveCapacity(posts.count)
+
+        let genericAuthors: Set<String> = ["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", ""]
+        let genericSubs: Set<String> = ["rule34.xxx", "rule34video.com", "onlyfans", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", ""]
+
+        var primaryTagCache: [String: String] = [:]
+        func primaryTag(for post: Gif) -> String {
+            if let cached = primaryTagCache[post.id] { return cached }
+            let t = SmartTasteEngine.extractExtendedTags(from: post, categories: categories).first ?? ""
+            primaryTagCache[post.id] = t
+            return t
+        }
+
+        while !remaining.isEmpty {
+            let recentCreators = Set(result.suffix(6).compactMap { p -> String? in
+                let a = (p.author ?? "").lowercased()
+                return genericAuthors.contains(a) ? nil : a
+            })
+            var recentSubCounts: [String: Int] = [:]
+            for p in result.suffix(5) {
+                let s = (p.subreddit ?? "").lowercased()
+                if !genericSubs.contains(s) {
+                    recentSubCounts[s, default: 0] += 1
+                }
+            }
+            let lastPrimaryTag = result.last.map { primaryTag(for: $0) } ?? ""
+
+            let lookahead = min(remaining.count, 14)
+            var bestIdx = 0
+            var bestPenalty = Int.max
+
+            for i in 0..<lookahead {
+                let cand = remaining[i]
+                var penalty = 0
+                let author = (cand.author ?? "").lowercased()
+                if !genericAuthors.contains(author), recentCreators.contains(author) {
+                    penalty += 100
+                }
+                let sub = (cand.subreddit ?? "").lowercased()
+                if !genericSubs.contains(sub), (recentSubCounts[sub] ?? 0) >= 2 {
+                    penalty += 40
+                }
+                let pTag = primaryTag(for: cand)
+                if !pTag.isEmpty && pTag == lastPrimaryTag {
+                    penalty += 10
+                }
+                if penalty == 0 {
+                    bestIdx = i
+                    bestPenalty = 0
+                    break
+                }
+                if penalty < bestPenalty {
+                    bestPenalty = penalty
+                    bestIdx = i
+                }
+            }
+            result.append(remaining.remove(at: bestIdx))
         }
         return result
     }
@@ -1140,7 +1426,7 @@ enum PornTagCatalog {
     ]
 
     static let canonicalTags: Set<String> = [
-        "ebony", "femboy", "trans", "trans_woman", "trans_man", "futanari", "hentai", "ahegao", "cosplay",
+        "ebony", "femboy", "trans_woman", "trans_man", "futanari", "hentai", "ahegao", "cosplay",
         "goth", "bimbo", "milf", "mature", "teen", "petite", "curvy", "thick", "pawg",
         "bbw", "latina", "asian", "jav", "indian", "interracial", "bbc", "redhead",
         "blonde", "brunette", "amateur", "homemade",
@@ -1161,10 +1447,10 @@ enum PornTagCatalog {
         "ebony": "ebony", "ebonycuties": "ebony", "ebonyhomemade": "ebony",
         "ebonythroatqueens": "ebony", "blacktittyworld": "ebony", "blackgirl": "ebony", "darkskin": "ebony",
         "femboy": "femboy", "femboys": "femboy", "sissy": "femboy", "sissies": "femboy",
-        "trap": "femboy", "traps": "femboy", "trapsgonewild": "femboy", "straighttosissy": "femboy", "boypussy": "femboy",
-        "trans": "trans", "transgender": "trans", "tgirl": "trans", "tgirls": "trans",
-        "transgirl": "trans", "transgirls": "trans", "transporn": "trans", "gonewildtrans": "trans",
-        "mtf": "trans", "shemale": "trans", "ladyboy": "trans", "transwoman": "trans",
+        "trap": "femboy", "traps": "femboy", "trapsgonewild": "femboy", "straighttosissy": "femboy", "boypussy": "femboy", "bussy": "femboy",
+        "trans": "trans_woman", "transgender": "trans_woman", "tgirl": "trans_woman", "tgirls": "trans_woman",
+        "transgirl": "trans_woman", "transgirls": "trans_woman", "transporn": "trans_woman", "gonewildtrans": "trans_woman",
+        "mtf": "trans_woman", "shemale": "trans_woman", "ladyboy": "trans_woman", "transwoman": "trans_woman", "trans_woman": "trans_woman",
         "futa": "futanari", "futanari": "futanari", "futanarigifs": "futanari", "dickgirl": "futanari",
         "hentai": "hentai", "hentai_gif": "hentai", "hentai__videos": "hentai", "doujinshi": "hentai", "ecchi": "hentai",
         "rule34": "rule34", "r34": "rule34", "overwatch_porn": "rule34",

@@ -954,14 +954,22 @@ object XWebEngine {
 }
 
 object XAPI {
+    private var forYouTasteIndex = 0
+    private val forYouTasteCursors = ConcurrentHashMap<String, String>()
+
+    // A4: Enable X For You taste blending on page 2+ with per-tag cursor tracking
     suspend fun forYou(after: String? = null): GoonedFeedResponse = coroutineScope {
         val algo = UserStore.shared.data.value.algorithm
-        val tasteTags = (algo.boostedTags + SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 4)).distinct()
+        val tasteTags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
         val homeDef = async { XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline") }
         val tasteDef = async {
-            if (tasteTags.isNotEmpty() && after == null) {
-                val tag = tasteTags.random().replace("_", " ")
-                search(tag, sort = "hot", after = null).posts.take(8)
+            if (tasteTags.isNotEmpty()) {
+                val idx = forYouTasteIndex++
+                val tag = tasteTags[idx % tasteTags.size].replace("_", " ")
+                val tagCursor = if (after == null) null else forYouTasteCursors[tag]
+                val resp = search(tag, sort = if (idx % 2 == 0) "hot" else "new", after = tagCursor)
+                resp.after?.let { forYouTasteCursors[tag] = it }
+                resp.posts.take(8)
             } else emptyList()
         }
         val homeResp = homeDef.await()

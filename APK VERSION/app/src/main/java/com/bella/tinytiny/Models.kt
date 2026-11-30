@@ -91,7 +91,11 @@ data class Gif(
         get() = id.startsWith("ig_") || (sourceUrl?.contains("instagram.com") == true) || (permalink?.contains("instagram.com") == true)
 
     val isRule34Post: Boolean
-        get() = id.startsWith("r34") || (subreddit?.lowercase()?.contains("rule34") == true) || (sourceUrl?.contains("rule34.xxx") == true)
+        get() = id.startsWith("r34") || (subreddit?.lowercase()?.contains("rule34") == true) ||
+            (sourceUrl?.contains("rule34.xxx") == true) || (sourceUrl?.contains("rule34video.com") == true)
+
+    val isRule34VideoPost: Boolean
+        get() = id.startsWith("r34v_") || (subreddit?.equals("rule34video.com", ignoreCase = true) == true)
 
     val isOnlyFansPost: Boolean
         get() = id.startsWith("of_") || id.startsWith("ofdm_") || (sourceUrl?.contains("cum.st") == true) || (permalink?.contains("cum.st") == true)
@@ -129,12 +133,12 @@ data class Gif(
     val isImage: Boolean
         get() {
             if (mediaType == "image") return true
-            if (isLongVideoPost) return false
+            if (isLongVideoPost || isRule34VideoPost) return false
             return remoteOrLocalVideoURLs(hd = true).isEmpty()
         }
 
     val hasPlayableMedia: Boolean
-        get() = isLongVideoPost || remoteOrLocalVideoURLs(hd = true).isNotEmpty() || imageURL != null
+        get() = isLongVideoPost || isRule34VideoPost || remoteOrLocalVideoURLs(hd = true).isNotEmpty() || imageURL != null
 
     val knownAspect: Double?
         get() {
@@ -313,7 +317,8 @@ data class Gif(
             return lower.contains("video.twimg.com") || lower.contains("v.redd.it") ||
                 lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") ||
                 lower.contains("eporner.com") || lower.contains("phncdn.com") ||
-                lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com")
+                lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") ||
+                lower.contains("rule34video.com/get_file")
         }
 
         fun isRenderableImageURLString(s: String): Boolean {
@@ -410,6 +415,10 @@ data class AlbumMediaItem(
 
 object MediaMetaRegistry {
     private val tagsById = ConcurrentHashMap<String, List<String>>()
+    private val fullTagsById = ConcurrentHashMap<String, List<String>>()
+    private val originalFileUrlById = ConcurrentHashMap<String, String>()
+    private val originalSourceUrlById = ConcurrentHashMap<String, String>()
+    private val qualityBadgeById = ConcurrentHashMap<String, String>()
     private val extraVideoURLsById = ConcurrentHashMap<String, List<String>>()
     private val albumItemsById = ConcurrentHashMap<String, List<AlbumMediaItem>>()
     private val creatorGenderById = ConcurrentHashMap<String, String>()
@@ -547,6 +556,32 @@ object MediaMetaRegistry {
         return out.distinct()
     }
 
+    fun registerFullTags(postId: String, rawTags: List<String>) {
+        val cleaned = rawTags.map { it.trim().lowercase().removePrefix("#") }.filter { it.isNotEmpty() }.distinct()
+        if (cleaned.isNotEmpty()) fullTagsById[postId] = cleaned
+    }
+
+    fun fullTags(forId: String): List<String> = fullTagsById[forId] ?: tagsById[forId] ?: emptyList()
+
+    fun registerOriginalFileUrl(postId: String, url: String?) {
+        if (!url.isNullOrBlank()) originalFileUrlById[postId] = url.trim()
+    }
+
+    fun originalFileUrl(forId: String): String? = originalFileUrlById[forId]
+
+    fun registerOriginalSourceUrl(postId: String, url: String?) {
+        val clean = url?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return
+        originalSourceUrlById[postId] = clean
+    }
+
+    fun originalSourceUrl(forId: String): String? = originalSourceUrlById[forId]
+
+    fun registerQualityBadge(postId: String, badge: String?) {
+        if (!badge.isNullOrBlank()) qualityBadgeById[postId] = badge.trim()
+    }
+
+    fun qualityBadge(forId: String): String? = qualityBadgeById[forId]
+
     fun extraVideoURLs(forId: String): List<String> = extraVideoURLsById[forId] ?: emptyList()
     fun albumItems(forId: String): List<AlbumMediaItem> = albumItemsById[forId] ?: emptyList()
     fun creatorId(forId: String): String? = creatorIdByPost[forId]
@@ -595,6 +630,7 @@ object MediaHeaders {
             host.contains("hypnohub") -> "https://hypnohub.net/"
             host.contains("realbooru") -> "https://realbooru.com/"
             host.contains("gelbooru") -> "https://gelbooru.com/"
+            host.contains("rule34video") -> "https://rule34video.com/"
             host.contains("rule34") -> "https://rule34.xxx/"
             host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") -> "https://x.com/"
             host.contains("cdninstagram.com") || host.contains("fbcdn.net") || host.contains("instagram.com") -> "https://www.instagram.com/"

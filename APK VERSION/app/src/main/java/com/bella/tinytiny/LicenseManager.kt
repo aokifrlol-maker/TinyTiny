@@ -4,14 +4,21 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.provider.Settings
 import android.util.Base64
 import android.webkit.CookieManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.KeyOff
 import androidx.compose.material.icons.filled.Refresh
@@ -26,6 +33,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,6 +43,7 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +59,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Mac
@@ -85,7 +98,7 @@ data class EncryptedProfileBackup(
 object DeviceTelemetry {
     val payload: JSONObject
         get() = JSONObject().apply {
-            val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+            val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase(Locale.ROOT) }
             val model = if (Build.MODEL.startsWith(manufacturer, ignoreCase = true)) Build.MODEL else "$manufacturer ${Build.MODEL}"
             put("model", model)
             put("modelId", Build.DEVICE)
@@ -101,6 +114,7 @@ object LicenseManager {
     private const val STATUS_KEY = "tinytiny.license.status.v1"
     private const val DEVICE_ID_KEY = "tinytiny.device.id.v1"
     private const val DISMISSED_ANN_KEY = "tinytiny.dismissed.announcement"
+    private const val CLOCK_OFFSET_KEY = "tinytiny.server.clock.offset.v1"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val client = TinyTinyApplication.sharedHttpClient
@@ -115,9 +129,47 @@ object LicenseManager {
     @Volatile private var lastRemoteBackupJson: JsonObject? = null
     @Volatile private var lastRemoteBackupVersion: String? = null
     @Volatile private var lastSyncError: String? = null
+    @Volatile var serverClockOffsetSec: Double = 0.0
     private val syncMutex = Mutex()
-    private var cloudSyncJob: kotlinx.coroutines.Job? = null
-    private var liveSyncJob: kotlinx.coroutines.Job? = null
+    private var cloudSyncJob: Job? = null
+    private var liveSyncJob: Job? = null
+    @Volatile private var verifyJob: Job? = null
+
+    private val invisibleCharsRegex = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060\\uFEFF\\u00AD\\u00A0\\p{Cf}\\p{Cc}]")
+    private val unicodeDashesRegex = Regex("[\\u2010-\\u2015\\u2212\\uFE58\\uFE63\\uFF0D]")
+    private val canonicalKeyExtractRegex = Regex("TT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}")
+    private val spacedCanonicalRegex = Regex("TT\\s*-?\\s*([A-Z0-9]{4})\\s*-?\\s*([A-Z0-9]{4})\\s*-?\\s*([A-Z0-9]{4})")
+
+    /**
+     * L1: Canonicalizes pasted license keys from Telegram/Discord/WhatsApp blobs.
+     * Strips invisible Unicode/control/format characters, normalizes Unicode dashes to '-',
+     * uppercases with Locale.ROOT, extracts TT-XXXX-XXXX-XXXX, or reformats raw TTXXXXXXXXXXXX.
+     */
+    fun canonicalizeLicenseKey(raw: String): String {
+        val noInvisible = raw.replace(invisibleCharsRegex, " ")
+        val normDashes = noInvisible.replace(unicodeDashesRegex, "-")
+        val upper = normDashes.uppercase(Locale.ROOT).trim()
+        canonicalKeyExtractRegex.find(upper)?.let { return it.value }
+        spacedCanonicalRegex.find(upper)?.let { m ->
+            return "TT-${m.groupValues[1]}-${m.groupValues[2]}-${m.groupValues[3]}"
+        }
+        val compact = upper.replace(Regex("[^A-Z0-9]"), "")
+        if (compact.length == 14 && compact.startsWith("TT")) {
+            return "TT-${compact.substring(2, 6)}-${compact.substring(6, 10)}-${compact.substring(10, 14)}"
+        }
+        return upper.replace(Regex("\\s+"), "")
+    }
+
+    fun launchVerifyOnStart() {
+        val s = status.value
+        if (!s.isActivated || s.licenseKey.isEmpty() || s.isExpiredOrRevoked) return
+        verifyJob?.cancel()
+        verifyJob = scope.launch {
+            verifySilently()
+            AppState.markLicenseActivated(isValidAccess)
+            if (isValidAccess) startLiveAutoSync()
+        }
+    }
 
     fun scheduleCloudSync() {
         cloudSyncJob?.cancel()
@@ -171,6 +223,10 @@ object LicenseManager {
 
     val deviceId: String
 
+    private val fallbackPrefs by lazy {
+        TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+    }
+
     private val prefs by lazy {
         val ctx = TinyTinyApplication.instance
         try {
@@ -181,28 +237,78 @@ object LicenseManager {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
             )
         } catch (_: Throwable) {
-            ctx.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+            fallbackPrefs
         }
     }
 
+    private fun deriveDeterministicDeviceId(ctx: Context): String {
+        val androidId = runCatching {
+            Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull()?.trim().orEmpty()
+        if (androidId.isNotEmpty() && !androidId.equals("9774d56d682e549c", ignoreCase = true)) {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("tinytiny.android.device.v1:$androidId:${ctx.packageName}".toByteArray(Charsets.UTF_8))
+            val hex = digest.joinToString("") { "%02x".format(Locale.ROOT, it) }
+            // Format as UUID-like string for clean cross-platform display
+            return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20, 32)}"
+        }
+        return UUID.randomUUID().toString()
+    }
+
     init {
-        val rawStatus = prefs.getString(STATUS_KEY, null)
+        val ctx = TinyTinyApplication.instance
+        val uiPrefs = ctx.getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
+        serverClockOffsetSec = java.lang.Double.longBitsToDouble(
+            uiPrefs.getLong(CLOCK_OFFSET_KEY, java.lang.Double.doubleToRawLongBits(0.0))
+        ).let { if (it.isFinite()) it else 0.0 }
+
+        val rawStatus = runCatching { prefs.getString(STATUS_KEY, null) }.getOrNull()
+            ?: fallbackPrefs.getString(STATUS_KEY, null)
         if (!rawStatus.isNullOrEmpty()) {
             try { status.value = CryptoBox.json.decodeFromString(rawStatus) } catch (_: Throwable) {}
         }
-        val existingId = prefs.getString(DEVICE_ID_KEY, null)
-        deviceId = if (!existingId.isNullOrEmpty()) existingId else {
-            val fresh = UUID.randomUUID().toString()
-            prefs.edit().putString(DEVICE_ID_KEY, fresh).apply()
-            fresh
+
+        // L4: Persist deviceId stably across encrypted & fallback prefs, with deterministic ANDROID_ID fallback
+        val encId = runCatching { prefs.getString(DEVICE_ID_KEY, null) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        val fbId = fallbackPrefs.getString(DEVICE_ID_KEY, null)?.takeIf { it.isNotEmpty() }
+        deviceId = when {
+            encId != null -> {
+                if (fbId != encId) fallbackPrefs.edit().putString(DEVICE_ID_KEY, encId).apply()
+                encId
+            }
+            fbId != null -> {
+                runCatching { prefs.edit().putString(DEVICE_ID_KEY, fbId).apply() }
+                fbId
+            }
+            else -> {
+                val fresh = deriveDeterministicDeviceId(ctx)
+                runCatching { prefs.edit().putString(DEVICE_ID_KEY, fresh).apply() }
+                fallbackPrefs.edit().putString(DEVICE_ID_KEY, fresh).apply()
+                fresh
+            }
         }
-        dismissedAnnouncementId.value = TinyTinyApplication.instance
-            .getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
-            .getString(DISMISSED_ANN_KEY, "") ?: ""
+        dismissedAnnouncementId.value = uiPrefs.getString(DISMISSED_ANN_KEY, "") ?: ""
     }
 
     val normalizedBaseURL: String
         get() = DEFAULT_SERVER_URL.trim().trimEnd('/')
+
+    private fun adjustedNowSec(): Double = (System.currentTimeMillis() / 1000.0) + serverClockOffsetSec
+
+    private fun updateServerClockOffset(json: JSONObject) {
+        val srvTime = parseOptionalDouble(json, "serverTime") ?: return
+        if (srvTime > 1_600_000_000.0) {
+            val offset = srvTime - (System.currentTimeMillis() / 1000.0)
+            serverClockOffsetSec = offset
+            runCatching {
+                TinyTinyApplication.instance
+                    .getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(CLOCK_OFFSET_KEY, java.lang.Double.doubleToRawLongBits(offset))
+                    .apply()
+            }
+        }
+    }
 
     val isValidAccess: Boolean
         get() {
@@ -211,7 +317,7 @@ object LicenseManager {
             if (s.isLifetime) return true
             val exp = s.expiresAt ?: return false
             if (exp.isNaN()) return false
-            val now = System.currentTimeMillis() / 1000.0
+            val now = adjustedNowSec()
             if (s.lastVerifiedAt > 0.0 && now + 86_400.0 < s.lastVerifiedAt) return false
             return now < exp
         }
@@ -240,9 +346,14 @@ object LicenseManager {
     }
 
     fun clearLicense() {
+        verifyJob?.cancel()
+        verifyJob = null
+        stopLiveAutoSync()
         val empty = LicenseStatus()
         status.value = empty
-        prefs.edit().remove(STATUS_KEY).apply()
+        errorMessage.value = null
+        runCatching { prefs.edit().remove(STATUS_KEY).apply() }
+        fallbackPrefs.edit().remove(STATUS_KEY).apply()
         AppState.markLicenseActivated(false)
     }
 
@@ -264,7 +375,7 @@ object LicenseManager {
             if (!s.isActivated) return "Not activated"
             if (s.isExpiredOrRevoked) return "Expired / Revoked"
             if (s.isLifetime || s.expiresAt == null) return "Lifetime License"
-            val rem = maxOf(0, ((s.expiresAt ?: 0.0) - System.currentTimeMillis() / 1000.0).toInt())
+            val rem = maxOf(0, ((s.expiresAt ?: 0.0) - adjustedNowSec()).toInt())
             val days = rem / 86400
             val hours = (rem % 86400) / 3600
             if (days > 0) return "${days}d ${hours}h remaining"
@@ -274,7 +385,9 @@ object LicenseManager {
 
     private fun saveStatus(next: LicenseStatus) {
         status.value = next
-        prefs.edit().putString(STATUS_KEY, CryptoBox.json.encodeToString(next)).apply()
+        val encoded = CryptoBox.json.encodeToString(next)
+        runCatching { prefs.edit().putString(STATUS_KEY, encoded).apply() }
+        fallbackPrefs.edit().putString(STATUS_KEY, encoded).apply()
     }
 
     private fun applyRemoteConfig(json: JSONObject) {
@@ -291,9 +404,11 @@ object LicenseManager {
     }
 
     suspend fun activate(rawKey: String): Boolean = withContext(Dispatchers.IO) {
-        val cleanKey = rawKey.trim().uppercase()
+        verifyJob?.cancel()
+        verifyJob = null
+        val cleanKey = canonicalizeLicenseKey(rawKey)
         if (cleanKey.length < 6) {
-            errorMessage.value = "Enter a valid License Key."
+            errorMessage.value = "Enter a valid License Key (e.g. TT-XXXX-XXXX-XXXX)."
             return@withContext false
         }
         isChecking.value = true
@@ -308,33 +423,60 @@ object LicenseManager {
                 .url("$normalizedBaseURL/v1/activate")
                 .post(bodyJson.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string() ?: ""
-                val json = try { JSONObject(raw) } catch (_: Throwable) {
-                    errorMessage.value = "Server error (HTTP ${resp.code}). Check Worker URL."
-                    return@withContext false
+
+            var lastIoErr: IOException? = null
+            var respCode = 0
+            var rawBody = ""
+            for (attempt in 0..1) {
+                try {
+                    client.newCall(req).execute().use { resp ->
+                        respCode = resp.code
+                        rawBody = resp.body?.string() ?: ""
+                    }
+                    lastIoErr = null
+                    break
+                } catch (io: IOException) {
+                    lastIoErr = io
+                    if (attempt == 0) delay(600L)
                 }
-                if (json.optBoolean("valid", false)) {
-                    applyRemoteConfig(json)
-                    val exp = parseOptionalDouble(json, "expiresAt")
-                    val next = LicenseStatus(
-                        licenseKey = cleanKey,
-                        isAdmin = json.optBoolean("admin", false),
-                        isActivated = true,
-                        isExpiredOrRevoked = false,
-                        isLifetime = json.optBoolean("lifetime", exp == null),
-                        expiresAt = exp,
-                        durationLabel = json.optString("durationLabel", "").takeIf { it != "null" } ?: "",
-                        lastVerifiedAt = System.currentTimeMillis() / 1000.0
-                    )
-                    saveStatus(next)
+            }
+            if (lastIoErr != null) {
+                errorMessage.value = "Connection failed: ${lastIoErr.localizedMessage ?: "Network timeout. Please try again."}"
+                return@withContext false
+            }
+
+            val json = try { JSONObject(rawBody) } catch (_: Throwable) {
+                errorMessage.value = "License server temporarily unavailable (HTTP $respCode). Please try again in a moment."
+                return@withContext false
+            }
+            updateServerClockOffset(json)
+            if (json.optBoolean("valid", false)) {
+                applyRemoteConfig(json)
+                val canonicalKey = json.optString("key", "").takeIf { it.isNotEmpty() && it != "null" }
+                    ?.let { canonicalizeLicenseKey(it) } ?: cleanKey
+                val exp = parseOptionalDouble(json, "expiresAt")
+                val next = LicenseStatus(
+                    licenseKey = canonicalKey,
+                    isAdmin = json.optBoolean("admin", false),
+                    isActivated = true,
+                    isExpiredOrRevoked = false,
+                    isLifetime = json.optBoolean("lifetime", exp == null),
+                    expiresAt = exp,
+                    durationLabel = json.optString("durationLabel", "").takeIf { it != "null" } ?: "",
+                    lastVerifiedAt = adjustedNowSec()
+                )
+                saveStatus(next)
+                AppState.markLicenseActivated(true)
+                // L5: Run backup restore + live auto-sync asynchronously so login unlocks immediately!
+                scope.launch {
                     syncMutex.withLock { restoreEncryptedBackupIfPresent() }
-                    true
-                } else {
-                    val srvErr = if (json.has("error") && !json.isNull("error")) json.optString("error", "").trim() else ""
-                    errorMessage.value = srvErr.ifEmpty { "Invalid, expired, or device-locked key." }
-                    false
+                    startLiveAutoSync()
                 }
+                true
+            } else {
+                val srvErr = if (json.has("error") && !json.isNull("error")) json.optString("error", "").trim() else ""
+                errorMessage.value = srvErr.ifEmpty { "Invalid, expired, or device-locked key." }
+                false
             }
         } catch (e: Throwable) {
             errorMessage.value = "Connection failed: ${e.localizedMessage ?: "Network error"}"
@@ -345,6 +487,7 @@ object LicenseManager {
     }
 
     suspend fun verifySilently() = withContext(Dispatchers.IO) {
+        if (isChecking.value) return@withContext
         val s = status.value
         if (!s.isActivated || s.licenseKey.isEmpty()) return@withContext
         try {
@@ -360,6 +503,9 @@ object LicenseManager {
             client.newCall(req).execute().use { resp ->
                 if (resp.code != 200 && resp.code != 401 && resp.code != 403) return@withContext
                 val json = JSONObject(resp.body?.string() ?: return@withContext)
+                // L2: Guard against stale verify response overwriting a freshly activated key
+                if (status.value.licenseKey != s.licenseKey || isChecking.value) return@withContext
+                updateServerClockOffset(json)
                 applyRemoteConfig(json)
                 val hasValid = json.has("valid") && !json.isNull("valid")
                 val valid = if (hasValid) json.optBoolean("valid", true) else !s.isExpiredOrRevoked
@@ -368,22 +514,96 @@ object LicenseManager {
                     json.optString("durationLabel", "").takeIf { it.isNotEmpty() } ?: s.durationLabel
                 } else s.durationLabel
                 val next = s.copy(
-                    lastVerifiedAt = System.currentTimeMillis() / 1000.0,
+                    lastVerifiedAt = adjustedNowSec(),
                     isExpiredOrRevoked = if (hasValid) !valid else s.isExpiredOrRevoked,
                     isAdmin = if (valid) json.optBoolean("admin", s.isAdmin) else s.isAdmin,
                     isLifetime = if (valid) json.optBoolean("lifetime", exp == null) else s.isLifetime,
                     expiresAt = if (valid) exp else s.expiresAt,
                     durationLabel = if (valid) dur else s.durationLabel
                 )
+                if (status.value.licenseKey != s.licenseKey || isChecking.value) return@withContext
                 saveStatus(next)
                 AppState.markLicenseActivated(isValidAccess)
             }
         } catch (_: Throwable) {}
     }
 
+    /**
+     * L5: Interactive "Check Status" with loading state, error surfacing, and auto-re-activate if device was unbound.
+     */
+    suspend fun checkStatusInteractive(): Boolean = withContext(Dispatchers.IO) {
+        val s = status.value
+        if (s.licenseKey.isEmpty()) {
+            errorMessage.value = "No license key to verify."
+            return@withContext false
+        }
+        isChecking.value = true
+        errorMessage.value = null
+        var shouldAutoReactivate = false
+        try {
+            val bodyJson = JSONObject().apply {
+                put("key", s.licenseKey)
+                put("deviceId", deviceId)
+                put("deviceInfo", DeviceTelemetry.payload)
+            }.toString()
+            val req = Request.Builder()
+                .url("$normalizedBaseURL/v1/verify")
+                .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string() ?: ""
+                val json = try { JSONObject(raw) } catch (_: Throwable) {
+                    errorMessage.value = "License server temporarily unavailable (HTTP ${resp.code}). Please try again."
+                    return@withContext false
+                }
+                updateServerClockOffset(json)
+                applyRemoteConfig(json)
+                val valid = json.optBoolean("valid", false)
+                if (valid) {
+                    val exp = if (json.has("expiresAt")) parseOptionalDouble(json, "expiresAt") else s.expiresAt
+                    val dur = if (json.has("durationLabel") && !json.isNull("durationLabel")) {
+                        json.optString("durationLabel", "").takeIf { it.isNotEmpty() } ?: s.durationLabel
+                    } else s.durationLabel
+                    val next = s.copy(
+                        isActivated = true,
+                        isExpiredOrRevoked = false,
+                        lastVerifiedAt = adjustedNowSec(),
+                        isAdmin = json.optBoolean("admin", s.isAdmin),
+                        isLifetime = json.optBoolean("lifetime", exp == null),
+                        expiresAt = exp,
+                        durationLabel = dur
+                    )
+                    saveStatus(next)
+                    AppState.markLicenseActivated(isValidAccess)
+                    if (isValidAccess) {
+                        scope.launch { startLiveAutoSync() }
+                    }
+                    return@withContext isValidAccess
+                } else {
+                    val srvErr = if (json.has("error") && !json.isNull("error")) json.optString("error", "").trim() else ""
+                    val lower = srvErr.lowercase(Locale.ROOT)
+                    if (lower.contains("not activated") || lower.contains("not bound") || lower.contains("unbound") || lower.contains("device")) {
+                        shouldAutoReactivate = true
+                    } else {
+                        errorMessage.value = srvErr.ifEmpty { "License key is expired or revoked." }
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            errorMessage.value = "Connection failed: ${e.localizedMessage ?: "Network error"}"
+            return@withContext false
+        } finally {
+            isChecking.value = false
+        }
+        if (shouldAutoReactivate) {
+            return@withContext activate(s.licenseKey)
+        }
+        false
+    }
+
     suspend fun verifyPasscodeRecovery(rawKey: String): Boolean {
-        val entered = rawKey.trim().uppercase()
-        val active = status.value.licenseKey.trim().uppercase()
+        val entered = canonicalizeLicenseKey(rawKey)
+        val active = canonicalizeLicenseKey(status.value.licenseKey)
         if (entered.isEmpty() || active.isEmpty() || entered != active) return false
         verifySilently()
         return isValidAccess
@@ -391,7 +611,7 @@ object LicenseManager {
 
     // HKDF-SHA256 matching iOS CryptoKit HKDF<SHA256> + v1 legacy fallback
     private fun backupKeyV2(licenseKey: String): ByteArray {
-        val ikm = licenseKey.uppercase().toByteArray(Charsets.UTF_8)
+        val ikm = licenseKey.uppercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
         val salt = "tinytiny.backup.v2.salt".toByteArray(Charsets.UTF_8)
         val info = "tinytiny.profile.backup".toByteArray(Charsets.UTF_8)
         val mac1 = Mac.getInstance("HmacSHA256").apply { init(SecretKeySpec(salt, "HmacSHA256")) }
@@ -404,7 +624,7 @@ object LicenseManager {
 
     private fun legacyBackupKeyV1(licenseKey: String): ByteArray {
         return MessageDigest.getInstance("SHA-256")
-            .digest(("tinytiny.backup.v1." + licenseKey.uppercase()).toByteArray(Charsets.UTF_8))
+            .digest(("tinytiny.backup.v1." + licenseKey.uppercase(Locale.ROOT)).toByteArray(Charsets.UTF_8))
     }
 
     private fun preserveIosOnlyTasteFields(remote: JsonObject?, localObj: JsonObject): JsonObject {
@@ -630,6 +850,8 @@ object LicenseManager {
                                 else -> local.redditSession
                             },
                             r34Credentials = if (!local.r34Credentials.isConnected && backup.userData.r34Credentials.isConnected) backup.userData.r34Credentials else local.r34Credentials,
+                            r34AiFilterMode = local.r34AiFilterMode.ifEmpty { backup.userData.r34AiFilterMode },
+                            savedRule34Tags = (local.savedRule34Tags + backup.userData.savedRule34Tags).distinct().take(60),
                             seenIDs = (UserStore.shared.exportSnapshotForBackup().seenIDs + backup.userData.seenIDs).distinct().takeLast(12_000)
                         )
                     )
@@ -769,13 +991,27 @@ fun LicenseGateView(onActivated: () -> Unit) {
     val isChecking by LicenseManager.isChecking.collectAsState()
     val errMsg by LicenseManager.errorMessage.collectAsState()
     val scope = rememberCoroutineScope()
-    var keyInput by remember { mutableStateOf(status.licenseKey) }
+    // L3: Don't pre-fill expired/revoked key so user can immediately paste or type a new one
+    var keyInput by remember(status.isExpiredOrRevoked) {
+        mutableStateOf(if (status.isExpiredOrRevoked) "" else status.licenseKey)
+    }
     var copiedToast by remember { mutableStateOf(false) }
+
+    fun triggerActivate() {
+        if (isChecking || keyInput.trim().isEmpty()) return
+        scope.launch {
+            val ok = LicenseManager.activate(keyInput)
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            if (ok) onActivated()
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Theme.bg)
+            .imePadding()
+            .verticalScroll(rememberScrollState())
             .padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -824,9 +1060,50 @@ fun LicenseGateView(onActivated: () -> Unit) {
             ) {
                 OutlinedTextField(
                     value = keyInput,
-                    onValueChange = { keyInput = it.uppercase() },
+                    onValueChange = {
+                        keyInput = it
+                        if (LicenseManager.errorMessage.value != null) {
+                            LicenseManager.errorMessage.value = null
+                        }
+                    },
                     placeholder = { Text("TT-XXXX-XXXX-XXXX", fontFamily = FontFamily.Monospace) },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Characters,
+                        autoCorrectEnabled = false,
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(onDone = { triggerActivate() }),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (keyInput.isNotEmpty()) {
+                                IconButton(
+                                    onClick = {
+                                        keyInput = ""
+                                        LicenseManager.errorMessage.value = null
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Default.Clear, contentDescription = "Clear", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val pasted = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                                    if (pasted.isNotBlank()) {
+                                        keyInput = LicenseManager.canonicalizeLicenseKey(pasted)
+                                        LicenseManager.errorMessage.value = null
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Default.ContentPaste, contentDescription = "Paste", tint = Theme.accentBright, modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    },
                     textStyle = LocalTextStyle.current.copy(
                         color = Color.White,
                         fontFamily = FontFamily.Monospace,
@@ -841,13 +1118,7 @@ fun LicenseGateView(onActivated: () -> Unit) {
                 }
 
                 Button(
-                    onClick = {
-                        scope.launch {
-                            val ok = LicenseManager.activate(keyInput)
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            if (ok) onActivated()
-                        }
-                    },
+                    onClick = { triggerActivate() },
                     enabled = !isChecking && keyInput.trim().isNotEmpty(),
                     colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
                     shape = RoundedCornerShape(999.dp),
@@ -883,14 +1154,19 @@ fun LicenseGateView(onActivated: () -> Unit) {
                         OutlinedButton(
                             onClick = {
                                 scope.launch {
-                                    LicenseManager.verifySilently()
-                                    if (LicenseManager.isValidAccess) onActivated()
+                                    val ok = LicenseManager.checkStatusInteractive()
+                                    if (ok) onActivated()
                                 }
                             },
+                            enabled = !isChecking,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(999.dp)
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            if (isChecking) {
+                                CircularProgressIndicator(color = Color.White, modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                            }
                             Spacer(Modifier.width(6.dp))
                             Text("Check Status", color = Color.White, fontSize = 12.5.sp)
                         }

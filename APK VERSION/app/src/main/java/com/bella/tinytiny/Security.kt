@@ -686,7 +686,7 @@ fun LockView() {
                     Text("Enter your active License Key to remove your passcode without losing likes or follows.")
                     OutlinedTextField(
                         value = recoveryKey,
-                        onValueChange = { recoveryKey = it.uppercase() },
+                        onValueChange = { recoveryKey = it.uppercase(java.util.Locale.ROOT) },
                         placeholder = { Text("TT-XXXX-XXXX-XXXX") },
                         enabled = !isRecovering
                     )

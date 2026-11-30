@@ -59,7 +59,7 @@ enum class HomeChannel {
     FOLLOWING, FOR_YOU,
     X_FOR_YOU, X_FOLLOWING, X_BOOKMARKS, X_LIKES, X_IMAGES,
     REDDIT_HOME, REDDIT_POPULAR, REDDIT_SAVED, REDDIT_UPVOTED,
-    RULE34,
+    RULE34, RULE34_VIDEOS, RULE34_ANIMATED, RULE34_IMAGES, RULE34_SAVED,
     IG_REELS, IG_FOLLOWING, IG_SAVED,
     OF_FOR_YOU, OF_TRENDING, OF_LATEST, OF_DMS,
     LONG_ALL, LONG_EPORNER, LONG_XVIDEOS, LONG_PORNHUB, LONG_XHAMSTER, LONG_SPANKBANG, LONG_EROME,
@@ -102,12 +102,10 @@ class MainActivity : FragmentActivity() {
         RootDeepLinkState.isAppForeground.value = true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         syncFlagSecure()
-        bgScope.launch {
-            if (LicenseManager.status.value.isActivated) {
-                LicenseManager.verifySilently()
-                AppState.markLicenseActivated(LicenseManager.isValidAccess)
-                LicenseManager.startLiveAutoSync()
-            }
+        // L2: Skip verifySilently() when already expired/revoked and track job in LicenseManager
+        val s = LicenseManager.status.value
+        if (s.isActivated && !s.isExpiredOrRevoked) {
+            LicenseManager.launchVerifyOnStart()
         }
     }
 
@@ -293,7 +291,11 @@ fun GoonedMainShell() {
     val redditPopularModel = remember { FeedModel(FeedSource.RedditPopular) }
     val redditSavedModel = remember { FeedModel(FeedSource.RedditSaved) }
     val redditUpvotedModel = remember { FeedModel(FeedSource.RedditUpvoted) }
-    val r34Model = remember { FeedModel(FeedSource.Rule34("")) }
+    val r34Model = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ALL)) }
+    val r34VideosModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }
+    val r34AnimatedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }
+    val r34ImagesModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }
+    val r34SavedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.SAVED)) }
     val igReelsModel = remember { FeedModel(FeedSource.IGReels) }
     val igFollowingModel = remember { FeedModel(FeedSource.IGFollowing) }
     val igSavedModel = remember { FeedModel(FeedSource.IGSaved) }
@@ -314,9 +316,13 @@ fun GoonedMainShell() {
     var activeChannel by remember { mutableStateOf(HomeChannel.FOR_YOU) }
     var lastXChannel by remember { mutableStateOf(HomeChannel.X_FOR_YOU) }
     var lastRedditChannel by remember { mutableStateOf(HomeChannel.REDDIT_HOME) }
+    var lastR34Channel by remember { mutableStateOf(HomeChannel.RULE34) }
     var lastIGChannel by remember { mutableStateOf(HomeChannel.IG_REELS) }
     var lastOFChannel by remember { mutableStateOf(HomeChannel.OF_FOR_YOU) }
     var lastLongChannel by remember { mutableStateOf(HomeChannel.LONG_ALL) }
+    var showR34GridMode by remember { mutableStateOf(false) }
+    val r34GridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val vibeMode by SmartTasteEngine.shared.vibeMode.collectAsState()
 
     var activeTab by remember { mutableStateOf(GoonedDockTab.HOME) }
     val slotPostIDs = remember { mutableStateMapOf<HomeChannel, String?>() }
@@ -343,11 +349,11 @@ fun GoonedMainShell() {
         }
     }
 
-    // Live taste-change observers: immediately re-rank & purge suppressed items across main feeds
+    // Live taste-change observers: immediately re-rank, purge suppressed items & fetch fresh candidates (A6)
     LaunchedEffect(userData.algorithm.boostedTags, userData.algorithm.blockedTags) {
         for (m in listOf(forYouModel, xForYouModel, r34Model, igReelsModel, ofForYouModel, longAllModel)) {
             m.purgeSuppressedItems()
-            m.refreshTailForUpdatedTaste()
+            m.refreshTailForUpdatedTaste(fetchFresh = true)
         }
     }
 
@@ -364,6 +370,10 @@ fun GoonedMainShell() {
         HomeChannel.REDDIT_SAVED -> redditSavedModel
         HomeChannel.REDDIT_UPVOTED -> redditUpvotedModel
         HomeChannel.RULE34 -> r34Model
+        HomeChannel.RULE34_VIDEOS -> r34VideosModel
+        HomeChannel.RULE34_ANIMATED -> r34AnimatedModel
+        HomeChannel.RULE34_IMAGES -> r34ImagesModel
+        HomeChannel.RULE34_SAVED -> r34SavedModel
         HomeChannel.IG_REELS -> igReelsModel
         HomeChannel.IG_FOLLOWING -> igFollowingModel
         HomeChannel.IG_SAVED -> igSavedModel
@@ -422,7 +432,7 @@ fun GoonedMainShell() {
     }
 
     val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showIGLogin || showRedditLogin || showR34Key ||
-        creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
+        showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     BackHandler(enabled = hasAnyOverlayOrBack) {
         when {
@@ -431,6 +441,7 @@ fun GoonedMainShell() {
             showRedditLogin -> showRedditLogin = false
             showR34Key -> showR34Key = false
             showSettingsModal -> showSettingsModal = false
+            showR34GridMode -> showR34GridMode = false
             creatorGridSource != null -> creatorGridSource = null
             activeTab != GoonedDockTab.HOME -> activeTab = GoonedDockTab.HOME
             activeChannel == HomeChannel.CUSTOM -> popBack()
@@ -449,6 +460,7 @@ fun GoonedMainShell() {
         activeChannel = target
         when (target) {
             HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES -> lastXChannel = target
+            HomeChannel.RULE34, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED -> lastR34Channel = target
             HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED -> lastIGChannel = target
             HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS -> lastOFChannel = target
             HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG -> lastLongChannel = target
@@ -485,7 +497,13 @@ fun GoonedMainShell() {
             FeedSource.OFLatest -> switchToChannel(HomeChannel.OF_LATEST, ofLatestModel, forceReload)
             FeedSource.OFDMs -> switchToChannel(HomeChannel.OF_DMS, ofDMsModel, forceReload)
             is FeedSource.Rule34 -> if (src.tag.isEmpty()) {
-                switchToChannel(HomeChannel.RULE34, r34Model, forceReload)
+                when (src.subTab) {
+                    Rule34SubTab.ALL -> switchToChannel(HomeChannel.RULE34, r34Model, forceReload)
+                    Rule34SubTab.VIDEOS -> switchToChannel(HomeChannel.RULE34_VIDEOS, r34VideosModel, forceReload)
+                    Rule34SubTab.ANIMATED -> switchToChannel(HomeChannel.RULE34_ANIMATED, r34AnimatedModel, forceReload)
+                    Rule34SubTab.IMAGES -> switchToChannel(HomeChannel.RULE34_IMAGES, r34ImagesModel, forceReload)
+                    Rule34SubTab.SAVED -> switchToChannel(HomeChannel.RULE34_SAVED, r34SavedModel, forceReload)
+                }
             } else {
                 pushBack(activeTab)
                 activeChannel = HomeChannel.CUSTOM
@@ -585,6 +603,7 @@ fun GoonedMainShell() {
 
     val isXGroup = activeChannel in setOf(HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES)
     val isRedditGroup = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)
+    val isRule34Group = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
     val isIGGroup = activeChannel in setOf(HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED)
     val isOFGroup = activeChannel in setOf(HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS)
     val isLongGroup = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
@@ -637,6 +656,7 @@ fun GoonedMainShell() {
                                 val curBase = when {
                                     isXGroup -> HomeChannel.X_FOR_YOU
                                     isRedditGroup -> HomeChannel.REDDIT_HOME
+                                    isRule34Group -> HomeChannel.RULE34
                                     isIGGroup -> HomeChannel.IG_REELS
                                     isOFGroup -> HomeChannel.OF_FOR_YOU
                                     isLongGroup -> HomeChannel.LONG_ALL
@@ -670,7 +690,7 @@ fun GoonedMainShell() {
             key(activeChannel) {
                 FeedView(
                     model = activeModel,
-                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showIGLogin && !showRedditLogin && !showR34Key && creatorGridSource == null,
+                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showIGLogin && !showRedditLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
                     targetPostId = slotPostIDs[activeChannel],
                     onCurrentPostChanged = { slotPostIDs[activeChannel] = it },
                     onOpenCategories = { activeTab = GoonedDockTab.BROWSE },
@@ -750,8 +770,17 @@ fun GoonedMainShell() {
                             }) {
                                 BrandLogoReddit(26.dp, active = isRedditGroup, connected = userData.redditSession.isConnected)
                             }
-                            ChannelIconTab(active = activeChannel == HomeChannel.RULE34, onClick = { selectFeed(FeedSource.Rule34("")) }) {
-                                BrandLogoRule34(26.dp, active = activeChannel == HomeChannel.RULE34)
+                            ChannelIconTab(active = isRule34Group, onClick = {
+                                val subTab = when (lastR34Channel) {
+                                    HomeChannel.RULE34_VIDEOS -> Rule34SubTab.VIDEOS
+                                    HomeChannel.RULE34_ANIMATED -> Rule34SubTab.ANIMATED
+                                    HomeChannel.RULE34_IMAGES -> Rule34SubTab.IMAGES
+                                    HomeChannel.RULE34_SAVED -> Rule34SubTab.SAVED
+                                    else -> Rule34SubTab.ALL
+                                }
+                                selectFeed(FeedSource.Rule34("", subTab))
+                            }) {
+                                BrandLogoRule34(26.dp, active = isRule34Group)
                             }
                             ChannelIconTab(active = isIGGroup, onClick = {
                                 val target = when (lastIGChannel) {
@@ -813,6 +842,14 @@ fun GoonedMainShell() {
                         Triple("Saved", activeChannel == HomeChannel.REDDIT_SAVED, { selectRedditOrLogin(FeedSource.RedditSaved) }),
                         Triple("Upvoted", activeChannel == HomeChannel.REDDIT_UPVOTED, { selectRedditOrLogin(FeedSource.RedditUpvoted) })
                     )
+                    // R3: Rule34 Sub-Channel Switcher matching X/Reddit/OF/Long
+                    isRule34Group -> listOf(
+                        Triple("All", activeChannel == HomeChannel.RULE34, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ALL)) }),
+                        Triple("Videos", activeChannel == HomeChannel.RULE34_VIDEOS, { selectFeed(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }),
+                        Triple("Animated", activeChannel == HomeChannel.RULE34_ANIMATED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }),
+                        Triple("Images", activeChannel == HomeChannel.RULE34_IMAGES, { selectFeed(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }),
+                        Triple("Saved Tags", activeChannel == HomeChannel.RULE34_SAVED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.SAVED)) })
+                    )
                     isIGGroup -> listOf(
                         Triple("Reels", activeChannel == HomeChannel.IG_REELS, { selectIGOrLogin(FeedSource.IGReels) }),
                         Triple("Following", activeChannel == HomeChannel.IG_FOLLOWING, { selectIGOrLogin(FeedSource.IGFollowing) }),
@@ -860,6 +897,68 @@ fun GoonedMainShell() {
                                 )
                             }
                         }
+                    }
+                }
+
+                // U3: Session Mode / Vibe Switcher pill in For You header
+                if (activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack) {
+                    Row(
+                        modifier = Modifier
+                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                            .liquidGlassCapsule(tinted = tinted)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FeedVibeMode.entries.forEach { mode ->
+                            val isAct = vibeMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (isAct) (if (mode == FeedVibeMode.INCOGNITO) Color(0xFF7C3AED).copy(0.65f) else Color.White.copy(0.22f)) else Color.Transparent)
+                                    .clickable {
+                                        SmartTasteEngine.shared.setVibeMode(mode)
+                                        forYouModel.refreshTailForUpdatedTaste()
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 3.5.dp)
+                            ) {
+                                Text(
+                                    mode.shortLabel,
+                                    color = if (isAct) Color.White else Color.White.copy(0.68f),
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // R1 + R6 + R7: Rule34 Quick Action Bar (Feed <-> Grid toggle, AI Filter pill, Search Tags)
+                if (isRule34Group && !hasAnyOverlayOrBack) {
+                    val aiMode = userData.r34AiFilterMode
+                    val aiLbl = when (aiMode) { "hide" -> "No AI"; "only" -> "AI Only"; else -> "All AI" }
+                    Row(
+                        modifier = Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = showR34GridMode)
+                                .clickable { showR34GridMode = true }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) { Text("⊞ Grid & Search", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = aiMode == "hide")
+                                .clickable {
+                                    val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
+                                    UserStore.shared.setR34AiFilterMode(next)
+                                    scope.launch { activeModel.refresh() }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) { Text(aiLbl, color = if (aiMode == "hide") Color(0xFF9EE493) else Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
                     }
                 }
 
@@ -930,7 +1029,7 @@ fun GoonedMainShell() {
             GoonedDockTab.BROWSE -> {
                 val defaultScope = when {
                     isOFGroup -> BrowseScope.ONLYFANS
-                    activeChannel == HomeChannel.RULE34 -> BrowseScope.RULE34
+                    isRule34Group -> BrowseScope.RULE34
                     isXGroup -> BrowseScope.X
                     isRedditGroup -> BrowseScope.REDDIT
                     isIGGroup -> BrowseScope.IG
@@ -1029,6 +1128,21 @@ fun GoonedMainShell() {
             }
         }
 
+        // R7: Main Rule34 Grid View preserving scroll position on Back!
+        if (showR34GridMode && isRule34Group) {
+            CreatorProfileGridView(
+                source = activeModel.source.value,
+                externalModel = activeModel,
+                gridState = r34GridState,
+                onClose = { showR34GridMode = false },
+                onSelectPost = { post, _, _, _ ->
+                    slotPostIDs[activeChannel] = post.id
+                    showR34GridMode = false
+                    activeTab = GoonedDockTab.HOME
+                }
+            )
+        }
+
         creatorGridSource?.let { gridSrc ->
             CreatorProfileGridView(
                 source = gridSrc,
@@ -1042,6 +1156,15 @@ fun GoonedMainShell() {
                     activeTab = GoonedDockTab.HOME
                 }
             )
+        }
+
+        // U5: 10-Second Cold-Start Taste Picker when totalSignals == 0 (or after Reset Taste)
+        if (activeTab == GoonedDockTab.HOME && activeChannel == HomeChannel.FOR_YOU &&
+            !hasAnyOverlayOrBack && userData.algorithm.totalSignals == 0 && !userData.coldStartDismissed
+        ) {
+            ColdStartTastePickerSheet(onDone = {
+                forYouModel.refreshTailForUpdatedTaste(fetchFresh = true)
+            })
         }
 
         if (showSettingsModal) {

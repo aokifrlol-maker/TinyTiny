@@ -64,6 +64,42 @@ struct LicenseStatus: Codable, Equatable {
     var isActivated: Bool = false
     var isExpiredOrRevoked: Bool = false
     var lastVerifiedAt: TimeInterval = 0
+    var serverTimeOffset: TimeInterval = 0
+
+    init(
+        licenseKey: String = "",
+        isAdmin: Bool = false,
+        expiresAt: TimeInterval? = nil,
+        isLifetime: Bool = false,
+        durationLabel: String = "",
+        isActivated: Bool = false,
+        isExpiredOrRevoked: Bool = false,
+        lastVerifiedAt: TimeInterval = 0,
+        serverTimeOffset: TimeInterval = 0
+    ) {
+        self.licenseKey = licenseKey
+        self.isAdmin = isAdmin
+        self.expiresAt = expiresAt
+        self.isLifetime = isLifetime
+        self.durationLabel = durationLabel
+        self.isActivated = isActivated
+        self.isExpiredOrRevoked = isExpiredOrRevoked
+        self.lastVerifiedAt = lastVerifiedAt
+        self.serverTimeOffset = serverTimeOffset
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        licenseKey = try c.decodeIfPresent(String.self, forKey: .licenseKey) ?? ""
+        isAdmin = try c.decodeIfPresent(Bool.self, forKey: .isAdmin) ?? false
+        expiresAt = try c.decodeIfPresent(TimeInterval.self, forKey: .expiresAt)
+        isLifetime = try c.decodeIfPresent(Bool.self, forKey: .isLifetime) ?? false
+        durationLabel = try c.decodeIfPresent(String.self, forKey: .durationLabel) ?? ""
+        isActivated = try c.decodeIfPresent(Bool.self, forKey: .isActivated) ?? false
+        isExpiredOrRevoked = try c.decodeIfPresent(Bool.self, forKey: .isExpiredOrRevoked) ?? false
+        lastVerifiedAt = try c.decodeIfPresent(TimeInterval.self, forKey: .lastVerifiedAt) ?? 0
+        serverTimeOffset = try c.decodeIfPresent(TimeInterval.self, forKey: .serverTimeOffset) ?? 0
+    }
 }
 
 struct EncryptedProfileBackup: Codable {
@@ -97,7 +133,81 @@ final class LicenseManager: ObservableObject {
     private var isSyncingBackup: Bool = false
     private var cloudSyncTask: Task<Void, Never>? = nil
     private var liveSyncTask: Task<Void, Never>? = nil
+    private var verifyTask: Task<Void, Never>? = nil
+    private var activationEpoch: UInt64 = 0
     private var lastRemoteBackupVersion: String? = nil
+
+    /// L1: Canonicalizes any pasted license key blob (strips invisible/control Unicode chars,
+    /// normalizes Unicode dashes to ASCII `-`, extracts `TT-XXXX-XXXX-XXXX`, or reformats `TTXXXXXXXXXXXX`).
+    static func canonicalizeLicenseKey(_ raw: String) -> String {
+        let invisibleScalars: Set<UInt32> = [
+            0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
+            0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
+            0x2060, 0xFEFF, 0x00AD, 0x00A0
+        ]
+        let dashScalars: Set<UInt32> = [
+            0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015,
+            0x2212, 0xFE58, 0xFE63, 0xFF0D
+        ]
+
+        var normalizedScalars = String.UnicodeScalarView()
+        normalizedScalars.reserveCapacity(raw.unicodeScalars.count)
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            if invisibleScalars.contains(v) { continue }
+            if scalar.properties.generalCategory == .format || scalar.properties.generalCategory == .control {
+                if v == 0x0A || v == 0x0D || v == 0x09 {
+                    normalizedScalars.append(UnicodeScalar(0x20)!)
+                }
+                continue
+            }
+            if dashScalars.contains(v) {
+                normalizedScalars.append(UnicodeScalar(0x2D)!)
+            } else {
+                normalizedScalars.append(scalar)
+            }
+        }
+
+        let posix = Locale(identifier: "en_US_POSIX")
+        let upper = String(normalizedScalars).uppercased(with: posix)
+
+        // 1. Extract canonical TT-XXXX-XXXX-XXXX from any pasted blob
+        if let regex = try? NSRegularExpression(pattern: "TT-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}"),
+           let match = regex.firstMatch(in: upper, range: NSRange(upper.startIndex..., in: upper)),
+           let range = Range(match.range, in: upper) {
+            return String(upper[range])
+        }
+
+        // 2. Match spaced/dashed variants like "TT XXXX XXXX XXXX" or "TTXXXXXXXXXXXX"
+        let compactAlnum = String(upper.unicodeScalars.filter {
+            ($0.value >= 0x30 && $0.value <= 0x39) || ($0.value >= 0x41 && $0.value <= 0x5A)
+        })
+        if let regex = try? NSRegularExpression(pattern: "TT[A-Z0-9]{12}"),
+           let match = regex.firstMatch(in: compactAlnum, range: NSRange(compactAlnum.startIndex..., in: compactAlnum)),
+           let range = Range(match.range, in: compactAlnum) {
+            let s = String(compactAlnum[range])
+            let i2 = s.index(s.startIndex, offsetBy: 2)
+            let i6 = s.index(s.startIndex, offsetBy: 6)
+            let i10 = s.index(s.startIndex, offsetBy: 10)
+            return "TT-\(s[i2..<i6])-\(s[i6..<i10])-\(s[i10...])"
+        }
+
+        // 3. Fallback: trim whitespace & remove spaces
+        return upper
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+    }
+
+    private static func parseServerTimeOffset(from json: [String: Any]) -> TimeInterval? {
+        guard let raw = (json["serverTime"] as? TimeInterval)
+                ?? (json["serverTime"] as? Int).map(TimeInterval.init)
+                ?? (json["server_time"] as? TimeInterval) else {
+            return nil
+        }
+        let serverSec = raw > 1_000_000_000_000 ? raw / 1000.0 : raw
+        guard serverSec > 1_600_000_000 else { return nil }
+        return serverSec - Date().timeIntervalSince1970
+    }
 
     func scheduleCloudSync() {
         guard isValidAccess, !status.licenseKey.isEmpty else { return }
@@ -250,7 +360,7 @@ final class LicenseManager: ObservableObject {
         guard status.isActivated, !status.isExpiredOrRevoked else { return false }
         if status.isLifetime { return true }
         guard let exp = status.expiresAt else { return false }
-        let now = Date().timeIntervalSince1970
+        let now = Date().timeIntervalSince1970 + status.serverTimeOffset
         // Detect blatant clock rollback (> 24h behind lastVerifiedAt)
         if status.lastVerifiedAt > 0 && now + 86_400 < status.lastVerifiedAt {
             return false
@@ -266,7 +376,8 @@ final class LicenseManager: ObservableObject {
         guard status.isActivated else { return "Not activated" }
         if status.isExpiredOrRevoked { return "Expired / Revoked" }
         if status.isLifetime || status.expiresAt == nil { return "Lifetime License" }
-        let rem = max(0, Int((status.expiresAt ?? 0) - Date().timeIntervalSince1970))
+        let now = Date().timeIntervalSince1970 + status.serverTimeOffset
+        let rem = max(0, Int((status.expiresAt ?? 0) - now))
         let days = rem / 86400
         let hours = (rem % 86400) / 3600
         if days > 0 { return "\(days)d \(hours)h remaining" }
@@ -277,6 +388,9 @@ final class LicenseManager: ObservableObject {
     // MARK: - Activation & Verification
 
     func clearLicense() {
+        verifyTask?.cancel()
+        verifyTask = nil
+        activationEpoch &+= 1
         status = LicenseStatus()
         errorMessage = nil
         let q: [String: Any] = [
@@ -287,9 +401,12 @@ final class LicenseManager: ObservableObject {
     }
 
     func activate(rawKey: String) async -> Bool {
-        let cleanKey = rawKey
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased()
+        // L2: Cancel any in-flight silent verify so it can never clobber a freshly activated key
+        verifyTask?.cancel()
+        verifyTask = nil
+        activationEpoch &+= 1
+
+        let cleanKey = Self.canonicalizeLicenseKey(rawKey)
         guard cleanKey.count >= 6 else {
             errorMessage = "Enter a valid License Key."
             return false
@@ -316,82 +433,199 @@ final class LicenseManager: ObservableObject {
         ]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        do {
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                errorMessage = "Server error (HTTP \(code)). Check Worker URL."
-                return false
+        // L5: 1 automatic retry (600ms backoff) on transient network error
+        var responsePair: (Data, URLResponse)? = nil
+        var lastErr: Error? = nil
+        for attempt in 0..<2 {
+            do {
+                responsePair = try await session.data(for: req)
+                lastErr = nil
+                break
+            } catch {
+                lastErr = error
+                if attempt == 0 {
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
             }
+        }
 
-            if (json["valid"] as? Bool) == true {
-                applyRemoteConfig(from: json)
-                var next = LicenseStatus()
-                next.licenseKey = cleanKey
-                next.isAdmin = (json["admin"] as? Bool) ?? false
-                next.isActivated = true
-                next.isExpiredOrRevoked = false
-                next.isLifetime = (json["lifetime"] as? Bool) ?? (json["expiresAt"] == nil)
-                next.expiresAt = json["expiresAt"] as? TimeInterval
-                next.durationLabel = (json["durationLabel"] as? String) ?? ""
-                next.lastVerifiedAt = Date().timeIntervalSince1970
-                status = next
+        guard let (data, resp) = responsePair else {
+            errorMessage = "Connection failed: \(lastErr?.localizedDescription ?? "Network error")"
+            return false
+        }
 
-                // Auto-restore encrypted cloud profile (Likes, Follows, Taste) if one exists for this key!
-                await restoreEncryptedBackupIfPresent()
-                return true
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            errorMessage = "Server error (HTTP \(code)). Check Worker URL."
+            return false
+        }
+
+        if (json["valid"] as? Bool) == true {
+            applyRemoteConfig(from: json)
+            var next = LicenseStatus()
+            if let srvKey = json["key"] as? String, !srvKey.isEmpty {
+                next.licenseKey = Self.canonicalizeLicenseKey(srvKey)
             } else {
-                errorMessage = (json["error"] as? String) ?? "Invalid, expired, or device-locked key."
-                return false
+                next.licenseKey = cleanKey
             }
-        } catch {
-            errorMessage = "Connection failed: \(error.localizedDescription)"
+            next.isAdmin = (json["admin"] as? Bool) ?? false
+            next.isActivated = true
+            next.isExpiredOrRevoked = false
+            next.isLifetime = (json["lifetime"] as? Bool) ?? (json["expiresAt"] == nil)
+            next.expiresAt = json["expiresAt"] as? TimeInterval
+            next.durationLabel = (json["durationLabel"] as? String) ?? ""
+            next.serverTimeOffset = Self.parseServerTimeOffset(from: json) ?? 0
+            next.lastVerifiedAt = Date().timeIntervalSince1970 + next.serverTimeOffset
+            status = next
+
+            // L5: Unlock UI immediately; run encrypted backup restore + live auto-sync asynchronously
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.restoreEncryptedBackupIfPresent()
+                self.startLiveAutoSync()
+            }
+            return true
+        } else {
+            errorMessage = (json["error"] as? String) ?? "Invalid, expired, or device-locked key."
             return false
         }
     }
 
     /// Silent check on cold launch / foreground; only flags expired/revoked when server definitively rejects.
     func verifySilently() async {
-        guard status.isActivated, !status.licenseKey.isEmpty,
+        guard status.isActivated, !status.licenseKey.isEmpty, !isChecking,
               let url = URL(string: "\(normalizedBaseURL)/v1/verify") else { return }
+
+        let capturedKey = status.licenseKey
+        let capturedEpoch = activationEpoch
+
+        verifyTask?.cancel()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: [
+                "key": capturedKey,
+                "deviceId": self.deviceId,
+                "deviceInfo": DeviceTelemetry.payload
+            ])
+
+            guard let (data, resp) = try? await self.session.data(for: req),
+                  !Task.isCancelled,
+                  let code = (resp as? HTTPURLResponse)?.statusCode,
+                  (code == 200 || code == 401 || code == 403),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+
+            // L2: Abort updating status if key changed, epoch advanced, or activate() is running
+            guard !Task.isCancelled,
+                  self.activationEpoch == capturedEpoch,
+                  self.status.licenseKey == capturedKey,
+                  !self.isChecking else {
+                return
+            }
+
+            self.applyRemoteConfig(from: json)
+            var next = self.status
+            if let offset = Self.parseServerTimeOffset(from: json) {
+                next.serverTimeOffset = offset
+            }
+            next.lastVerifiedAt = Date().timeIntervalSince1970 + next.serverTimeOffset
+            if let valid = json["valid"] as? Bool {
+                next.isExpiredOrRevoked = !valid
+                if valid {
+                    next.isAdmin = (json["admin"] as? Bool) ?? next.isAdmin
+                    next.isLifetime = (json["lifetime"] as? Bool) ?? (json["expiresAt"] == nil)
+                    next.expiresAt = json["expiresAt"] as? TimeInterval
+                    if let lbl = json["durationLabel"] as? String, !lbl.isEmpty {
+                        next.durationLabel = lbl
+                    }
+                }
+            }
+            self.status = next
+        }
+        verifyTask = task
+        await task.value
+    }
+
+    /// L5: Manual "Check Status" with surfaced errors and auto-re-activate if device was unbound.
+    func checkStatusManually() async -> Bool {
+        let key = Self.canonicalizeLicenseKey(status.licenseKey)
+        guard !key.isEmpty, let url = URL(string: "\(normalizedBaseURL)/v1/verify") else {
+            errorMessage = "No license key saved."
+            return false
+        }
+
+        verifyTask?.cancel()
+        verifyTask = nil
+        isChecking = true
+        errorMessage = nil
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "key": status.licenseKey,
+            "key": key,
             "deviceId": deviceId,
             "deviceInfo": DeviceTelemetry.payload
         ])
 
-        guard let (data, resp) = try? await session.data(for: req),
-              let code = (resp as? HTTPURLResponse)?.statusCode,
-              (code == 200 || code == 401 || code == 403),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                isChecking = false
+                errorMessage = "Server error (HTTP \(code))."
+                return false
+            }
 
-        applyRemoteConfig(from: json)
-        var next = status
-        next.lastVerifiedAt = Date().timeIntervalSince1970
-        if let valid = json["valid"] as? Bool {
-            next.isExpiredOrRevoked = !valid
-            if valid {
+            applyRemoteConfig(from: json)
+            if (json["valid"] as? Bool) == true {
+                var next = status
+                next.isActivated = true
+                next.isExpiredOrRevoked = false
                 next.isAdmin = (json["admin"] as? Bool) ?? next.isAdmin
                 next.isLifetime = (json["lifetime"] as? Bool) ?? (json["expiresAt"] == nil)
                 next.expiresAt = json["expiresAt"] as? TimeInterval
                 if let lbl = json["durationLabel"] as? String, !lbl.isEmpty {
                     next.durationLabel = lbl
                 }
+                if let offset = Self.parseServerTimeOffset(from: json) {
+                    next.serverTimeOffset = offset
+                }
+                next.lastVerifiedAt = Date().timeIntervalSince1970 + next.serverTimeOffset
+                status = next
+                isChecking = false
+                startLiveAutoSync()
+                return isValidAccess
+            } else {
+                let errMsg = (json["error"] as? String) ?? "License is expired or revoked."
+                let lower = errMsg.lowercased()
+                isChecking = false
+                // If admin ran /unbind, auto-re-activate this device seamlessly
+                if lower.contains("not activated") || lower.contains("unbound") || lower.contains("device") {
+                    return await activate(rawKey: key)
+                }
+                var next = status
+                next.isExpiredOrRevoked = true
+                status = next
+                errorMessage = errMsg
+                return false
             }
+        } catch {
+            isChecking = false
+            errorMessage = "Connection failed: \(error.localizedDescription)"
+            return false
         }
-        status = next
     }
 
     func verifyPasscodeRecovery(rawKey: String) async -> Bool {
-        let entered = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let active = status.licenseKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let entered = Self.canonicalizeLicenseKey(rawKey)
+        let active = Self.canonicalizeLicenseKey(status.licenseKey)
         guard !entered.isEmpty, !active.isEmpty, entered == active else { return false }
         await verifySilently()
         return isValidAccess
@@ -634,6 +868,12 @@ final class LicenseManager: ObservableObject {
                 let cur = UserStore.shared.data.algorithm.tagWeights[tk] ?? 0
                 if abs(tv) > abs(cur) { UserStore.shared.data.algorithm.tagWeights[tk] = tv }
             }
+            for r34Tag in backup.userData.savedRule34Tags where !UserStore.shared.isSavedRule34Tag(r34Tag) {
+                UserStore.shared.data.savedRule34Tags.append(r34Tag)
+            }
+            if UserStore.shared.data.r34AiFilterMode == "hide" && backup.userData.r34AiFilterMode != "hide" {
+                UserStore.shared.data.r34AiFilterMode = backup.userData.r34AiFilterMode
+            }
             if mergedRemovedFollows["session:x"] != nil {
                 if UserStore.shared.data.xSession.isConnected && shouldDropFollow("session:x") {
                     UserStore.shared.data.xSession = XAccountSession()
@@ -866,127 +1106,172 @@ struct LicenseGateView: View {
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 22) {
-                Spacer()
+            ScrollView(showsIndicators: false) {
+                VStack(spacing: 22) {
+                    Spacer(minLength: 48)
 
-                ZStack {
-                    Circle().fill(Theme.accent.opacity(0.24)).frame(width: 78, height: 78).blur(radius: 16)
-                    Circle().fill(.ultraThinMaterial).frame(width: 68, height: 68)
-                        .overlay(Circle().stroke(Color.white.opacity(0.32), lineWidth: 1))
-                        .overlay(
-                            Image(systemName: license.status.isExpiredOrRevoked ? "key.slash.fill" : "key.fill")
-                                .font(.system(size: 24, weight: .semibold))
-                                .foregroundStyle(.white)
-                        )
-                }
+                    ZStack {
+                        Circle().fill(Theme.accent.opacity(0.24)).frame(width: 78, height: 78).blur(radius: 16)
+                        Circle().fill(.ultraThinMaterial).frame(width: 68, height: 68)
+                            .overlay(Circle().stroke(Color.white.opacity(0.32), lineWidth: 1))
+                            .overlay(
+                                Image(systemName: license.status.isExpiredOrRevoked ? "key.slash.fill" : "key.fill")
+                                    .font(.system(size: 24, weight: .semibold))
+                                    .foregroundStyle(.white)
+                            )
+                    }
 
-                VStack(spacing: 6) {
-                    Text(license.status.isExpiredOrRevoked ? "License Expired" : "Activate Access")
-                        .font(.system(size: 24, weight: .bold, design: .rounded))
-                    Text(license.status.isExpiredOrRevoked
-                         ? "Your license key expired. Enter a valid key below — all likes & follows stay saved."
-                         : "Enter your license key to unlock & sync your vault.")
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.white.opacity(0.70))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 28)
-                }
+                    VStack(spacing: 6) {
+                        Text(license.status.isExpiredOrRevoked ? "License Expired" : "Activate Access")
+                            .font(.system(size: 24, weight: .bold, design: .rounded))
+                        Text(license.status.isExpiredOrRevoked
+                             ? "Your license key expired. Enter a valid key below — all likes & follows stay saved."
+                             : "Enter your license key to unlock & sync your vault.")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(.white.opacity(0.70))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                    }
 
-                VStack(spacing: 12) {
-                    TextField("TT-XXXX-XXXX-XXXX", text: $keyInput)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                        .multilineTextAlignment(.center)
-                        .font(.system(size: 17, weight: .bold, design: .monospaced))
-                        .padding(.vertical, 14)
-                        .padding(.horizontal, 16)
+                    VStack(spacing: 12) {
+                        HStack(spacing: 8) {
+                            TextField("TT-XXXX-XXXX-XXXX", text: $keyInput)
+                                .textInputAutocapitalization(.characters)
+                                .autocorrectionDisabled()
+                                .submitLabel(.done)
+                                .onSubmit { triggerActivate() }
+                                .onChange(of: keyInput) { _, _ in
+                                    if license.errorMessage != nil {
+                                        license.errorMessage = nil
+                                    }
+                                }
+                                .font(.system(size: 16, weight: .bold, design: .monospaced))
+                                .padding(.vertical, 14)
+                                .padding(.leading, 14)
+
+                            if !keyInput.isEmpty {
+                                Button {
+                                    keyInput = ""
+                                    license.errorMessage = nil
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 17))
+                                        .foregroundStyle(.white.opacity(0.55))
+                                }
+                                .accessibilityLabel("Clear key")
+                            }
+
+                            Button {
+                                if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
+                                    keyInput = LicenseManager.canonicalizeLicenseKey(pasted)
+                                    license.errorMessage = nil
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                }
+                            } label: {
+                                Text("Paste")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.14), in: Capsule())
+                            }
+                            .padding(.trailing, 10)
+                        }
                         .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(Color.white.opacity(0.22), lineWidth: 0.9)
                         )
 
-                    if let err = license.errorMessage {
-                        Text(err)
-                            .font(.caption.bold())
-                            .foregroundStyle(.red.opacity(0.9))
-                            .multilineTextAlignment(.center)
-                    }
-
-                    Button {
-                        Task {
-                            if await license.activate(rawKey: keyInput) {
-                                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                                onActivated()
-                            } else {
-                                UINotificationFeedbackGenerator().notificationOccurred(.error)
-                            }
+                        if let err = license.errorMessage {
+                            Text(err)
+                                .font(.caption.bold())
+                                .foregroundStyle(.red.opacity(0.9))
+                                .multilineTextAlignment(.center)
                         }
-                    } label: {
-                        Group {
-                            if license.isChecking {
-                                ProgressView().tint(.white)
-                            } else {
-                                Text("Activate License Key")
-                                    .font(.system(size: 16, weight: .bold))
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .liquidGlassCapsule(active: !keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                    .disabled(license.isChecking || keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
 
-                    if !license.status.licenseKey.isEmpty {
-                        HStack(spacing: 10) {
-                            Button {
-                                UIPasteboard.general.string = license.status.licenseKey
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                copiedToast = true
-                                Task {
-                                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                                    copiedToast = false
+                        Button {
+                            triggerActivate()
+                        } label: {
+                            Group {
+                                if license.isChecking {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Text("Activate License Key")
+                                        .font(.system(size: 16, weight: .bold))
                                 }
-                            } label: {
-                                Label(copiedToast ? "Copied!" : "Copy Key", systemImage: "doc.on.doc")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 9)
-                                    .liquidGlassCapsule()
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .liquidGlassCapsule(active: !keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        }
+                        .disabled(license.isChecking || keyInput.trimmingCharacters(in: .whitespaces).isEmpty)
 
-                            Button {
-                                Task {
-                                    await license.verifySilently()
-                                    if license.isValidAccess {
-                                        UINotificationFeedbackGenerator().notificationOccurred(.success)
-                                        onActivated()
-                                    } else {
-                                        UINotificationFeedbackGenerator().notificationOccurred(.error)
+                        if !license.status.licenseKey.isEmpty {
+                            HStack(spacing: 10) {
+                                Button {
+                                    UIPasteboard.general.string = license.status.licenseKey
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    copiedToast = true
+                                    Task {
+                                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                                        copiedToast = false
                                     }
+                                } label: {
+                                    Label(copiedToast ? "Copied!" : "Copy Key", systemImage: "doc.on.doc")
+                                        .font(.caption.bold())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 9)
+                                        .liquidGlassCapsule()
                                 }
-                            } label: {
-                                Label("Check Status", systemImage: "arrow.clockwise")
-                                    .font(.caption.bold())
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 9)
-                                    .liquidGlassCapsule()
+
+                                Button {
+                                    Task {
+                                        if await license.checkStatusManually() {
+                                            UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                            onActivated()
+                                        } else {
+                                            UINotificationFeedbackGenerator().notificationOccurred(.error)
+                                        }
+                                    }
+                                } label: {
+                                    Label("Check Status", systemImage: "arrow.clockwise")
+                                        .font(.caption.bold())
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 9)
+                                        .liquidGlassCapsule()
+                                }
+                                .disabled(license.isChecking)
                             }
                         }
                     }
-                }
-                .padding(18)
-                .liquidGlassCard(cornerRadius: 22)
-                .padding(.horizontal, 20)
+                    .padding(18)
+                    .liquidGlassCard(cornerRadius: 22)
+                    .padding(.horizontal, 20)
 
-                Spacer()
+                    Spacer(minLength: 40)
+                }
+                .foregroundStyle(.white)
+                .padding(.bottom, 24)
             }
-            .foregroundStyle(.white)
-            .padding(.bottom, 24)
+            .scrollDismissesKeyboard(.interactively)
         }
         .onAppear {
-            if keyInput.isEmpty && !license.status.licenseKey.isEmpty {
+            if keyInput.isEmpty && !license.status.licenseKey.isEmpty && !license.status.isExpiredOrRevoked {
                 keyInput = license.status.licenseKey
+            }
+        }
+    }
+
+    private func triggerActivate() {
+        let trimmed = keyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !license.isChecking, !trimmed.isEmpty else { return }
+        Task {
+            if await license.activate(rawKey: trimmed) {
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                onActivated()
+            } else {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
         }
     }

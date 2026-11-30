@@ -82,6 +82,8 @@ enum MediaHeaders {
             h["Referer"] = "https://realbooru.com/"
         } else if host.contains("gelbooru") {
             h["Referer"] = "https://gelbooru.com/"
+        } else if host.contains("rule34video") {
+            h["Referer"] = "https://rule34video.com/"
         } else if host.contains("rule34") {
             h["Referer"] = "https://rule34.xxx/"
         } else if host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") {
@@ -135,9 +137,51 @@ final class MediaImageLoader {
         return url.absoluteString
     }
 
+    /// R4: Decodes both static images (with optional downsampling) AND multi-frame animated GIF/WebP images via CGImageSource.
     nonisolated private static func decodeImage(from data: Data, maxPixelSize: CGFloat?) -> UIImage? {
-        if let maxPixelSize,
-           let src = CGImageSourceCreateWithData(data as CFData, nil) {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let frameCount = CGImageSourceGetCount(src)
+        // Multi-frame animated GIF / WebP decoding when rendering full media (not grid thumbnails)
+        if frameCount > 1 && maxPixelSize == nil {
+            let maxFrames = min(frameCount, 120)
+            let strideStep = max(1, frameCount / maxFrames)
+            var frames: [UIImage] = []
+            frames.reserveCapacity(maxFrames)
+            var totalDuration: Double = 0
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1080
+            ]
+            var i = 0
+            while i < frameCount && frames.count < maxFrames {
+                if let cg = CGImageSourceCreateThumbnailAtIndex(src, i, thumbOpts as CFDictionary)
+                    ?? CGImageSourceCreateImageAtIndex(src, i, nil) {
+                    frames.append(UIImage(cgImage: cg))
+                    var delay: Double = 0.08
+                    if let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any] {
+                        if let gifProps = props[kCGImagePropertyGIFDictionary] as? [CFString: Any] {
+                            delay = (gifProps[kCGImagePropertyGIFUnclampedDelayTime] as? Double)
+                                ?? (gifProps[kCGImagePropertyGIFDelayTime] as? Double)
+                                ?? 0.08
+                        } else if let webpProps = props[kCGImagePropertyWebPDictionary] as? [CFString: Any] {
+                            delay = (webpProps[kCGImagePropertyWebPUnclampedDelayTime] as? Double)
+                                ?? (webpProps[kCGImagePropertyWebPDelayTime] as? Double)
+                                ?? 0.08
+                        }
+                    }
+                    totalDuration += max(delay, 0.02) * Double(strideStep)
+                }
+                i += strideStep
+            }
+            if frames.count > 1 {
+                return UIImage.animatedImage(with: frames, duration: max(totalDuration, 0.1))
+            }
+            if let first = frames.first { return first }
+        }
+        if let maxPixelSize {
             let opts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
@@ -189,7 +233,13 @@ final class MediaImageLoader {
                 if let (data, resp) = try? await session.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
                    let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize) {
-                    let img = await rawImg.byPreparingForDisplay() ?? rawImg
+                    // Preserve multi-frame animated UIImages (byPreparingForDisplay strips animation frames!)
+                    let img: UIImage
+                    if (rawImg.images?.count ?? 0) > 1 {
+                        img = rawImg
+                    } else {
+                        img = await rawImg.byPreparingForDisplay() ?? rawImg
+                    }
                     cache.setObject(img, forKey: key as NSString, cost: Self.bitmapCost(of: img, fallback: data.count))
                     return img
                 }
@@ -210,6 +260,28 @@ final class MediaImageLoader {
     func prefetch(urls: [URL?]) {
         for u in urls.compactMap({ $0 }) where cached(u) == nil {
             Task.detached(priority: .utility) { _ = await MediaImageLoader.shared.load(u) }
+        }
+    }
+}
+
+struct AnimatedUIImageView: UIViewRepresentable {
+    let image: UIImage
+    var fill: Bool = false
+
+    func makeUIView(context: Context) -> UIImageView {
+        let iv = UIImageView()
+        iv.contentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        iv.clipsToBounds = true
+        iv.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        iv.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        iv.image = image
+        return iv
+    }
+
+    func updateUIView(_ uiView: UIImageView, context: Context) {
+        uiView.contentMode = fill ? .scaleAspectFill : .scaleAspectFit
+        if uiView.image !== image {
+            uiView.image = image
         }
     }
 }
@@ -255,6 +327,8 @@ struct RemoteImageView: View {
                         }
                         .frame(width: geo.size.width, height: geo.size.height)
                     }
+                } else if (image.images?.count ?? 0) > 1 {
+                    AnimatedUIImageView(image: image, fill: fill)
                 } else {
                     Image(uiImage: image)
                         .resizable()
@@ -798,12 +872,41 @@ struct FeedView: View {
     var onConnectReddit: () -> Void = {}
 
     @EnvironmentObject var store: UserStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var onScreen = false
     @State private var autoScrollTask: Task<Void, Never>?
-    @State private var currentItemShownAt: Date = Date()
+    @State private var dwellActiveStart: Date? = Date()
+    @State private var dwellAccumulated: TimeInterval = 0
+    @State private var isCurrentCellPaused: Bool = false
     @State private var shareTarget: Gif?
+    @State private var notInterestedTarget: Gif?
     @State private var dislikeToast: (tag: String?, autoBlocked: Bool)?
     @State private var dislikeToastTask: Task<Void, Never>?
+    @State private var moreLikeThisToast: Bool = false
+
+    private func pauseDwellTimer() {
+        if let start = dwellActiveStart {
+            dwellAccumulated += max(0, Date().timeIntervalSince(start))
+            dwellActiveStart = nil
+        }
+    }
+
+    private func resumeDwellTimer() {
+        guard onScreen, isVisible, scenePhase == .active,
+              shareTarget == nil, notInterestedTarget == nil, !isCurrentCellPaused else { return }
+        if dwellActiveStart == nil {
+            dwellActiveStart = Date()
+        }
+    }
+
+    private func consumeAndResetDwell() -> TimeInterval {
+        pauseDwellTimer()
+        let total = dwellAccumulated
+        dwellAccumulated = 0
+        isCurrentCellPaused = false
+        resumeDwellTimer()
+        return total
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -812,7 +915,7 @@ struct FeedView: View {
                     ForEach(model.items) { gif in
                         GoonedReelCell(
                             gif: gif,
-                            isActive: onScreen && isVisible && shareTarget == nil && currentID == gif.id,
+                            isActive: onScreen && isVisible && shareTarget == nil && notInterestedTarget == nil && currentID == gif.id,
                             isCurrentPage: currentID == gif.id,
                             sort: model.sort,
                             onSelectSort: { model.setSort($0) },
@@ -822,22 +925,49 @@ struct FeedView: View {
                                 model.shuffleItems()
                                 currentID = model.items.first?.id
                             },
-                            onSelectSubreddit: onSelectSubreddit,
-                            onSelectUser: onSelectUser,
-                            onSelectXUser: onSelectXUser,
-                            onSelectIGUser: onSelectIGUser,
+                            onSelectSubreddit: { sub in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectSubreddit(sub)
+                            },
+                            onSelectUser: { u in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectUser(u)
+                            },
+                            onSelectXUser: { u in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectXUser(u)
+                            },
+                            onSelectIGUser: { u in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectIGUser(u)
+                            },
                             onSelectRule34Tag: onSelectRule34Tag,
-                            onSelectOFCreator: onSelectOFCreator,
+                            onSelectOFCreator: { cid, handle in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectOFCreator(cid, handle)
+                            },
                             onClipFinished: {
-                                store.recordLoopSignal(for: gif)
+                                if !store.data.settings.autoScroll {
+                                    store.recordLoopSignal(for: gif)
+                                }
                                 if store.data.settings.autoScroll && store.data.settings.playVideosToEnd {
                                     advanceToNext(from: gif.id)
                                 }
                             },
                             onDislike: {
-                                handleDislike(gif)
+                                notInterestedTarget = gif
+                            },
+                            onMoreLikeThis: {
+                                handleMoreLikeThis(gif)
+                            },
+                            onPauseStateChanged: { paused in
+                                if currentID == gif.id {
+                                    isCurrentCellPaused = paused
+                                    if paused { pauseDwellTimer() } else { resumeDwellTimer() }
+                                }
                             },
                             onShare: {
+                                store.recordShareSignal(for: gif)
                                 shareTarget = gif
                             }
                         )
@@ -898,18 +1028,75 @@ struct FeedView: View {
                 .padding(.top, 128)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
+            if moreLikeThisToast {
+                HStack(spacing: 8) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Theme.accentBright)
+                    Text("More like this · Tuning your upcoming feed")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .liquidGlassCapsule(tinted: store.data.settings.tintedGlass)
+                .padding(.top, 128)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
         .sheet(item: $shareTarget) { post in
             ShareItemSheet(gif: post)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(item: $notInterestedTarget) { post in
+            GranularNotInterestedSheet(
+                gif: post,
+                onMoreLikeThis: {
+                    notInterestedTarget = nil
+                    handleMoreLikeThis(post)
+                },
+                onLessTag: { tag in
+                    notInterestedTarget = nil
+                    SmartTasteEngine.shared.blockDislikedTag(tag)
+                    model.purgeSuppressedItems(afterCurrentID: currentID, purgeUpcomingOF: tag == "gay" || tag == "men" || tag == "trans_man")
+                    showDislikeToast(tag: tag, autoBlocked: true)
+                    advanceToNext(from: post.id)
+                },
+                onHideCreator: { creator in
+                    notInterestedTarget = nil
+                    SmartTasteEngine.shared.muteCreatorOnly(creator)
+                    model.removeDisliked(post)
+                    showDislikeToast(tag: "@\(creator)", autoBlocked: true)
+                },
+                onSkipClip: {
+                    notInterestedTarget = nil
+                    handleDislike(post)
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+        }
+        .onChange(of: shareTarget != nil) { _, open in
+            if open { pauseDwellTimer() } else { resumeDwellTimer() }
+        }
+        .onChange(of: notInterestedTarget != nil) { _, open in
+            if open { pauseDwellTimer() } else { resumeDwellTimer() }
+        }
+        .onChange(of: scenePhase) { _, p in
+            if p == .active { resumeDwellTimer() } else { pauseDwellTimer() }
+        }
+        .onChange(of: isVisible) { _, vis in
+            if vis { resumeDwellTimer() } else { pauseDwellTimer() }
+        }
         .onAppear {
             onScreen = true
+            resumeDwellTimer()
             scheduleAutoScrollTimer()
         }
         .onDisappear {
             onScreen = false
+            pauseDwellTimer()
             autoScrollTask?.cancel()
         }
         .task {
@@ -924,8 +1111,8 @@ struct FeedView: View {
         .onChange(of: store.data.settings.autoScrollDelay) { _, _ in scheduleAutoScrollTimer() }
         .onChange(of: store.data.settings.playVideosToEnd) { _, _ in scheduleAutoScrollTimer() }
         .onChange(of: currentID) { old, new in
-            let shownAt = currentItemShownAt
-            currentItemShownAt = Date()
+            let dwell = consumeAndResetDwell()
+            let wasAutoScrolling = store.data.settings.autoScroll
             preloadUpcoming()
             scheduleAutoScrollTimer()
             model.prefetchIfNeeded(currentID: new)
@@ -935,8 +1122,10 @@ struct FeedView: View {
                 if let old {
                     if let oldPost = model.items.first(where: { $0.id == old }) {
                         store.markSeen(oldPost)
-                        let dwell = Date().timeIntervalSince(shownAt)
-                        store.recordDwellSignal(for: oldPost, secondsWatched: dwell)
+                        // A1: Suppress passive dwell during Auto-Scroll
+                        if !wasAutoScrolling {
+                            store.recordDwellSignal(for: oldPost, secondsWatched: dwell)
+                        }
                     } else {
                         store.markSeen(old)
                     }
@@ -956,15 +1145,47 @@ struct FeedView: View {
         }
     }
 
+    private func showDislikeToast(tag: String?, autoBlocked: Bool) {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            dislikeToast = (tag: tag, autoBlocked: autoBlocked)
+        }
+        dislikeToastTask?.cancel()
+        dislikeToastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { dislikeToast = nil }
+        }
+    }
+
+    private func handleMoreLikeThis(_ gif: Gif) {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        store.recordMoreLikeThisSignal(for: gif)
+        model.refreshTailForUpdatedTaste(currentID: currentID)
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+            moreLikeThisToast = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            withAnimation(.easeOut(duration: 0.2)) { moreLikeThisToast = false }
+        }
+    }
+
     private func preloadUpcoming() {
         guard let curID = currentID,
               let idx = model.items.firstIndex(where: { $0.id == curID }),
               idx + 1 < model.items.count else { return }
         let upcoming = Array(model.items[(idx + 1)...].prefix(5))
         VideoPreloader.shared.preload(gifs: upcoming, hd: store.data.settings.hd)
-        for item in upcoming.prefix(3) where item.isLongVideoPost && VideoPreloader.shared.shouldPreloadLongVideo(item.id) {
-            Task.detached(priority: .utility) {
-                _ = await LongVideoAPI.shared.resolvePlayableURLs(for: item)
+        let hd = store.data.settings.hd
+        for item in upcoming.prefix(3) {
+            if item.isLongVideoPost && VideoPreloader.shared.shouldPreloadLongVideo(item.id) {
+                Task.detached(priority: .utility) {
+                    _ = await LongVideoAPI.shared.resolvePlayableURLs(for: item)
+                }
+            } else if item.isRule34VideoPost {
+                Task.detached(priority: .utility) {
+                    _ = await Rule34VideoAPI.shared.resolveVideo(for: item, hd: hd)
+                }
             }
         }
     }
@@ -1274,6 +1495,8 @@ struct GoonedReelCell: View {
     var onSelectOFCreator: (String, String) -> Void
     var onClipFinished: () -> Void
     var onDislike: () -> Void = {}
+    var onMoreLikeThis: () -> Void = {}
+    var onPauseStateChanged: (Bool) -> Void = { _ in }
     var onShare: () -> Void = {}
 
     @EnvironmentObject var store: UserStore
@@ -1577,6 +1800,9 @@ struct GoonedReelCell: View {
                                 Button {
                                     store.data.settings.muted.toggle()
                                     UserStore.configureAudioSession(muted: store.data.settings.muted)
+                                    if !store.data.settings.muted {
+                                        store.recordUnmuteSignal(for: gif)
+                                    }
                                 } label: {
                                     Image(systemName: store.data.settings.muted ? "speaker.slash" : "speaker.wave.2")
                                         .font(.system(size: 13, weight: .semibold))
@@ -1690,6 +1916,10 @@ struct GoonedReelCell: View {
                     showMoreSheet = false
                     onDislike()
                 },
+                onMoreLikeThis: {
+                    showMoreSheet = false
+                    onMoreLikeThis()
+                },
                 onShare: {
                     showMoreSheet = false
                     onShare()
@@ -1744,6 +1974,12 @@ struct GoonedReelCell: View {
         .onChange(of: store.data.settings.muted) { _, m in
             player.setMuted(m)
         }
+        .onChange(of: userPaused) { _, p in
+            onPauseStateChanged(p || showMoreSheet)
+        }
+        .onChange(of: showMoreSheet) { _, open in
+            onPauseStateChanged(userPaused || open)
+        }
     }
 
     private func scheduleActivePrepare() {
@@ -1778,6 +2014,18 @@ struct GoonedReelCell: View {
                         if shouldPlay { player.play() }
                     } else if !album.isEmpty {
                         player.allFailed = false
+                    } else if urls.isEmpty {
+                        player.allFailed = true
+                    }
+                } else if gif.isRule34VideoPost {
+                    if let resolvedURL = await Rule34VideoAPI.shared.resolveVideo(for: gif, hd: store.data.settings.hd) {
+                        guard !Task.isCancelled, isActive else { return }
+                        var all = [resolvedURL]
+                        for extra in MediaMetaRegistry.extraVideoURLs(for: gif.id) {
+                            if let u = URL(string: extra), !all.contains(u) { all.append(u) }
+                        }
+                        player.updateCandidateURLs(all)
+                        if shouldPlay { player.play() }
                     } else if urls.isEmpty {
                         player.allFailed = true
                     }
@@ -2554,7 +2802,418 @@ private struct PlayerScrubberBar: View {
     }
 }
 
-// MARK: - More (`•••`) Sheet (Offline Download, Creator Links, Rule34 Tags, File Share)
+// MARK: - U1: Granular "Not Interested" & "More Like This" Sheet
+
+struct GranularNotInterestedSheet: View {
+    let gif: Gif
+    var onMoreLikeThis: () -> Void
+    var onLessTag: (String) -> Void
+    var onHideCreator: (String) -> Void
+    var onSkipClip: () -> Void
+
+    @EnvironmentObject var store: UserStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var actionableTags: [String] {
+        let raw = SmartTasteEngine.extractExtendedTags(from: gif, categories: store.categories)
+        return Array(raw.filter { !MediaMetaRegistry.isStopTag($0) && !SmartTasteEngine.protectedBroadTags.contains($0) }.prefix(6))
+    }
+
+    private var creatorName: String? {
+        guard let a = gif.author?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !a.isEmpty,
+              !["x_user", "instagram", "rule34", "rule34video", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(a.lowercased()) else {
+            return nil
+        }
+        return a
+    }
+
+    var body: some View {
+        ZStack {
+            Color.clear.liquidGlassBackground(tinted: store.data.settings.tintedGlass)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Tune Your Feed")
+                            .font(.title3.bold())
+                        Spacer()
+                        Button { dismiss() } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .frame(width: 32, height: 32)
+                                .liquidGlassCircle()
+                        }
+                    }
+
+                    Button {
+                        onMoreLikeThis()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(Theme.accentBright)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("More like this")
+                                    .font(.subheadline.bold())
+                                Text("Boost these tags & refresh your upcoming queue")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .liquidGlassCard(cornerRadius: 16)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+
+                    if !actionableTags.isEmpty {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("SHOW LESS OF A SPECIFIC TAG")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.6))
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 8)], spacing: 8) {
+                                ForEach(actionableTags, id: \.self) { tag in
+                                    Button {
+                                        onLessTag(tag)
+                                    } label: {
+                                        Label("Less #\(tag)", systemImage: "minus.circle.fill")
+                                            .font(.caption.bold())
+                                            .lineLimit(1)
+                                            .foregroundStyle(.orange)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 8)
+                                            .frame(maxWidth: .infinity)
+                                            .liquidGlassCapsule()
+                                    }
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .liquidGlassCard(cornerRadius: 16)
+                    }
+
+                    if let creator = creatorName {
+                        Button {
+                            onHideCreator(creator)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "person.slash.fill")
+                                    .foregroundStyle(.red.opacity(0.9))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Hide @\(creator)")
+                                        .font(.subheadline.bold())
+                                    Text("Mute this creator from discovery feeds (reversible in Studio)")
+                                        .font(.caption)
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                            }
+                            .padding(14)
+                            .liquidGlassCard(cornerRadius: 16)
+                        }
+                        .buttonStyle(ScalePressButtonStyle())
+                    }
+
+                    Button {
+                        onSkipClip()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "hand.thumbsdown.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Just skip this clip")
+                                    .font(.subheadline.bold())
+                                Text("Remove this post & apply smart dislike learning")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .liquidGlassCard(cornerRadius: 16)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+                }
+                .padding(18)
+                .foregroundStyle(.white)
+            }
+        }
+    }
+}
+
+// MARK: - U2: "Why Am I Seeing This?" Taste Inspector Card
+
+private struct PostTasteInspectorCard: View {
+    let gif: Gif
+    @EnvironmentObject var store: UserStore
+    @State private var expanded = false
+
+    var body: some View {
+        let info = SmartTasteEngine.shared.explainScore(for: gif, store: store)
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "questionmark.circle.fill")
+                        .foregroundStyle(Theme.accentBright)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Why Am I Seeing This?")
+                            .font(.subheadline.bold())
+                        Text("Score \(String(format: "%.1f", info.totalScore)) · \(info.platform.displayName) (\(String(format: "%.2fx", info.sourceWeight)))")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.68))
+                    }
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+            }
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let c = info.creatorName, !c.isEmpty, info.creatorScore != 0 {
+                        Text("Creator affinity (@\(c)): \(String(format: "%+.1f", info.creatorScore))")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.82))
+                    }
+                    if let s = info.subredditName, !s.isEmpty, info.subredditScore != 0 {
+                        Text("Source affinity (\(s)): \(String(format: "%+.1f", info.subredditScore))")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.82))
+                    }
+                    if let v = info.visualScore, abs(v) >= 0.5 {
+                        Text("Visual taste match: \(String(format: "%+.1f", v))")
+                            .font(.caption)
+                            .foregroundStyle(v > 0 ? .green : .orange)
+                    }
+
+                    if !info.matchedTags.isEmpty {
+                        Text("MATCHED TAGS (TAP TO BOOST OR BLOCK)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.55))
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 115), spacing: 6)], spacing: 6) {
+                            ForEach(info.matchedTags.prefix(10), id: \.tag) { item in
+                                Menu {
+                                    Button {
+                                        store.addBoostedTags(item.tag)
+                                    } label: {
+                                        Label("Boost #\(item.tag)", systemImage: "plus.circle.fill")
+                                    }
+                                    Button {
+                                        SmartTasteEngine.shared.blockDislikedTag(item.tag)
+                                    } label: {
+                                        Label("Mute #\(item.tag)", systemImage: "speaker.slash")
+                                    }
+                                    Button(role: .destructive) {
+                                        store.addBlockedTags(item.tag)
+                                    } label: {
+                                        Label("Block #\(item.tag)", systemImage: "nosign")
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if item.isPinned {
+                                            Image(systemName: "pin.fill")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(Theme.accentBright)
+                                        }
+                                        Text("#\(item.tag)")
+                                            .lineLimit(1)
+                                        if abs(item.weight) >= 0.5 {
+                                            Text(String(format: "%+.0f", item.weight))
+                                                .foregroundStyle(item.weight >= 0 ? .green : .orange)
+                                        }
+                                    }
+                                    .font(.caption2.bold())
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity)
+                                    .liquidGlassCapsule(active: item.isPinned)
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Matched via platform discovery or creator cluster.")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.65))
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(14)
+        .liquidGlassCard(cornerRadius: 16)
+    }
+}
+
+// MARK: - R8: Rich Rule34 Post Metadata & Full Tag Drawer
+
+private struct Rule34InspectorCard: View {
+    let gif: Gif
+    var onSelectRule34Tag: (String) -> Void
+    @EnvironmentObject var store: UserStore
+    @State private var showAllTags = false
+    @State private var showOriginalHD = false
+
+    private var allTags: [String] {
+        let reg = MediaMetaRegistry.allTags(for: gif.id)
+        if !reg.isEmpty { return reg }
+        return (gif.title ?? "")
+            .split(separator: " ")
+            .map { $0.replacingOccurrences(of: "#", with: "") }
+            .filter { !$0.isEmpty }
+    }
+
+    private var fileTypeBadge: String {
+        if gif.isRule34VideoPost { return "MP4 HD" }
+        if gif.isAnimatedGif { return "GIF" }
+        if !gif.isImage { return "MP4" }
+        let ext = URL(string: MediaMetaRegistry.originalFileURL(for: gif.id)?.absoluteString ?? gif.mediaUrl ?? "")?.pathExtension.uppercased() ?? "IMG"
+        return ext.isEmpty ? "IMG" : ext
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Metadata strip: Resolution · File Type · Score · Domain
+            HStack(spacing: 8) {
+                Text(fileTypeBadge)
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Theme.accent.opacity(0.32), in: Capsule())
+                if let w = gif.width, let h = gif.height, w > 0, h > 0 {
+                    Text("\(w)×\(h)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                if let up = gif.upvotes {
+                    Text("★ \(up)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.yellow.opacity(0.9))
+                }
+                Spacer()
+                Text(gif.subreddit ?? "rule34.xxx")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+
+            // R4: Load Original Uncompressed HD button when sample != original
+            if gif.isImage,
+               let origURL = MediaMetaRegistry.originalFileURL(for: gif.id),
+               origURL.absoluteString != gif.mediaUrl {
+                Button {
+                    showOriginalHD = true
+                } label: {
+                    Label("Load Original Uncompressed HD", systemImage: "sparkles.rectangle.stack.fill")
+                        .font(.caption.bold())
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule(active: true)
+                }
+                .sheet(isPresented: $showOriginalHD) {
+                    ZStack(alignment: .topTrailing) {
+                        Color.black.ignoresSafeArea()
+                        RemoteImageView(url: origURL, fill: false, showSpinnerOnLoad: true, allowTallScroll: true)
+                        Button { showOriginalHD = false } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 36, height: 36)
+                                .liquidGlassCircle()
+                        }
+                        .padding(18)
+                    }
+                }
+            }
+
+            // R8: Original external source link (Pixiv/Twitter/Patreon)
+            if let srcURL = MediaMetaRegistry.originalSourceURL(for: gif.id) {
+                Link(destination: srcURL) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "link")
+                            .foregroundStyle(Theme.accentBright)
+                        Text("Original Source: \(srcURL.host ?? srcURL.absoluteString)")
+                            .font(.caption.bold())
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption2.bold())
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
+                }
+            }
+
+            // R8: Full clickable tag drawer (+Include / -Exclude / Search / Bookmark)
+            if !allTags.isEmpty {
+                HStack {
+                    Text("ALL TAGS (\(allTags.count))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.6))
+                    Spacer()
+                    if allTags.count > 12 {
+                        Button {
+                            withAnimation { showAllTags.toggle() }
+                        } label: {
+                            Text(showAllTags ? "Show Less" : "Show All \(allTags.count)")
+                                .font(.caption2.bold())
+                                .foregroundStyle(Theme.accentBright)
+                        }
+                    }
+                }
+                let visibleTags = showAllTags ? allTags : Array(allTags.prefix(12))
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 108), spacing: 6)], spacing: 6) {
+                    ForEach(visibleTags, id: \.self) { tag in
+                        Menu {
+                            Button {
+                                onSelectRule34Tag(tag)
+                            } label: {
+                                Label("Search #\(tag)", systemImage: "magnifyingglass")
+                            }
+                            Button {
+                                store.toggleSavedRule34Tag(tag)
+                            } label: {
+                                Label(store.isSavedRule34Tag(tag) ? "Unsave Tag" : "Follow / Save Tag", systemImage: store.isSavedRule34Tag(tag) ? "bookmark.slash" : "bookmark.fill")
+                            }
+                            Button {
+                                store.addBoostedTags(tag)
+                            } label: {
+                                Label("+Include in Taste", systemImage: "plus.circle.fill")
+                            }
+                            Button(role: .destructive) {
+                                store.addBlockedTags(tag)
+                            } label: {
+                                Label("-Exclude / Block Tag", systemImage: "minus.circle.fill")
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if store.isSavedRule34Tag(tag) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(Theme.accentBright)
+                                }
+                                Text("#\(tag)")
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .frame(maxWidth: .infinity)
+                            .liquidGlassCapsule(active: store.isSavedRule34Tag(tag))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .liquidGlassCard(cornerRadius: 16)
+    }
+}
+
+// MARK: - More (`•••`) Sheet (Offline Download, Creator Links, Taste Inspector, Rule34 Inspector, File Share)
 
 struct PostMoreSheet: View {
     let gif: Gif
@@ -2565,17 +3224,12 @@ struct PostMoreSheet: View {
     var onSelectRule34Tag: (String) -> Void
     var onSelectOFCreator: (String, String) -> Void
     var onDislike: () -> Void = {}
+    var onMoreLikeThis: () -> Void = {}
+    var onPauseStateChanged: (Bool) -> Void = { _ in }
     var onShare: () -> Void = {}
     @EnvironmentObject var store: UserStore
     @ObservedObject private var offline = OfflineManager.shared
     @Environment(\.dismiss) private var dismiss
-
-    private var r34Tags: [String] {
-        guard gif.isRule34Post, let t = gif.title else { return [] }
-        return t.split(separator: " ")
-            .map { $0.replacingOccurrences(of: "#", with: "") }
-            .filter { !$0.isEmpty }
-    }
 
     var body: some View {
         ZStack {
@@ -2599,6 +3253,31 @@ struct PostMoreSheet: View {
                             .font(.subheadline)
                             .foregroundStyle(.white.opacity(0.92))
                     }
+
+                    // U1: Quick "More Like This" action
+                    Button {
+                        onMoreLikeThis()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 20, weight: .bold))
+                                .foregroundStyle(Theme.accentBright)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("More Like This")
+                                    .font(.system(size: 15, weight: .bold))
+                                Text("Boost this vibe & refresh upcoming clips")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                            Spacer()
+                        }
+                        .padding(14)
+                        .liquidGlassCard(cornerRadius: 16)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+
+                    // U2: "Why Am I Seeing This?" Taste Inspector
+                    PostTasteInspectorCard(gif: gif)
 
                     // Offline Download Action Card
                     let isSaved = offline.isDownloaded(gif)
@@ -2640,28 +3319,9 @@ struct PostMoreSheet: View {
                         }
                     }
 
-                    // Rule34 Tappable Tag Pills
-                    if !r34Tags.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("RULE34 TAGS")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.6))
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 6)], spacing: 6) {
-                                ForEach(r34Tags, id: \.self) { tag in
-                                    Button {
-                                        onSelectRule34Tag(tag)
-                                    } label: {
-                                        Text("#\(tag)")
-                                            .font(.caption.bold())
-                                            .lineLimit(1)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 7)
-                                            .frame(maxWidth: .infinity)
-                                            .liquidGlassCapsule()
-                                    }
-                                }
-                            }
-                        }
+                    // R4 & R8: Rich Rule34 Metadata & Full Tag Drawer
+                    if gif.isRule34Post {
+                        Rule34InspectorCard(gif: gif, onSelectRule34Tag: onSelectRule34Tag)
                     }
 
                     if let sub = gif.subreddit, !gif.isRule34Post {
@@ -2691,7 +3351,7 @@ struct PostMoreSheet: View {
                         .liquidGlassCard(cornerRadius: 16)
                     }
 
-                    if let u = gif.author {
+                    if let u = gif.author, !u.isEmpty {
                         HStack {
                             Button {
                                 if gif.isOnlyFansPost, let cid = gif.onlyFansCreatorId {
@@ -2701,7 +3361,7 @@ struct PostMoreSheet: View {
                                 } else if gif.isIGPost {
                                     onSelectIGUser(u)
                                 } else if gif.isRule34Post {
-                                    if !u.isEmpty, u.lowercased() != "rule34" {
+                                    if u.lowercased() != "rule34" && u.lowercased() != "rule34video" {
                                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
                                     } else {
                                         onSelectRule34Tag("")
@@ -2711,26 +3371,37 @@ struct PostMoreSheet: View {
                                 }
                             } label: {
                                 HStack(spacing: 8) {
-                                    Text(gif.isOnlyFansPost ? "OF  @\(u)" : (gif.isXPost ? "𝕏  @\(u)" : (gif.isIGPost ? "IG  @\(u)" : "u/\(u)")))
+                                    let labelText: String = {
+                                        if gif.isOnlyFansPost { return "OF  @\(u)" }
+                                        if gif.isXPost { return "𝕏  @\(u)" }
+                                        if gif.isIGPost { return "IG  @\(u)" }
+                                        // R8: Fix u/owner mislabeling on Rule34 posts
+                                        if gif.isRule34Post { return "Uploader: \(u)" }
+                                        return "u/\(u)"
+                                    }()
+                                    Text(labelText)
                                         .font(.headline)
                                     Image(systemName: "chevron.right")
                                         .font(.caption.bold())
                                 }
                             }
                             Spacer()
-                            Button {
-                                store.toggleFollowAndSync(for: gif)
-                            } label: {
-                                let following = gif.isOnlyFansPost
-                                    ? store.isFollowingOFCreator(id: gif.onlyFansCreatorId, handle: u)
-                                    : (gif.isXPost
-                                        ? store.isFollowingXUser(u)
-                                        : (gif.isIGPost ? store.isFollowingIGUser(u) : store.isFollowingUser(u)))
-                                Text(following ? "Following" : "Follow")
-                                    .font(.subheadline.bold())
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 8)
-                                    .liquidGlassCapsule(active: following)
+                            // R8: Do not follow Rule34 uploaders as Reddit users!
+                            if !gif.isRule34Post {
+                                Button {
+                                    store.toggleFollowAndSync(for: gif)
+                                } label: {
+                                    let following = gif.isOnlyFansPost
+                                        ? store.isFollowingOFCreator(id: gif.onlyFansCreatorId, handle: u)
+                                        : (gif.isXPost
+                                            ? store.isFollowingXUser(u)
+                                            : (gif.isIGPost ? store.isFollowingIGUser(u) : store.isFollowingUser(u)))
+                                    Text(following ? "Following" : "Follow")
+                                        .font(.subheadline.bold())
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 8)
+                                        .liquidGlassCapsule(active: following)
+                                }
                             }
                         }
                         .padding(14)
@@ -2765,7 +3436,7 @@ struct PostMoreSheet: View {
                         HStack(spacing: 10) {
                             Image(systemName: "hand.thumbsdown.fill")
                                 .foregroundStyle(.orange)
-                            Text("Not Interested · Show Less Like This")
+                            Text("Not Interested · Tune Feed")
                                 .font(.subheadline.bold())
                             Spacer()
                         }

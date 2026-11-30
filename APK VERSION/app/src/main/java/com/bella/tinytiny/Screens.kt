@@ -1220,7 +1220,7 @@ fun GridThumb(gif: Gif, showUpvotes: Boolean = false) {
                 }
             }
         }
-        // Bottom-left source badge + optional upvote count
+        // Bottom-left source/media badge + score
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1228,20 +1228,41 @@ fun GridThumb(gif: Gif, showUpvotes: Boolean = false) {
                 .align(Alignment.BottomStart)
                 .padding(5.dp)
                 .clip(CircleShape)
-                .background(Color.Black.copy(0.65f))
+                .background(Color.Black.copy(0.68f))
                 .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
+            val r34Quality = if (gif.isRule34Post) MediaMetaRegistry.qualityBadge(gif.id) else null
+            val hasSound = gif.isRule34VideoPost || (gif.isRule34Post && "sound" in MediaMetaRegistry.fullTags(gif.id))
             val badge = when {
                 gif.isOnlyFansPost -> "OF"
                 gif.isXPost -> "𝕏"
                 gif.isIGPost -> "IG"
-                gif.isRule34Post -> "34"
+                gif.isRule34VideoPost -> r34Quality ?: "MP4"
+                gif.isRule34Post -> r34Quality ?: "34"
                 gif.isLongVideoPost -> gif.longVideoSiteLabel?.take(2)?.uppercase() ?: "LV"
                 else -> "r/"
             }
-            Text(badge, color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+            Text(badge, color = if (gif.isRule34Post) Color(0xFF9EE493) else Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.ExtraBold)
+            if (hasSound) {
+                Text("🔊", fontSize = 9.sp)
+            }
             if (showUpvotes && (gif.upvotes ?: 0) > 0) {
-                Text(Gif.shortCount(gif.upvotes), color = Color.White.copy(0.85f), fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                Text("★ ${Gif.shortCount(gif.upvotes)}", color = Color.White.copy(0.88f), fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        // Top-left duration badge for videos (Rule34Video / Long Videos)
+        gif.duration?.takeIf { it > 1.0 && !gif.isImage }?.let { dur ->
+            val sec = dur.toInt()
+            val lbl = "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(5.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(0.72f))
+                    .padding(horizontal = 5.dp, vertical = 2.dp)
+            ) {
+                Text(lbl, color = Color.White, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
             }
         }
         if (OfflineManager.isDownloaded(gif)) {
@@ -1519,44 +1540,74 @@ private fun FollowDropdownSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun CreatorProfileGridView(
     source: FeedSource,
+    externalModel: FeedModel? = null,
+    gridState: androidx.compose.foundation.lazy.grid.LazyGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState(),
     onClose: () -> Unit,
     onSelectPost: (Gif, List<Gif>, String?, Boolean) -> Unit
 ) {
     val userData by UserStore.shared.data.collectAsState()
     val tinted = userData.settings.tintedGlass
     val scope = rememberCoroutineScope()
-    val model = remember(source) { FeedModel(source) }
-    DisposableEffect(model) {
-        onDispose { model.close() }
+    val ownedModel = remember(source, externalModel) { if (externalModel == null) FeedModel(source) else null }
+    val model = externalModel ?: ownedModel!!
+    DisposableEffect(ownedModel) {
+        onDispose { ownedModel?.close() }
     }
+    val activeSrc by model.source.collectAsState()
+    val activeSort by model.sort.collectAsState()
     val items by model.items.collectAsState()
     val isLoading by model.isLoading.collectAsState()
-    var r34Filter by remember(source) { mutableStateOf("") }
+
+    val isR34 = activeSrc is FeedSource.Rule34
+    val r34Src = activeSrc as? FeedSource.Rule34
+    var r34Input by remember(source) { mutableStateOf("") }
+    var r34Chips by remember(source) { mutableStateOf(if (r34Src != null) Rule34API.parseTags(r34Src.tag) else emptyList()) }
+    var r34Suggestions by remember { mutableStateOf<List<Rule34TagSuggestion>>(emptyList()) }
+    var gridCols by remember { mutableIntStateOf(if (isR34) 2 else 3) }
 
     LaunchedEffect(source) {
         if (model.items.value.isEmpty()) model.loadMore()
     }
 
-    val displayedItems = remember(items, r34Filter) {
-        if (r34Filter.isBlank()) items
-        else {
-            val tokens = Rule34API.parseTags(r34Filter)
-            items.filter { g ->
-                val hay = "${g.title ?: ""} ${MediaMetaRegistry.tags(g.id, g.author).joinToString(" ")}".lowercase()
-                tokens.all { hay.contains(it) }
-            }
-        }
+    LaunchedEffect(r34Input, isR34) {
+        if (!isR34) return@LaunchedEffect
+        val q = r34Input.trim()
+        if (q.length < 2) { r34Suggestions = emptyList(); return@LaunchedEffect }
+        delay(200)
+        r34Suggestions = Rule34API.autocomplete(q).take(6)
     }
 
-    val isFollowed = when (source) {
-        is FeedSource.Subreddit -> UserStore.shared.isFollowingSubreddit(source.name)
-        is FeedSource.User -> UserStore.shared.isFollowingUser(source.name)
-        is FeedSource.XUser -> UserStore.shared.isFollowingXUser(source.handle)
-        is FeedSource.IGUser -> UserStore.shared.isFollowingIGUser(source.handle)
-        is FeedSource.OFCreator -> UserStore.shared.isFollowingOFCreator(source.id, source.handle)
+    fun submitR34RemoteSearch(
+        nextChips: List<String> = r34Chips,
+        nextSubTab: Rule34SubTab = r34Src?.subTab ?: Rule34SubTab.ALL,
+        nextSound: Boolean = r34Src?.soundOnly ?: false,
+        nextMinScore: Int = r34Src?.minScore ?: 0
+    ) {
+        val merged = (nextChips + Rule34API.parseTags(r34Input)).distinct()
+        r34Chips = merged
+        r34Input = ""
+        r34Suggestions = emptyList()
+        model.switchSource(
+            FeedSource.Rule34(
+                tag = merged.joinToString(" "),
+                subTab = nextSubTab,
+                soundOnly = nextSound,
+                minScore = nextMinScore
+            )
+        )
+    }
+
+    val isFollowed = when (val s = activeSrc) {
+        is FeedSource.Subreddit -> UserStore.shared.isFollowingSubreddit(s.name)
+        is FeedSource.User -> UserStore.shared.isFollowingUser(s.name)
+        is FeedSource.XUser -> UserStore.shared.isFollowingXUser(s.handle)
+        is FeedSource.IGUser -> UserStore.shared.isFollowingIGUser(s.handle)
+        is FeedSource.OFCreator -> UserStore.shared.isFollowingOFCreator(s.id, s.handle)
+        is FeedSource.Rule34 -> s.tag.isNotBlank() && UserStore.shared.isSavedRule34Tag(s.tag)
         else -> false
     }
 
@@ -1577,54 +1628,230 @@ fun CreatorProfileGridView(
                 }
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(source.displayTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(activeSrc.displayTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${items.size} posts", color = Theme.textSecondary, fontSize = 11.5.sp)
                 }
-                if (source !is FeedSource.Rule34) {
+                if (isR34) {
+                    IconButton(
+                        onClick = { gridCols = if (gridCols == 2) 3 else 2 },
+                        modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)
+                    ) {
+                        Text("${gridCols}c", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
+                val showFollowBtn = !isR34 || (r34Src?.tag?.isNotBlank() == true)
+                if (showFollowBtn) {
                     Box(
                         modifier = Modifier
                             .liquidGlassCapsule(tinted, active = isFollowed)
                             .clickable {
-                                when (source) {
-                                    is FeedSource.Subreddit -> UserStore.shared.toggleFollowSubreddit(source.name)
-                                    is FeedSource.User -> UserStore.shared.toggleFollowUser(source.name)
-                                    is FeedSource.XUser -> UserStore.shared.toggleFollowXUser(source.handle)
-                                    is FeedSource.IGUser -> UserStore.shared.toggleFollowIGUser(source.handle)
-                                    is FeedSource.OFCreator -> UserStore.shared.toggleFollowOFCreator(source.id, source.handle, source.displayName)
+                                when (val s = activeSrc) {
+                                    is FeedSource.Subreddit -> UserStore.shared.toggleFollowSubreddit(s.name)
+                                    is FeedSource.User -> UserStore.shared.toggleFollowUser(s.name)
+                                    is FeedSource.XUser -> UserStore.shared.toggleFollowXUser(s.handle)
+                                    is FeedSource.IGUser -> UserStore.shared.toggleFollowIGUser(s.handle)
+                                    is FeedSource.OFCreator -> UserStore.shared.toggleFollowOFCreator(s.id, s.handle, s.displayName)
+                                    is FeedSource.Rule34 -> UserStore.shared.toggleSavedRule34Tag(s.tag)
                                     else -> {}
                                 }
                             }
                             .padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
-                        Text(if (isFollowed) "Following" else "Follow", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            if (isR34) (if (isFollowed) "★ Saved" else "☆ Save Tag") else (if (isFollowed) "Following" else "Follow"),
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }
 
-            if (source is FeedSource.Rule34) {
-                OutlinedTextField(
-                    value = r34Filter,
-                    onValueChange = { r34Filter = it },
-                    placeholder = { Text("Filter #tags in this gallery...", fontSize = 13.sp, color = Theme.textMuted) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(999.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
-                )
+            // R6 + R7 + R9: In-section Rule34 Tag Search, Multi-Tag +/- Chips, Quick Filter Pills & Curated Discovery Tags
+            if (isR34 && r34Src != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+                ) {
+                    OutlinedTextField(
+                        value = r34Input,
+                        onValueChange = { r34Input = it },
+                        placeholder = { Text("Add tags (e.g. solo, animated, -ai)...", fontSize = 12.5.sp, color = Theme.textMuted) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(999.dp),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(onSearch = { submitR34RemoteSearch() }),
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { submitR34RemoteSearch() },
+                        modifier = Modifier.size(40.dp).liquidGlassCircle(tinted, active = true)
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = "Search R34", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                }
+
+                // Live autocomplete suggestions
+                if (r34Suggestions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        r34Suggestions.forEach { sug ->
+                            val isExcl = sug.value.startsWith("-")
+                            Box(
+                                modifier = Modifier
+                                    .liquidGlassCapsule(tinted)
+                                    .clickable {
+                                        val next = (r34Chips + sug.value).distinct()
+                                        r34Input = ""
+                                        submitR34RemoteSearch(nextChips = next)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    if (isExcl) sug.value else "+${sug.value}",
+                                    color = if (isExcl) Color(0xFFFF6B6B) else Color(0xFF9EE493),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Removable green +tag / red -tag chips (tap to toggle +/- or remove)
+                if (r34Chips.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        r34Chips.forEach { chip ->
+                            val isExcl = chip.startsWith("-")
+                            val base = chip.removePrefix("-")
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(if (isExcl) Color(0xFFB91C1C).copy(0.75f) else Color(0xFF2E7D32).copy(0.75f))
+                                    .clickable {
+                                        val toggled = if (isExcl) base else "-$base"
+                                        submitR34RemoteSearch(nextChips = r34Chips.map { if (it == chip) toggled else it })
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text(if (isExcl) "-$base" else "+$base", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "×",
+                                    color = Color.White.copy(0.85f),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.clickable {
+                                        submitR34RemoteSearch(nextChips = r34Chips.filterNot { it == chip })
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Quick filter pills: AI Mode · Sound · Score 50+ · Sort
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val aiMode = userData.r34AiFilterMode
+                    val aiLabel = when (aiMode) {
+                        "hide" -> "No AI"
+                        "only" -> "AI Only"
+                        else -> "All AI"
+                    }
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted, active = aiMode == "hide")
+                            .clickable {
+                                val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
+                                UserStore.shared.setR34AiFilterMode(next)
+                                scope.launch { model.refresh() }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) { Text(aiLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted, active = r34Src.soundOnly)
+                            .clickable { submitR34RemoteSearch(nextSound = !r34Src.soundOnly) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) { Text("🔊 Sound", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted, active = r34Src.minScore >= 50)
+                            .clickable { submitR34RemoteSearch(nextMinScore = if (r34Src.minScore >= 50) 0 else 50) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) { Text("★ 50+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+                    FeedSort.entries.forEach { sOpt ->
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = activeSort == sOpt)
+                                .clickable { model.setSort(sOpt) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) { Text(sOpt.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
+
+                // R9: Curated quick-discovery tag chips respecting blocked filters
+                val blockedSet = userData.algorithm.blockedTags.map { it.lowercase() }.toSet()
+                val quickTags = remember(blockedSet) {
+                    Rule34API.curatedDiscoveryTags.filter { it !in blockedSet }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    quickTags.forEach { qt ->
+                        val active = qt in r34Chips
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) Color(0xFF478042) else Color.White.copy(0.08f))
+                                .clickable {
+                                    val next = if (active) r34Chips.filterNot { it == qt } else (r34Chips + qt).distinct()
+                                    submitR34RemoteSearch(nextChips = next)
+                                }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) { Text("#$qt", color = if (active) Color.White else Theme.textSecondary, fontSize = 11.sp) }
+                    }
+                }
             }
 
             if (isLoading && items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         CircularProgressIndicator(color = Theme.accentBright)
-                        Text("Loading ${source.displayTitle}...", color = Theme.textSecondary, fontSize = 13.sp)
+                        Text("Loading ${activeSrc.displayTitle}...", color = Theme.textSecondary, fontSize = 13.sp)
                     }
                 }
-            } else if (displayedItems.isEmpty()) {
+            } else if (items.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(Icons.Default.VideoLibrary, contentDescription = null, tint = Theme.textMuted, modifier = Modifier.size(40.dp))
-                        Text("No posts found for ${source.displayTitle}", color = Theme.textSecondary, fontSize = 14.sp)
+                        Text("No posts found for ${activeSrc.displayTitle}", color = Theme.textSecondary, fontSize = 14.sp)
                         Button(onClick = { scope.launch { model.refresh() } }, colors = ButtonDefaults.buttonColors(containerColor = Theme.accent)) {
                             Text("Retry")
                         }
@@ -1632,24 +1859,29 @@ fun CreatorProfileGridView(
                 }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.weight(1f)
+                    columns = GridCells.Fixed(gridCols),
+                    state = gridState,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.weight(1f).padding(horizontal = 3.dp)
                 ) {
-                    items(displayedItems, key = { it.id }) { gif ->
+                    items(items, key = { it.id }) { gif ->
+                        val tileAspect = if (isR34) {
+                            (gif.knownAspect?.toFloat() ?: 0.78f).coerceIn(0.62f, 1.35f)
+                        } else 0.68f
                         Box(
                             modifier = Modifier
-                                .aspectRatio(0.68f)
-                                .clickable { onSelectPost(gif, displayedItems, model.currentCursor, model.canLoadMore) }
+                                .aspectRatio(tileAspect)
+                                .clip(RoundedCornerShape(if (isR34) 8.dp else 2.dp))
+                                .clickable { onSelectPost(gif, items, model.currentCursor, model.canLoadMore) }
                         ) {
-                            GridThumb(gif)
+                            GridThumb(gif, showUpvotes = true)
                             LaunchedEffect(gif.id) { model.onItemAppear(gif) }
                         }
                     }
-                    // Bottom pagination spinner + manual "Load More" button (exact iOS parity)
+                    // Bottom pagination spinner + manual "Load More" button
                     if (model.canLoadMore) {
-                        item(span = { GridItemSpan(3) }) {
+                        item(span = { GridItemSpan(gridCols) }) {
                             Box(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
                                 contentAlignment = Alignment.Center
@@ -1805,6 +2037,19 @@ fun GoonedSettingsModal(
                     }
                     TextButton(onClick = onSetupR34Key) { Text("Manage", color = Theme.accentBright) }
                 }
+                // R1: Rule34 AI Filter 3-state selector
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    Text("Rule34 AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    listOf("hide" to "Hide AI", "all" to "All", "only" to "AI Only").forEach { (mode, lbl) ->
+                        val active = userData.r34AiFilterMode == mode
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = active)
+                                .clickable { UserStore.shared.setR34AiFilterMode(mode) }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
             }
 
             // Algorithm & For You Sources
@@ -1844,6 +2089,7 @@ fun GoonedSettingsModal(
                 SettingSwitch("𝕏 in For You", fy.includeX) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeX = v) } }
                 SettingSwitch("Instagram Reels in For You", fy.includeInstagram) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeInstagram = v) } }
                 SettingSwitch("Rule34 in For You", fy.includeRule34) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34 = v) } }
+                SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
             }
 
             // Playback & Appearance
@@ -1889,6 +2135,13 @@ fun GoonedSettingsModal(
                         modifier = Modifier.weight(1f)
                     ) { Text("Refresh", color = Color.White, fontSize = 12.sp) }
                 }
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        LicenseManager.clearLicense()
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Switch License Key", color = Theme.accentBright, fontWeight = FontWeight.Bold, fontSize = 12.5.sp) }
                 Button(
                     onClick = { scope.launch { syncMsg = "Syncing..."; syncMsg = LicenseManager.syncBidirectionalBackup() } },
                     colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
@@ -2150,6 +2403,81 @@ fun AlgorithmEditorSheet(onDismiss: () -> Unit) {
                 }
             }
 
+            // U4: Exploration Slider (Familiar <-> Adventurous)
+            SettingsCard("Exploration & Discovery", tinted) {
+                val explorePct = (userData.algorithm.explorationRatio * 100).toInt()
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("Familiar", color = Theme.textSecondary, fontSize = 11.5.sp)
+                    Spacer(Modifier.weight(1f))
+                    Text("${explorePct}% New", color = Theme.accentBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.weight(1f))
+                    Text("Adventurous", color = Theme.textSecondary, fontSize = 11.5.sp)
+                }
+                Slider(
+                    value = userData.algorithm.explorationRatio.toFloat().coerceIn(0.05f, 0.45f),
+                    onValueChange = { UserStore.shared.setExplorationRatio(it.toDouble()) },
+                    valueRange = 0.05f..0.45f,
+                    colors = SliderDefaults.colors(thumbColor = Theme.accentBright, activeTrackColor = Theme.accent)
+                )
+            }
+
+            // U4: Source Mix Weight Sliders
+            SettingsCard("Source Mix Weights", tinted) {
+                val sw = tasteState.sourceWeights
+                val platforms = listOf(
+                    "reddit" to "Reddit",
+                    "onlyfans" to "OnlyFans",
+                    "x" to "𝕏",
+                    "instagram" to "Instagram",
+                    "rule34" to "Rule34",
+                    "long" to "Long Videos"
+                )
+                platforms.forEach { (key, label) ->
+                    val w = (sw[key] ?: 1.0).toFloat().coerceIn(0.2f, 2.2f)
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text(label, color = Color.White, fontSize = 12.5.sp, modifier = Modifier.width(86.dp))
+                        Slider(
+                            value = w,
+                            onValueChange = { SmartTasteEngine.shared.setSourceWeight(key, it.toDouble()) },
+                            valueRange = 0.2f..2.2f,
+                            modifier = Modifier.weight(1f),
+                            colors = SliderDefaults.colors(thumbColor = Theme.accentBright, activeTrackColor = Theme.accent)
+                        )
+                        Text(String.format("%.1fx", w), color = Theme.textSecondary, fontSize = 11.5.sp, modifier = Modifier.width(34.dp))
+                    }
+                }
+            }
+
+            // U4: Muted Creators Manager (tap to unmute)
+            if (tasteState.suppressedCreators.isNotEmpty()) {
+                SettingsCard("Muted Creators (${tasteState.suppressedCreators.size})", tinted) {
+                    Text("Tap a creator to unmute them in discovery feeds.", color = Theme.textSecondary, fontSize = 11.5.sp)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        tasteState.suppressedCreators.take(24).forEach { cre ->
+                            Box(
+                                modifier = Modifier
+                                    .liquidGlassCapsule(tinted)
+                                    .clickable { SmartTasteEngine.shared.unmuteCreator(cre) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) { Text("@$cre ×", color = Color(0xFFFFB74D), fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+                        }
+                    }
+                }
+            }
+
+            // U4: Visual Taste Status & Reset
+            SettingsCard("Visual Taste Engine", tinted) {
+                Text(
+                    "Learned ${tasteState.androidPosVisualVectors.size} liked & ${tasteState.androidNegVisualVectors.size} disliked visual styles on-device.",
+                    color = Theme.textSecondary,
+                    fontSize = 12.sp
+                )
+                OutlinedButton(
+                    onClick = { SmartTasteEngine.shared.clearVisualTaste() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Reset Visual Taste Only", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold) }
+            }
+
             // Quick Picker Tags
             SettingsCard("Quick Picker", tinted) {
                 PornTagCatalog.quickPickerCategories.forEach { (catTitle, tags) ->
@@ -2183,6 +2511,100 @@ private fun GuardrailChip(label: String, active: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 12.dp, vertical = 7.dp)
     ) {
         Text(label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+// U5: 10-Second Cold-Start Taste Picker Sheet
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ColdStartTastePickerSheet(onDone: () -> Unit) {
+    val userData by UserStore.shared.data.collectAsState()
+    val tasteState by SmartTasteEngine.shared.state.collectAsState()
+    val tinted = userData.settings.tintedGlass
+    val boosted = userData.algorithm.boostedTags
+    val blocked = userData.algorithm.blockedTags
+    val hideGay = "gay" in blocked || "man" in tasteState.hiddenOFGenders
+    val quickTags = remember {
+        listOf(
+            "amateur", "asian", "latina", "ebony", "milf", "petite", "curvy", "goth",
+            "cosplay", "hentai", "3d", "blowjob", "anal", "creampie", "pov", "lesbian",
+            "femboy", "trans_woman", "futanari", "bdsm"
+        )
+    }
+
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = { UserStore.shared.dismissColdStart(); onDone() },
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(0.72f))
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassCard(26.dp, tinted = true)
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Quick Taste Setup", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                        Text("Pick 3–5 vibes you love (takes 10 seconds).", color = Theme.textSecondary, fontSize = 12.5.sp)
+                    }
+                    IconButton(onClick = { UserStore.shared.dismissColdStart(); onDone() }) {
+                        Icon(Icons.Default.Close, contentDescription = "Skip", tint = Color.White)
+                    }
+                }
+
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    quickTags.forEach { t ->
+                        val active = t in boosted
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = active)
+                                .clickable {
+                                    if (active) UserStore.shared.removeBoostedTag(t)
+                                    else UserStore.shared.addBoostedTags(t)
+                                }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text("${if (active) "✓" else "+"} #$t", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Theme.borderSubtle)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GuardrailChip("Hide Gay (M/M)", hideGay) {
+                        if (hideGay) {
+                            UserStore.shared.removeBlockedTag("gay")
+                            SmartTasteEngine.shared.unhideOFGender("man")
+                        } else {
+                            UserStore.shared.addBlockedTags("gay")
+                            SmartTasteEngine.shared.hideOFGender("man")
+                        }
+                    }
+                }
+
+                Button(
+                    onClick = { UserStore.shared.dismissColdStart(); onDone() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                ) {
+                    Text(
+                        if (boosted.isEmpty()) "Skip for Now" else "Tune My Feed (${boosted.size} picked)",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+        }
     }
 }
 

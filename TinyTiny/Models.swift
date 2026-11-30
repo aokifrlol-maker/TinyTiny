@@ -133,7 +133,11 @@ struct Gif: Codable, Identifiable, Hashable {
     }
 
     var isRule34Post: Bool {
-        id.hasPrefix("r34") || (subreddit?.lowercased().contains("rule34") == true) || (sourceUrl?.contains("rule34.xxx") == true)
+        id.hasPrefix("r34") || (subreddit?.lowercased().contains("rule34") == true) || (sourceUrl?.contains("rule34.xxx") == true) || (sourceUrl?.contains("rule34video.com") == true)
+    }
+
+    var isRule34VideoPost: Bool {
+        id.hasPrefix("r34v_") || (subreddit?.lowercased() == "rule34video.com") || (sourceUrl?.contains("rule34video.com") == true)
     }
 
     var isOnlyFansPost: Bool {
@@ -142,6 +146,12 @@ struct Gif: Codable, Identifiable, Hashable {
 
     var isLongVideoPost: Bool {
         id.hasPrefix("lv_")
+    }
+
+    var isAnimatedGif: Bool {
+        if mediaType == "gif" { return true }
+        let u = (mediaUrl ?? "").lowercased().split(separator: "?").first.map(String.init) ?? ""
+        return u.hasSuffix(".gif")
     }
 
     var longVideoSiteLabel: String? {
@@ -169,13 +179,13 @@ struct Gif: Codable, Identifiable, Hashable {
     }
 
     var isImage: Bool {
-        if mediaType == "image" { return true }
-        if isLongVideoPost { return false }
+        if mediaType == "image" || mediaType == "gif" { return true }
+        if isLongVideoPost || isRule34VideoPost { return false }
         return remoteOrLocalVideoURLs(hd: true).isEmpty
     }
 
     var hasPlayableMedia: Bool {
-        if isLongVideoPost { return true }
+        if isLongVideoPost || isRule34VideoPost { return true }
         return !remoteOrLocalVideoURLs(hd: true).isEmpty || imageURL != nil
     }
 
@@ -195,7 +205,7 @@ struct Gif: Codable, Identifiable, Hashable {
             return true
         }
         // Some CDN video URLs don't end in .mp4 (e.g. X/IG/Reddit v.redd.it without ext)
-        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com")
+        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/")
     }
 
     private static func isRenderableImageURLString(_ s: String) -> Bool {
@@ -411,6 +421,9 @@ enum MediaMetaRegistry {
     private static var postCreatorIds: [String: String] = [:]
     private static var creatorGenderByKey: [String: String] = [:]
     private static var viewerFollowsByKey: [String: Bool] = [:]
+    private static var allRawPostTags: [String: [String]] = [:]
+    private static var originalFileURLs: [String: String] = [:]
+    private static var originalSourceLinks: [String: String] = [:]
 
     static let nonContentStopTags: Set<String> = [
         "onlyfans", "of", "rule34", "r34", "reddit", "x", "twitter", "instagram", "ig",
@@ -607,5 +620,49 @@ enum MediaMetaRegistry {
             return g
         }
         return nil
+    }
+
+    static func registerRule34Meta(postId: String, allTags: [String], originalFileUrl: String? = nil, originalSourceUrl: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if !allTags.isEmpty {
+            allRawPostTags[postId] = allTags
+        }
+        if let f = originalFileUrl, !f.isEmpty {
+            originalFileURLs[postId] = f
+        }
+        if let s = originalSourceUrl, !s.isEmpty {
+            originalSourceLinks[postId] = s
+        }
+        if allRawPostTags.count > 4000 {
+            for k in allRawPostTags.keys.prefix(1200) { allRawPostTags.removeValue(forKey: k) }
+        }
+        if originalFileURLs.count > 4000 {
+            for k in originalFileURLs.keys.prefix(1200) { originalFileURLs.removeValue(forKey: k) }
+        }
+        if originalSourceLinks.count > 4000 {
+            for k in originalSourceLinks.keys.prefix(1200) { originalSourceLinks.removeValue(forKey: k) }
+        }
+    }
+
+    static func allTags(for postId: String) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return allRawPostTags[postId] ?? postTags[postId] ?? []
+    }
+
+    static func originalFileURL(for postId: String) -> URL? {
+        lock.lock()
+        let s = originalFileURLs[postId]
+        lock.unlock()
+        return s.flatMap { URL(string: $0) }
+    }
+
+    static func originalSourceURL(for postId: String) -> URL? {
+        lock.lock()
+        let s = originalSourceLinks[postId]
+        lock.unlock()
+        guard let s, s.hasPrefix("http://") || s.hasPrefix("https://") else { return nil }
+        return URL(string: s)
     }
 }
