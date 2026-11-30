@@ -383,14 +383,14 @@ function recordDeviceTelemetry(rec, deviceId, deviceInfo) {
     deviceInfo.platform || prev.platform || (ios.toLowerCase().startsWith("android") ? "android" : "ios")
   ).slice(0, 16);
   const now = nowSec();
-  // Debounce telemetry KV writes to 30m unless device/OS/app version changed (fresh last-active analytics)
+  // Debounce telemetry KV writes to 6h unless device/OS/app version changed (protects free-tier 1,000 KV writes/day)
   const changed =
     !prev.lastSeenAt ||
     prev.model !== model ||
     prev.ios !== ios ||
     prev.app !== app ||
     prev.platform !== platform ||
-    now - prev.lastSeenAt >= 1800;
+    now - prev.lastSeenAt >= 6 * 3600;
   rec.devices[dev] = {
     model,
     modelId,
@@ -1292,7 +1292,16 @@ async function handleTelegramUpdate(env, update) {
     await answerCallbackQuery(env, cq.id);
     return new Response("ok");
     } catch (err) {
-      await answerCallbackQuery(env, cq.id, "Error — try again");
+      const msgStr = String(err?.message || err || "");
+      const isKvLimit = msgStr.includes("10048") || msgStr.includes("limit") || msgStr.includes("429");
+      await answerCallbackQuery(env, cq.id, isKvLimit ? "KV daily write limit hit (resets 6 PM CST)" : "Error — try again");
+      if (isKvLimit && chatId) {
+        await sendTelegram(
+          env,
+          chatId,
+          "⚠️ <b>Cloudflare KV Daily Write Limit Reached</b>\nFree tier allows 1,000 KV writes/day and resets automatically at <b>00:00 UTC (6:00 PM CST)</b>. Existing keys keep working normally."
+        );
+      }
       return new Response("ok");
     }
   }
@@ -1514,9 +1523,20 @@ async function handleTelegramUpdate(env, update) {
       noteStart = 3;
     }
     const note = parts.slice(noteStart).join(" ");
-    const rec = await createAndSaveKey(env, { isAdmin: isAdminKey, durSpec, maxDevices, note });
-
-    await sendTelegram(env, chatId, formatKeyDetails(rec), keyActionKeyboard(rec));
+    try {
+      const rec = await createAndSaveKey(env, { isAdmin: isAdminKey, durSpec, maxDevices, note });
+      await sendTelegram(env, chatId, formatKeyDetails(rec), keyActionKeyboard(rec));
+    } catch (err) {
+      const msgStr = String(err?.message || err || "");
+      const isKvLimit = msgStr.includes("10048") || msgStr.includes("limit") || msgStr.includes("429");
+      await sendTelegram(
+        env,
+        chatId,
+        isKvLimit
+          ? "⚠️ <b>Cloudflare KV Daily Write Limit Reached</b>\nFree tier allows 1,000 KV writes/day and resets at <b>00:00 UTC (6:00 PM CST)</b>."
+          : `Failed to generate key: ${escapeHtmlTg(msgStr.slice(0, 120))}`
+      );
+    }
     return new Response("ok");
   }
 
@@ -2484,13 +2504,12 @@ export default {
       if (!body.blob || typeof body.blob !== "string") return json({ error: "Missing blob" }, 400);
       if (body.blob.length > 12 * 1024 * 1024) return json({ error: "Backup exceeds 12MB cap" }, 413);
 
-      const existingBlob = await env.LICENSES.get(`backup:${rec.key}`);
-      if (existingBlob && existingBlob !== body.blob) {
-        await env.LICENSES.put(`backup_prev:${rec.key}`, existingBlob);
+      const existing = await env.LICENSES.getWithMetadata(`backup:${rec.key}`);
+      if (existing?.value && existing.value === body.blob) {
+        return json({ ok: true, version: existing.metadata?.version || String(Date.now()), unchanged: true });
       }
       const version = String(Date.now());
       await env.LICENSES.put(`backup:${rec.key}`, body.blob, { metadata: { version } });
-      await env.LICENSES.put(`backup_ver:${rec.key}`, version);
       return json({ ok: true, version });
     }
 
@@ -2500,8 +2519,9 @@ export default {
       const check = validateRecordAccess(rec, body.deviceId, { requireDeviceId: true, requireBoundDevice: true });
       if (!check.ok) return json({ error: check.error }, 403);
 
-      const version = await env.LICENSES.get(`backup_ver:${rec.key}`);
-      return json({ version: version || null });
+      const { metadata } = await env.LICENSES.getWithMetadata(`backup:${rec.key}`);
+      const version = metadata?.version || (await env.LICENSES.get(`backup_ver:${rec.key}`)) || null;
+      return json({ version });
     }
 
     if (request.method === "POST" && path === "/v1/backup/get") {
