@@ -90,6 +90,7 @@ object DeviceTelemetry {
             put("model", model)
             put("modelId", Build.DEVICE)
             put("ios", "Android ${Build.VERSION.RELEASE}")
+            put("platform", "android")
             put("app", BuildConfig.VERSION_NAME)
         }
 }

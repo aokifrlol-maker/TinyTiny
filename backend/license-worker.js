@@ -379,19 +379,24 @@ function recordDeviceTelemetry(rec, deviceId, deviceInfo) {
   const modelId = String(deviceInfo.modelId || prev.modelId || "").slice(0, 32);
   const ios = String(deviceInfo.ios || prev.ios || "?").slice(0, 20);
   const app = String(deviceInfo.app || prev.app || "1.0").slice(0, 20);
+  const platform = String(
+    deviceInfo.platform || prev.platform || (ios.toLowerCase().startsWith("android") ? "android" : "ios")
+  ).slice(0, 16);
   const now = nowSec();
-  // Debounce telemetry KV writes to 12h unless device/OS/app version changed (protects free-tier KV write quota)
+  // Debounce telemetry KV writes to 30m unless device/OS/app version changed (fresh last-active analytics)
   const changed =
     !prev.lastSeenAt ||
     prev.model !== model ||
     prev.ios !== ios ||
     prev.app !== app ||
-    now - prev.lastSeenAt >= 12 * 3600;
+    prev.platform !== platform ||
+    now - prev.lastSeenAt >= 1800;
   rec.devices[dev] = {
     model,
     modelId,
     ios,
     app,
+    platform,
     firstSeenAt: prev.firstSeenAt || now,
     lastSeenAt: now,
   };
@@ -408,11 +413,22 @@ function classifyLicenseState(rec) {
 function formatKeyDetails(rec) {
   const devs = rec.devices && typeof rec.devices === "object" ? Object.entries(rec.devices) : [];
   const devLines = devs.map(([, info]) => {
-    const agoMin = Math.max(0, Math.floor((nowSec() - (info.lastSeenAt || 0)) / 60));
-    const agoStr = agoMin < 60 ? `${agoMin}m ago` : agoMin < 1440 ? `${Math.floor(agoMin / 60)}h ago` : `${Math.floor(agoMin / 1440)}d ago`;
+    const agoSec = Math.max(0, nowSec() - (info.lastSeenAt || 0));
+    const agoMin = Math.floor(agoSec / 60);
+    const agoStr =
+      agoMin < 2
+        ? "just now"
+        : agoMin < 60
+        ? `${agoMin}m ago`
+        : agoMin < 1440
+        ? `${Math.floor(agoMin / 60)}h ago`
+        : `${Math.floor(agoMin / 1440)}d ago`;
+    const statusDot = agoSec < 86400 ? "🟢" : agoSec < 7 * 86400 ? "🟡" : "⚪";
     const osRaw = String(info.ios || "?");
-    const osLabel = osRaw.toLowerCase().startsWith("android") ? osRaw : `iOS ${osRaw}`;
-    return `  • ${escapeHtmlTg(info.model || "iPhone")} (${escapeHtmlTg(osLabel)}, v${escapeHtmlTg(info.app || "1.0")}) · ${agoStr}`;
+    const isAndroid = info.platform === "android" || osRaw.toLowerCase().startsWith("android");
+    const platIcon = isAndroid ? "🤖" : "🍎";
+    const osLabel = isAndroid ? osRaw : `iOS ${osRaw}`;
+    return `  ${statusDot} ${platIcon} <b>${escapeHtmlTg(info.model || (isAndroid ? "Android" : "iPhone"))}</b> (${escapeHtmlTg(osLabel)}, v${escapeHtmlTg(info.app || "1.0")}) · <i>${agoStr}</i>`;
   });
   return [
     `<b>${rec.key}</b>`,
@@ -519,7 +535,7 @@ async function buildHomeMenu(env) {
       ],
       [
         { text: alertsOn ? "🔔 Alerts: ON" : "🔕 Alerts: OFF", callback_data: "menu:alerts" },
-        { text: "📥 Sync Watchit", callback_data: "menu:watchit" },
+        { text: "🎬 Watchit Links", callback_data: "wlist:page:1" },
       ],
       [
         { text: "📲 Latest APK & IPA", callback_data: "menu:builds" },
@@ -865,6 +881,24 @@ async function handleTelegramUpdate(env, update) {
     const parts = data.split(":");
 
     try {
+    if (parts[0] === "wlist" && chatId && msgId) {
+      const action = parts[1] || "page";
+      if (action === "del" && parts[2]) {
+        const delId = parts[2].replace(/[^a-z0-9]/gi, "");
+        const backPage = parseInt(parts[3] || "1", 10) || 1;
+        await deleteWatchitEntry(env, delId);
+        const res = await buildWatchitListPage(env, backPage);
+        await editTelegramMessage(env, chatId, msgId, res.text, res.keyboard);
+        await answerCallbackQuery(env, cq.id, `Deleted ${delId}`);
+        return new Response("ok");
+      }
+      const page = parseInt(parts[2] || "1", 10) || 1;
+      const res = await buildWatchitListPage(env, page);
+      await editTelegramMessage(env, chatId, msgId, res.text, res.keyboard);
+      await answerCallbackQuery(env, cq.id);
+      return new Response("ok");
+    }
+
     if (parts[0] === "keys" && chatId && msgId) {
       const filter = parts[1] || "all";
       const page = parseInt(parts[2] || "1", 10) || 1;
@@ -984,7 +1018,7 @@ async function handleTelegramUpdate(env, update) {
           "<code>/unbind KEY</code> · <code>/revoke KEY</code> · <code>/unrevoke KEY</code>",
           "<code>/note KEY text</code> · <code>/config</code> · <code>/errors</code> · <code>/alerts</code>",
           "<code>/announce text</code> · <code>/clearannounce</code> · <code>/maintenance text|off</code> · <code>/minversion 1.2|off</code>",
-          "<code>/watchit</code> · <code>/directig URL</code>",
+          "<code>/watchitlist</code> · <code>/watchit</code> · <code>/directig URL</code>",
         ].join("\n");
         await editTelegramMessage(env, chatId, msgId, helpText, {
           inline_keyboard: [
@@ -1793,6 +1827,12 @@ async function handleTelegramUpdate(env, update) {
         `Seedr <code>/Watchit/</code> is ready (${res.total} video${res.total === 1 ? "" : "s"} tracked, no new uploads).`
       );
     }
+    return new Response("ok");
+  }
+
+  if (cmd === "/watchitlist") {
+    const res = await buildWatchitListPage(env, 1);
+    await sendTelegram(env, chatId, res.text, res.keyboard);
     return new Response("ok");
   }
 
@@ -2772,16 +2812,31 @@ export default {
       if (!rec.admin) return json({ ok: false, error: "Admin license required." }, 403);
 
       const id = randomId(10);
-      const chunkSize = 8 * 1024 * 1024; // 8 MiB per KV chunk (safe under 25 MiB KV & 128 MiB Worker RAM)
       const rawTitle = String(body.title || "TinyTiny Video").trim().slice(0, 90);
       const baseName = rawTitle.replace(/[^a-zA-Z0-9._ -]/g, "").trim() || "video";
       const filename = baseName.toLowerCase().endsWith(".mp4") ? baseName : `${baseName}.mp4`;
+
+      if (env.DIRECT_R2) {
+        const r2Key = `watchit/${id}.mp4`;
+        const mpu = await env.DIRECT_R2.createMultipartUpload(r2Key, {
+          httpMetadata: { contentType: "video/mp4" },
+        });
+        const chunkSize = 10 * 1024 * 1024; // 10 MiB per R2 multipart chunk (multi-GB support!)
+        await env.LICENSES.put(
+          `watchit:pending:${id}`,
+          JSON.stringify({ storage: "r2", r2Key, uploadId: mpu.uploadId, parts: [], filename, contentType: "video/mp4", chunkSize, createdAt: nowSec() }),
+          { expirationTtl: 3600 }
+        );
+        return json({ ok: true, id, chunkSize, storage: "r2" });
+      }
+
+      const chunkSize = 8 * 1024 * 1024; // 8 MiB per KV chunk (safe under 25 MiB KV & 128 MiB Worker RAM)
       await env.LICENSES.put(
         `watchit:pending:${id}`,
-        JSON.stringify({ filename, contentType: "video/mp4", chunkSize, createdAt: nowSec() }),
+        JSON.stringify({ storage: "kv", filename, contentType: "video/mp4", chunkSize, createdAt: nowSec() }),
         { expirationTtl: 3600 }
       );
-      return json({ ok: true, id, chunkSize });
+      return json({ ok: true, id, chunkSize, storage: "kv" });
     }
 
     if (request.method === "PUT" && path.startsWith("/v1/admin/watchit/chunk/")) {
@@ -2795,15 +2850,28 @@ export default {
       const segs = path.slice("/v1/admin/watchit/chunk/".length).split("/").filter(Boolean);
       const id = (segs[0] || "").replace(/[^a-z0-9]/gi, "");
       const idx = parseInt(segs[1] || "-1", 10);
-      if (!id || !Number.isInteger(idx) || idx < 0 || idx > 64) {
+      if (!id || !Number.isInteger(idx) || idx < 0 || idx > 200) {
         return json({ ok: false, error: "Invalid chunk params" }, 400);
       }
+      const pendingRaw = await env.LICENSES.get(`watchit:pending:${id}`);
+      const pending = safeJsonParse(pendingRaw, {});
+      if (pending.storage === "r2" && pending.uploadId && pending.r2Key && env.DIRECT_R2) {
+        if (!request.body) return json({ ok: false, error: "Empty body" }, 400);
+        const mpu = env.DIRECT_R2.resumeMultipartUpload(pending.r2Key, pending.uploadId);
+        const uploaded = await mpu.uploadPart(idx + 1, request.body);
+        const partsList = Array.isArray(pending.parts) ? pending.parts.filter((p) => p.partNumber !== uploaded.partNumber) : [];
+        partsList.push({ partNumber: uploaded.partNumber, etag: uploaded.etag });
+        pending.parts = partsList;
+        await env.LICENSES.put(`watchit:pending:${id}`, JSON.stringify(pending), { expirationTtl: 3600 });
+        return json({ ok: true, idx, partNumber: uploaded.partNumber, storage: "r2" });
+      }
+      if (idx > 64) return json({ ok: false, error: "KV chunk limit exceeded" }, 400);
       const buf = await request.arrayBuffer();
       if (!buf || buf.byteLength === 0 || buf.byteLength > 16 * 1024 * 1024) {
         return json({ ok: false, error: "Invalid chunk size" }, 400);
       }
       await env.LICENSES.put(`watchit:chunk:${id}:${idx}`, buf, { expirationTtl: 7 * DAY_SEC });
-      return json({ ok: true, idx, bytes: buf.byteLength });
+      return json({ ok: true, idx, bytes: buf.byteLength, storage: "kv" });
     }
 
     if (request.method === "POST" && path.startsWith("/v1/admin/watchit/complete/")) {
@@ -2820,12 +2888,33 @@ export default {
       const size = Number(body.size || 0);
       const chunkCount = Number(body.chunkCount || 0);
       const chunkSize = Number(body.chunkSize || pending.chunkSize || 8 * 1024 * 1024);
-      if (!id || size <= 0 || chunkCount <= 0 || chunkCount > 65) {
-        return json({ ok: false, error: "Invalid complete payload" }, 400);
-      }
       const rawTitle = String(body.title || pending.filename || "TinyTiny Video").trim().slice(0, 90);
       const baseName = rawTitle.replace(/[^a-zA-Z0-9._ -]/g, "").trim() || "video";
       const filename = baseName.toLowerCase().endsWith(".mp4") ? baseName : `${baseName}.mp4`;
+
+      if (pending.storage === "r2" && pending.uploadId && pending.r2Key && env.DIRECT_R2) {
+        const sortedParts = (Array.isArray(pending.parts) ? pending.parts : []).sort((a, b) => a.partNumber - b.partNumber);
+        if (sortedParts.length === 0) return json({ ok: false, error: "No uploaded parts" }, 400);
+        const mpu = env.DIRECT_R2.resumeMultipartUpload(pending.r2Key, pending.uploadId);
+        await mpu.complete(sortedParts);
+        const meta = {
+          mode: "r2",
+          r2Key: pending.r2Key,
+          size,
+          filename,
+          contentType: "video/mp4",
+          isHls: false,
+          createdAt: nowSec(),
+        };
+        await env.LICENSES.put(`watchit:${id}`, JSON.stringify(meta), { expirationTtl: 14 * DAY_SEC });
+        await env.LICENSES.delete(`watchit:pending:${id}`).catch(() => null);
+        const baseUrl = getPublicBaseUrl(env) || url.origin;
+        return json({ ok: true, id, storage: "r2", watchUrl: `${baseUrl}/w/${id}`, downloadUrl: `${baseUrl}/w/${id}/download` });
+      }
+
+      if (!id || size <= 0 || chunkCount <= 0 || chunkCount > 65) {
+        return json({ ok: false, error: "Invalid complete payload" }, 400);
+      }
       const meta = {
         mode: "kv_chunks",
         size,
@@ -2837,10 +2926,12 @@ export default {
         createdAt: nowSec(),
       };
       await env.LICENSES.put(`watchit:${id}`, JSON.stringify(meta), { expirationTtl: 7 * DAY_SEC });
+      await env.LICENSES.delete(`watchit:pending:${id}`).catch(() => null);
       const baseUrl = getPublicBaseUrl(env) || url.origin;
       return json({
         ok: true,
         id,
+        storage: "kv",
         watchUrl: `${baseUrl}/w/${id}`,
         downloadUrl: `${baseUrl}/w/${id}/download`,
       });
@@ -2960,6 +3051,42 @@ export default {
 
       if (sub !== "video" && sub !== "download") {
         return new Response("Not found", { status: 404 });
+      }
+
+      if (meta.mode === "r2" && meta.r2Key && env.DIRECT_R2) {
+        const totalSize = Number(meta.size || 0);
+        const rangeHeader = request.headers.get("Range");
+        const parsedRange = totalSize > 0 ? parseByteRange(rangeHeader, totalSize) : null;
+        if (parsedRange?.invalid) {
+          return new Response("Range Not Satisfiable", {
+            status: 416,
+            headers: { "Content-Range": `bytes */${totalSize}` },
+          });
+        }
+        const isRange = Boolean(parsedRange);
+        const start = isRange ? parsedRange.start : 0;
+        const end = isRange ? parsedRange.end : Math.max(0, totalSize - 1);
+        const outLen = totalSize > 0 ? end - start + 1 : 0;
+        const disp = sub === "download" ? "attachment" : "inline";
+        const safeFile = sanitizeFilename(meta.filename || "video.mp4");
+        const outHeaders = new Headers({
+          "Content-Type": meta.contentType || "video/mp4",
+          "Accept-Ranges": "bytes",
+          "Content-Disposition": `${disp}; filename="${safeFile}"`,
+          "Cache-Control": "private, max-age=3600",
+          "Access-Control-Allow-Origin": "*",
+        });
+        if (outLen > 0) outHeaders.set("Content-Length", String(outLen));
+        if (isRange) outHeaders.set("Content-Range", `bytes ${start}-${end}/${totalSize}`);
+        if (request.method === "HEAD") {
+          return new Response(null, { status: isRange ? 206 : 200, headers: outHeaders });
+        }
+        const obj = await env.DIRECT_R2.get(
+          meta.r2Key,
+          isRange ? { range: { offset: start, length: outLen } } : undefined
+        );
+        if (!obj || !obj.body) return new Response("Video missing from R2", { status: 404 });
+        return new Response(obj.body, { status: isRange ? 206 : 200, headers: outHeaders });
       }
 
       if (meta.mode === "kv_chunks" && meta.size > 0 && meta.chunkCount > 0) {
@@ -3472,6 +3599,90 @@ async function resolveWatchitRemoteMedia(meta) {
     }
   } catch {}
   return null;
+}
+
+// MARK: - Telegram Watchit Library (/watchitlist + 1-Tap Delete)
+
+async function listWatchitEntries(env) {
+  const out = [];
+  let cursor;
+  for (let i = 0; i < 6; i++) {
+    const res = await env.LICENSES.list({ prefix: "watchit:", cursor, limit: 200 });
+    for (const k of res.keys || []) {
+      const name = k.name || "";
+      if (name.startsWith("watchit:seen:") || name.startsWith("watchit:pending:") || name.startsWith("watchit:chunk:")) {
+        continue;
+      }
+      const id = name.slice("watchit:".length);
+      if (!id) continue;
+      const raw = await env.LICENSES.get(name);
+      const meta = safeJsonParse(raw, null);
+      if (meta) out.push({ id, ...meta });
+    }
+    if (res.list_complete || !res.cursor) break;
+    cursor = res.cursor;
+  }
+  out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+  return out;
+}
+
+async function deleteWatchitEntry(env, id) {
+  if (!id) return;
+  const raw = await env.LICENSES.get(`watchit:${id}`);
+  const meta = safeJsonParse(raw, null);
+  await env.LICENSES.delete(`watchit:${id}`).catch(() => null);
+  await env.LICENSES.delete(`watchit:pending:${id}`).catch(() => null);
+  if (meta?.mode === "r2" && meta.r2Key && env.DIRECT_R2) {
+    await env.DIRECT_R2.delete(meta.r2Key).catch(() => null);
+  }
+  if (meta?.mode === "kv_chunks" && meta.chunkCount > 0) {
+    const deletes = [];
+    for (let i = 0; i < Math.min(meta.chunkCount, 80); i++) {
+      deletes.push(env.LICENSES.delete(`watchit:chunk:${id}:${i}`).catch(() => null));
+    }
+    await Promise.all(deletes);
+  }
+}
+
+async function buildWatchitListPage(env, page = 1) {
+  const all = await listWatchitEntries(env);
+  const perPage = 5;
+  const totalPages = Math.max(1, Math.ceil(all.length / perPage));
+  const p = Math.min(totalPages, Math.max(1, page));
+  const slice = all.slice((p - 1) * perPage, p * perPage);
+  const baseUrl = getPublicBaseUrl(env);
+
+  const lines = slice.map((item) => {
+    const badge =
+      item.mode === "r2" ? "☁️ R2" : item.mode === "kv_chunks" ? "📦 KV" : item.mode === "remote" ? "🌐 Link" : "📁 Seedr";
+    const sizeStr = item.size ? ` · ${formatBytesHuman(item.size)}` : "";
+    const agoMin = item.createdAt ? Math.max(0, Math.floor((nowSec() - item.createdAt) / 60)) : null;
+    const agoStr =
+      agoMin === null ? "" : agoMin < 60 ? ` · ${agoMin}m ago` : agoMin < 1440 ? ` · ${Math.floor(agoMin / 60)}h ago` : ` · ${Math.floor(agoMin / 1440)}d ago`;
+    const title = escapeHtmlTg((item.filename || item.id).slice(0, 48));
+    return `${badge} <b>${title}</b>${sizeStr}${agoStr}\n  Watch: ${baseUrl}/w/${item.id}\n  DL: ${baseUrl}/w/${item.id}/download`;
+  });
+
+  const text = [
+    `<b>🎬 Active Watchit Links</b> · ${all.length} total · Page ${p}/${totalPages}`,
+    env.DIRECT_R2 ? `Storage: <b>Cloudflare R2 (Multi-GB)</b>` : `Storage: <b>KV Chunks (up to 500 MB)</b>`,
+    ``,
+    lines.length ? lines.join("\n\n") : "<i>No active Watchit links right now.</i>",
+  ].join("\n");
+
+  const delRows = slice.map((item) => [
+    {
+      text: `🗑 Delete ${(item.filename || item.id).slice(0, 26)}`,
+      callback_data: `wlist:del:${item.id}:${p}`,
+    },
+  ]);
+  const navRow = [];
+  if (p > 1) navRow.push({ text: "◀ Prev", callback_data: `wlist:page:${p - 1}` });
+  if (p < totalPages) navRow.push({ text: "Next ▶", callback_data: `wlist:page:${p + 1}` });
+  navRow.push({ text: "🔄 Refresh", callback_data: `wlist:page:${p}` });
+  navRow.push({ text: "🏠 Menu", callback_data: "menu:home" });
+
+  return { text, keyboard: { inline_keyboard: [...delRows, navRow] } };
 }
 
 // MARK: - Seedr "Watchit" Folder Auto-Link + Telegram Notifier

@@ -47,6 +47,7 @@ enum DeviceTelemetry {
             "model": friendlyModel,
             "modelId": modelIdentifier,
             "ios": UIDevice.current.systemVersion,
+            "platform": "ios",
             "app": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0"
         ]
     }
