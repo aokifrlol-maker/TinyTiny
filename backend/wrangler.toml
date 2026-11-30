@@ -6,5 +6,10 @@ compatibility_date = "2025-02-01"
 binding = "LICENSES"
 id = "dd45b67fc4794b1bb303b08a3147447f"
 
+[[d1_databases]]
+binding = "DB"
+database_name = "tinytiny-store"
+database_id = "e322c6f4-6515-4b75-98b1-4cf2994256f3"
+
 [triggers]
 crons = ["*/2 * * * *"]

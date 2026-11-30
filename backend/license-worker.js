@@ -2350,8 +2350,219 @@ function renderDirectVideoHTML(id, meta) {
 </html>`;
 }
 
+const D1_CHUNK_BYTES = 524288; // 512 KiB (safely under D1's 2 MiB per-row limit)
+
+function toUint8Array(v) {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (Array.isArray(v)) return new Uint8Array(v);
+  return new Uint8Array(0);
+}
+
+function createHybridStore(db, kv) {
+  const getWithMetadata = async (key, typeOrOptions) => {
+    const type = typeof typeOrOptions === "string"
+      ? typeOrOptions
+      : (typeOrOptions && typeOrOptions.type) || "text";
+    const row = await db
+      .prepare("SELECT value, is_blob, metadata, expires_at FROM kv_store WHERE key = ?")
+      .bind(key)
+      .first();
+
+    if (row) {
+      if (row.is_blob === -1) return { value: null, metadata: null };
+      if (row.expires_at !== null && row.expires_at <= nowSec()) {
+        return { value: null, metadata: null };
+      }
+      const metadata = row.metadata ? JSON.parse(row.metadata) : null;
+      if (row.is_blob === 0) {
+        const str = row.value ?? "";
+        if (type === "json") return { value: JSON.parse(str), metadata };
+        if (type === "arrayBuffer") return { value: new TextEncoder().encode(str).buffer, metadata };
+        return { value: str, metadata };
+      }
+      // Chunked binary (is_blob === 1) or chunked UTF-8 text (is_blob === 2)
+      const { results } = await db
+        .prepare("SELECT data FROM kv_blob_chunks WHERE key = ? ORDER BY idx ASC")
+        .bind(key)
+        .all();
+      const parts = (results || []).map((r) => toUint8Array(r.data));
+      let total = 0;
+      for (const p of parts) total += p.byteLength;
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const p of parts) {
+        merged.set(p, offset);
+        offset += p.byteLength;
+      }
+      if (type === "arrayBuffer") return { value: merged.buffer, metadata };
+      const decoded = new TextDecoder().decode(merged);
+      if (type === "json") return { value: JSON.parse(decoded), metadata };
+      return { value: decoded, metadata };
+    }
+
+    // Fallback read from legacy KV so all existing keys/backups keep working seamlessly
+    if (kv) {
+      return await kv.getWithMetadata(key, typeOrOptions);
+    }
+    return { value: null, metadata: null };
+  };
+
+  const get = async (key, typeOrOptions) => {
+    const res = await getWithMetadata(key, typeOrOptions);
+    return res ? res.value : null;
+  };
+
+  const put = async (key, value, options = {}) => {
+    let expiresAt = null;
+    if (options && typeof options.expiration === "number") {
+      expiresAt = Math.floor(options.expiration);
+    } else if (options && typeof options.expirationTtl === "number") {
+      expiresAt = nowSec() + Math.floor(options.expirationTtl);
+    }
+    const metaJson = options && options.metadata !== undefined ? JSON.stringify(options.metadata) : null;
+
+    if (typeof value === "string") {
+      if (value.length <= 450000) {
+        await db.batch([
+          db.prepare("DELETE FROM kv_blob_chunks WHERE key = ?").bind(key),
+          db.prepare(
+            "INSERT OR REPLACE INTO kv_store (key, value, is_blob, metadata, expires_at) VALUES (?, ?, 0, ?, ?)"
+          ).bind(key, value, metaJson, expiresAt),
+        ]);
+        return;
+      }
+      // Large UTF-8 string (>450 KB): chunk into kv_blob_chunks with is_blob = 2
+      const bytes = new TextEncoder().encode(value);
+      const stmts = [db.prepare("DELETE FROM kv_blob_chunks WHERE key = ?").bind(key)];
+      let idx = 0;
+      for (let off = 0; off < bytes.byteLength; off += D1_CHUNK_BYTES) {
+        const slice = bytes.subarray(off, Math.min(off + D1_CHUNK_BYTES, bytes.byteLength));
+        stmts.push(
+          db.prepare("INSERT INTO kv_blob_chunks (key, idx, data) VALUES (?, ?, ?)").bind(key, idx++, slice)
+        );
+      }
+      stmts.push(
+        db.prepare(
+          "INSERT OR REPLACE INTO kv_store (key, value, is_blob, metadata, expires_at) VALUES (?, ?, 2, ?, ?)"
+        ).bind(key, String(bytes.byteLength), metaJson, expiresAt)
+      );
+      await db.batch(stmts);
+      return;
+    }
+
+    // Binary value (ArrayBuffer / Uint8Array)
+    const bytes = toUint8Array(value);
+    const stmts = [db.prepare("DELETE FROM kv_blob_chunks WHERE key = ?").bind(key)];
+    let idx = 0;
+    for (let off = 0; off < bytes.byteLength; off += D1_CHUNK_BYTES) {
+      const slice = bytes.subarray(off, Math.min(off + D1_CHUNK_BYTES, bytes.byteLength));
+      stmts.push(
+        db.prepare("INSERT INTO kv_blob_chunks (key, idx, data) VALUES (?, ?, ?)").bind(key, idx++, slice)
+      );
+    }
+    stmts.push(
+      db.prepare(
+        "INSERT OR REPLACE INTO kv_store (key, value, is_blob, metadata, expires_at) VALUES (?, ?, 1, ?, ?)"
+      ).bind(key, String(bytes.byteLength), metaJson, expiresAt)
+    );
+    await db.batch(stmts);
+  };
+
+  const del = async (key) => {
+    await db.batch([
+      db.prepare("DELETE FROM kv_blob_chunks WHERE key = ?").bind(key),
+      db.prepare(
+        "INSERT OR REPLACE INTO kv_store (key, value, is_blob, metadata, expires_at) VALUES (?, NULL, -1, NULL, NULL)"
+      ).bind(key),
+    ]);
+  };
+
+  const list = async (options = {}) => {
+    const prefix = (options && options.prefix) || "";
+    const now = nowSec();
+    const { results } = prefix
+      ? await db
+          .prepare("SELECT key, is_blob, metadata, expires_at FROM kv_store WHERE key >= ? AND key < ?")
+          .bind(prefix, prefix + "\uffff")
+          .all()
+      : await db
+          .prepare("SELECT key, is_blob, metadata, expires_at FROM kv_store")
+          .all();
+
+    const tombstones = new Set();
+    const d1Live = new Map();
+    for (const r of results || []) {
+      if (r.is_blob === -1 || (r.expires_at !== null && r.expires_at <= now)) {
+        tombstones.add(r.key);
+      } else {
+        const entry = { name: r.key };
+        if (r.expires_at !== null) entry.expiration = r.expires_at;
+        if (r.metadata) {
+          try { entry.metadata = JSON.parse(r.metadata); } catch {}
+        }
+        d1Live.set(r.key, entry);
+      }
+    }
+
+    const merged = new Map();
+    if (kv) {
+      try {
+        let cursor = undefined;
+        do {
+          const res = await kv.list({ prefix, cursor, limit: 1000 });
+          for (const k of res.keys || []) {
+            if (!tombstones.has(k.name)) {
+              merged.set(k.name, k);
+            }
+          }
+          cursor = res.list_complete ? undefined : res.cursor;
+        } while (cursor);
+      } catch {}
+    }
+
+    for (const [k, v] of d1Live.entries()) {
+      merged.set(k, v);
+    }
+
+    const keys = Array.from(merged.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return { keys, list_complete: true };
+  };
+
+  return { get, getWithMetadata, put, delete: del, list };
+}
+
+function wrapEnvWithD1Store(rawEnv) {
+  if (!rawEnv || !rawEnv.DB) return rawEnv;
+  const hybrid = createHybridStore(rawEnv.DB, rawEnv.LICENSES);
+  return new Proxy(rawEnv, {
+    get(target, prop) {
+      if (prop === "LICENSES") return hybrid;
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+async function cleanupExpiredD1Keys(rawEnv) {
+  if (!rawEnv || !rawEnv.DB) return;
+  try {
+    const now = nowSec();
+    await rawEnv.DB.batch([
+      rawEnv.DB.prepare(
+        "DELETE FROM kv_blob_chunks WHERE key IN (SELECT key FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?)"
+      ).bind(now),
+      rawEnv.DB.prepare(
+        "DELETE FROM kv_store WHERE expires_at IS NOT NULL AND expires_at <= ?"
+      ).bind(now),
+    ]);
+  } catch {}
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, rawEnv, ctx) {
+    const env = wrapEnvWithD1Store(rawEnv);
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -3382,11 +3593,13 @@ export default {
     return json({ error: "Not found" }, 404);
   },
 
-  async scheduled(event, env, ctx) {
+  async scheduled(event, rawEnv, ctx) {
+    const env = wrapEnvWithD1Store(rawEnv);
     ctx.waitUntil(
       Promise.all([
         syncWatchitFolder(env, getPublicBaseUrl(env), false),
         autoDeliverLatestBuildsToTelegram(env),
+        cleanupExpiredD1Keys(rawEnv),
       ])
     );
   },
