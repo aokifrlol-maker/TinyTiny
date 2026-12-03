@@ -1,0 +1,14 @@
+{
+  "name": "tinytiny-vps",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "ioredis": "^5.4.2",
+    "sharp": "^0.33.5"
+  }
+}

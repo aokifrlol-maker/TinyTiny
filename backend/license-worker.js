@@ -3236,6 +3236,42 @@ export default {
       const referer = String(body.referer || "").trim().slice(0, 300);
 
       const id = randomId(10);
+      const baseUrl = getPublicBaseUrl(env) || url.origin;
+
+      // Prefer VPS server-side yt-dlp + ffmpeg download when VPS_ORIGIN is configured
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET && (rawPageUrl || rawSourceUrl || rawVideoUrl)) {
+        const vpsTarget = rawPageUrl || rawSourceUrl || rawVideoUrl;
+        try {
+          const vpsRes = await vpsFetch(env, "/vps/watchit/create", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, url: vpsTarget, title: rawTitle, referer }),
+          });
+          if (vpsRes.ok) {
+            const vData = await vpsRes.json();
+            if (vData?.ok) {
+              const vpsMeta = {
+                mode: "vps",
+                title: vData.title || rawTitle,
+                filename: vData.filename || filename,
+                size: Number(vData.sizeBytes || 0),
+                contentType: "video/mp4",
+                createdAt: nowSec(),
+              };
+              await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: 7 * DAY_SEC });
+              return json({
+                ok: true,
+                id,
+                storage: "vps",
+                sizeBytes: vpsMeta.size,
+                watchUrl: `${baseUrl}/w/${id}`,
+                downloadUrl: `${baseUrl}/w/${id}/download`,
+              });
+            }
+          }
+        } catch {}
+      }
+
       const meta = {
         mode: "remote",
         videoUrl: rawVideoUrl,
@@ -3248,7 +3284,6 @@ export default {
         createdAt: nowSec(),
       };
       await env.LICENSES.put(`watchit:${id}`, JSON.stringify(meta), { expirationTtl: 7 * DAY_SEC });
-      const baseUrl = getPublicBaseUrl(env) || url.origin;
       return json({
         ok: true,
         id,
@@ -3305,6 +3340,23 @@ export default {
 
       if (sub !== "video" && sub !== "download") {
         return new Response("Not found", { status: 404 });
+      }
+
+      if (meta.mode === "vps" && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const vpsSub = sub === "download" ? "download" : "stream";
+        const fwdHeaders = {};
+        const rangeHeader = request.headers.get("Range");
+        if (rangeHeader) fwdHeaders["Range"] = rangeHeader;
+        const upstream = await vpsFetch(env, `/vps/watchit/${encodeURIComponent(id)}/${vpsSub}`, {
+          method: request.method,
+          headers: fwdHeaders,
+        });
+        const outHeaders = new Headers(upstream.headers);
+        outHeaders.set("Access-Control-Allow-Origin", "*");
+        return new Response(request.method === "HEAD" ? null : upstream.body, {
+          status: upstream.status,
+          headers: outHeaders,
+        });
       }
 
       if (meta.mode === "r2" && meta.r2Key && env.DIRECT_R2) {
@@ -3610,6 +3662,174 @@ export default {
       return json({ ok: Boolean(res.apk?.ok && res.ipa?.ok), ...res });
     }
 
+    // VPS Media & Cached Scraper Proxy Routes (HTTPS edge -> private VPS)
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/webm2mp4") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const target = url.searchParams.get("url") || "";
+      if (!target) return json({ ok: false, error: "missing_url" }, 400);
+      const fwdHeaders = {};
+      const rangeHeader = request.headers.get("Range");
+      if (rangeHeader) fwdHeaders["Range"] = rangeHeader;
+      const upstream = await vpsFetch(env, `/vps/transcode/webm?url=${encodeURIComponent(target)}`, {
+        method: request.method,
+        headers: fwdHeaders,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/media/thumb") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const target = url.searchParams.get("url") || "";
+      const w = url.searchParams.get("w") || "420";
+      if (!target) return json({ ok: false, error: "missing_url" }, 400);
+      const upstream = await vpsFetch(env, `/vps/thumb?url=${encodeURIComponent(target)}&w=${encodeURIComponent(w)}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/scrape/rule34video") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/scrape/rule34video/resolve") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/scrape/rule34video/resolve${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    // Private Web Admin Dashboard (authenticated via Admin License Key)
+    if (request.method === "GET" && (path === "/admin" || path === "/admin/")) {
+      return new Response(renderAdminDashboardHTML(), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (path.startsWith("/v1/admin/dashboard/")) {
+      const adminRec = await requireAdminDashboardKey(request, env);
+      if (!adminRec) return json({ ok: false, error: "Valid Admin License Key required." }, 403);
+      const baseUrl = getPublicBaseUrl(env) || url.origin;
+
+      if (request.method === "GET" && path === "/v1/admin/dashboard/overview") {
+        let vpsStats = null;
+        if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+          try {
+            const vr = await vpsFetch(env, "/vps/stats");
+            if (vr.ok) vpsStats = await vr.json();
+          } catch {}
+        }
+        const allKeys = await listAllLicenses(env);
+        const watchit = await listWatchitEntries(env);
+        const errRaw = await env.LICENSES.get("errors:recent");
+        const errors = safeJsonParse(errRaw, []);
+        return json({
+          ok: true,
+          vpsOnline: Boolean(vpsStats?.ok),
+          vpsStats,
+          keys: allKeys.slice(0, 100),
+          watchit: watchit.map((w) => ({
+            ...w,
+            watchUrl: `${baseUrl}/w/${w.id}`,
+            downloadUrl: `${baseUrl}/w/${w.id}/download`,
+          })),
+          errors: Array.isArray(errors) ? errors.slice(0, 25) : [],
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/gen") {
+        const body = await request.json().catch(() => ({}));
+        const durSpec = parseDuration(String(body.duration || "30d")) || parseDuration("30d");
+        const maxDevices = Math.min(Math.max(Number(body.maxDevices) || 1, 1), 10);
+        const isAdmin = Boolean(body.admin);
+        const note = String(body.note || "").trim().slice(0, 80);
+        const rec = await createAndSaveKey(env, { isAdmin, durSpec, maxDevices, note });
+        return json({ ok: true, key: rec });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/key-action") {
+        const body = await request.json().catch(() => ({}));
+        const rec = await getLicense(env, body.key);
+        if (!rec) return json({ ok: false, error: "Key not found" }, 404);
+        const action = String(body.action || "");
+        if (action === "revoke") rec.revoked = true;
+        else if (action === "unrevoke") rec.revoked = false;
+        else if (action === "unbind") { rec.deviceIds = []; rec.devices = {}; }
+        else if (action === "extend7d") {
+          rec.lifetime = false;
+          const base = Math.max(nowSec(), rec.expiresAt || nowSec());
+          rec.expiresAt = base + 7 * DAY_SEC;
+        } else if (action === "extend30d") {
+          rec.lifetime = false;
+          const base = Math.max(nowSec(), rec.expiresAt || nowSec());
+          rec.expiresAt = base + 30 * DAY_SEC;
+        } else return json({ ok: false, error: "Unknown action" }, 400);
+        await saveLicense(env, rec);
+        return json({ ok: true, key: rec });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/watchit-create") {
+        const body = await request.json().catch(() => ({}));
+        const targetUrl = String(body.url || "").trim();
+        const title = String(body.title || "").trim().slice(0, 90);
+        if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) {
+          return json({ ok: false, error: "Valid http(s) URL required" }, 400);
+        }
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) {
+          return json({ ok: false, error: "VPS not configured" }, 503);
+        }
+        const id = randomId(10);
+        const vr = await vpsFetch(env, "/vps/watchit/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, url: targetUrl, title }),
+        });
+        const vData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+        if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
+        const vpsMeta = {
+          mode: "vps",
+          title: vData.title || title || `Video ${id}`,
+          filename: vData.filename || `${id}.mp4`,
+          size: Number(vData.sizeBytes || 0),
+          contentType: "video/mp4",
+          createdAt: nowSec(),
+        };
+        await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: 7 * DAY_SEC });
+        return json({
+          ok: true,
+          id,
+          title: vpsMeta.title,
+          sizeBytes: vpsMeta.size,
+          watchUrl: `${baseUrl}/w/${id}`,
+          downloadUrl: `${baseUrl}/w/${id}/download`,
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/watchit-delete") {
+        const body = await request.json().catch(() => ({}));
+        const id = String(body.id || "").replace(/[^a-z0-9_-]/gi, "");
+        if (!id) return json({ ok: false, error: "Missing id" }, 400);
+        await deleteWatchitEntry(env, id);
+        return json({ ok: true, id });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/clear-errors") {
+        await env.LICENSES.put("errors:recent", "[]");
+        return json({ ok: true });
+      }
+      return json({ ok: false, error: "Not found" }, 404);
+    }
+
     if (request.method === "GET" && (path === "/" || path === "/health")) {
       return json({ ok: true, service: "tinytiny-license" });
     }
@@ -3891,6 +4111,9 @@ async function deleteWatchitEntry(env, id) {
   const meta = safeJsonParse(raw, null);
   await env.LICENSES.delete(`watchit:${id}`).catch(() => null);
   await env.LICENSES.delete(`watchit:pending:${id}`).catch(() => null);
+  if (meta?.mode === "vps" && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+    await vpsFetch(env, `/vps/watchit/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => null);
+  }
   if (meta?.mode === "r2" && meta.r2Key && env.DIRECT_R2) {
     await env.DIRECT_R2.delete(meta.r2Key).catch(() => null);
   }
@@ -4126,6 +4349,207 @@ function renderWatchitHTML(id, meta) {
       v.src = src;
     }` : ""}
   </script>
+</body>
+</html>`;
+}
+
+async function vpsFetch(env, vpsPath, init = {}) {
+  const origin = String(env.VPS_ORIGIN || "").replace(/\/+$/, "");
+  const headers = new Headers(init.headers || {});
+  headers.set("X-VPS-Secret", String(env.VPS_SHARED_SECRET || ""));
+  return fetch(`${origin}${vpsPath}`, { ...init, headers });
+}
+
+async function requireAdminDashboardKey(request, env) {
+  const rawKey = request.headers.get("X-Admin-Key") || "";
+  if (!rawKey) return null;
+  const rec = await getLicense(env, rawKey);
+  if (!rec || !rec.admin || rec.revoked) return null;
+  if (!rec.lifetime && rec.expiresAt && rec.expiresAt <= nowSec()) return null;
+  return rec;
+}
+
+function renderAdminDashboardHTML() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TinyTiny Admin</title>
+<style>
+  :root{--bg:#08050a;--card:#130e17;--border:#261c2e;--pink:#f73677;--txt:#f5eef8;--muted:#9e8ea8;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px;max-width:1160px;margin:0 auto}
+  h1,h2,h3{margin:0 0 10px;font-weight:700}
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:14px}
+  .stat-val{font-size:24px;font-weight:800;margin-top:4px}
+  .muted{color:var(--muted);font-size:13px}
+  input,select{background:#0c0810;border:1px solid var(--border);color:var(--txt);padding:10px 12px;border-radius:10px;font-size:14px}
+  button{background:var(--pink);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer;font-size:13px}
+  button.sec{background:#23192b;color:var(--txt);border:1px solid var(--border)}
+  button.bad{background:#4c1422;color:#fca5a5}
+  button:disabled{opacity:.5;cursor:wait}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+  code{background:#1d1425;padding:3px 6px;border-radius:6px;font-size:12px;user-select:all}
+  .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+  .ok{background:#064e3b;color:#6ee7b7}.warn{background:#451a03;color:#fcd34d}.badp{background:#450a0a;color:#fca5a5}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+  <div class="row" style="justify-content:space-between;margin-bottom:16px">
+    <div><h1>TinyTiny Admin</h1><div class="muted">Zero-Log VPS + Cloudflare D1 Control Panel</div></div>
+    <div class="row">
+      <button class="sec hidden" id="refreshBtn" onclick="loadOverview()">Refresh</button>
+      <button class="bad hidden" id="logoutBtn" onclick="logout()">Sign Out</button>
+    </div>
+  </div>
+
+  <div id="loginBox" class="card" style="max-width:440px;margin:60px auto">
+    <h2>Admin Sign In</h2>
+    <p class="muted">Enter your TinyTiny Admin License Key (TT-XXXX-XXXX-XXXX).</p>
+    <div class="row" style="margin-top:12px">
+      <input id="keyInput" type="password" placeholder="TT-XXXX-XXXX-XXXX" style="flex:1">
+      <button onclick="login()">Unlock</button>
+    </div>
+    <div id="loginErr" class="muted" style="color:var(--bad);margin-top:8px"></div>
+  </div>
+
+  <div id="dash" class="hidden">
+    <div class="grid" id="statsGrid"></div>
+
+    <div class="card">
+      <h3>Quick Generate License Key</h3>
+      <div class="row" style="margin-top:10px">
+        <select id="genDur"><option value="24h">24 Hours</option><option value="7d">7 Days</option><option value="30d" selected>30 Days</option><option value="lifetime">Lifetime</option></select>
+        <input id="genMax" type="number" min="1" max="10" value="1" style="width:90px" title="Max Devices">
+        <input id="genNote" placeholder="Note (optional)" style="flex:1;min-width:160px">
+        <label class="muted"><input type="checkbox" id="genAdmin"> Admin</label>
+        <button onclick="genKey()">Generate Key</button>
+      </div>
+      <div id="genOut" style="margin-top:10px"></div>
+    </div>
+
+    <div class="card">
+      <h3>Create VPS Watchit Link (yt-dlp + ffmpeg)</h3>
+      <div class="row" style="margin-top:10px">
+        <input id="wiUrl" placeholder="Paste Pornhub / Eporner / Rule34Video / Reddit / X / MP4 URL..." style="flex:2;min-width:240px">
+        <input id="wiTitle" placeholder="Title (optional)" style="flex:1;min-width:140px">
+        <button id="wiBtn" onclick="createWatchit()">Create Watchit</button>
+      </div>
+      <div id="wiOut" style="margin-top:10px"></div>
+      <div style="margin-top:14px;overflow-x:auto"><table id="wiTable"></table></div>
+    </div>
+
+    <div class="card" style="overflow-x:auto">
+      <h3>License Keys</h3>
+      <table id="keysTable"></table>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <h3>Recent App Errors</h3>
+        <button class="sec" onclick="clearErrors()">Clear Errors</button>
+      </div>
+      <div id="errBox" class="muted" style="margin-top:8px"></div>
+    </div>
+  </div>
+
+<script>
+const SKEY = "tt_admin_key";
+function adminKey(){ return sessionStorage.getItem(SKEY) || ""; }
+async function api(path, opts={}){
+  const headers = Object.assign({"X-Admin-Key": adminKey()}, opts.headers || {});
+  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, { ...opts, headers });
+  const j = await r.json().catch(()=>({ok:false,error:"HTTP "+r.status}));
+  if (!r.ok) throw new Error(j.error || ("HTTP "+r.status));
+  return j;
+}
+async function login(){
+  const k = document.getElementById("keyInput").value.trim();
+  if(!k) return;
+  sessionStorage.setItem(SKEY, k);
+  document.getElementById("loginErr").textContent = "Checking...";
+  try { await loadOverview(); } catch(e){
+    sessionStorage.removeItem(SKEY);
+    document.getElementById("loginErr").textContent = e.message;
+  }
+}
+function logout(){
+  sessionStorage.removeItem(SKEY);
+  location.reload();
+}
+function esc(s){ return String(s||"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+async function loadOverview(){
+  const d = await api("/v1/admin/dashboard/overview");
+  document.getElementById("loginBox").classList.add("hidden");
+  document.getElementById("dash").classList.remove("hidden");
+  document.getElementById("refreshBtn").classList.remove("hidden");
+  document.getElementById("logoutBtn").classList.remove("hidden");
+  const vs = d.vpsStats || {};
+  document.getElementById("statsGrid").innerHTML = [
+    ["VPS Status", d.vpsOnline ? '<span class="pill ok">ONLINE</span>' : '<span class="pill badp">OFFLINE</span>', d.vpsOnline ? "Load " + (vs.loadAvg||[]).join(" / ") : "Check VPS"],
+    ["VPS Memory", d.vpsOnline ? (vs.memFreeMB + " / " + vs.memTotalMB + " MB free") : "-", "RAM Cache: " + (vs.ramCacheMB||0) + " MB (" + (vs.ramCacheFiles||0) + " files)"],
+    ["VPS Watchit", (vs.watchitCount||0) + " videos", (vs.watchitMB||0) + " MB used · Redis " + (vs.redisKeys||0) + " keys"],
+    ["License Keys", d.keys.length + " total", d.keys.filter(k=>!k.revoked).length + " active"]
+  ].map(([t,v,s])=>'<div class="card" style="margin:0"><div class="muted">'+t+'</div><div class="stat-val">'+v+'</div><div class="muted">'+s+'</div></div>').join("");
+
+  document.getElementById("wiTable").innerHTML = "<tr><th>Title</th><th>Mode</th><th>Size</th><th>Links</th><th></th></tr>" +
+    (d.watchit.length ? d.watchit.map(w=>'<tr><td>'+esc(w.title||w.filename||w.id)+'</td><td><span class="pill ok">'+esc(w.mode||"vps")+'</span></td><td>'+((w.size||0)/1048576).toFixed(1)+' MB</td><td><a style="color:var(--pink)" target="_blank" href="'+esc(w.watchUrl)+'">Watch</a> · <a style="color:var(--muted)" target="_blank" href="'+esc(w.downloadUrl)+'">Download</a></td><td><button class="bad" onclick="delWatchit(\\''+esc(w.id)+'\\')">Delete</button></td></tr>').join("") : '<tr><td colspan="5" class="muted">No Watchit links yet.</td></tr>');
+
+  document.getElementById("keysTable").innerHTML = "<tr><th>Key</th><th>Role / Note</th><th>Devices</th><th>Actions</th></tr>" +
+    d.keys.map(k=>{
+      const devs = Object.values(k.devices||{}).map(x=>esc((x.model||"Device")+" · "+(x.ios||"?")+" · v"+(x.app||"1"))).join("<br>");
+      return '<tr><td><code>'+esc(k.key)+'</code>'+(k.revoked?' <span class="pill badp">REVOKED</span>':k.lifetime?' <span class="pill ok">LIFETIME</span>':'')+'</td><td>'+(k.admin?'<b>ADMIN</b>':'Standard')+(k.note?'<div class="muted">'+esc(k.note)+'</div>':'')+'</td><td>'+(k.deviceIds||[]).length+'/'+(k.maxDevices||1)+'<div class="muted">'+devs+'</div></td><td class="row"><button class="sec" onclick="keyAct(\\''+esc(k.key)+'\\',\\'unbind\\')">Unbind</button><button class="sec" onclick="keyAct(\\''+esc(k.key)+'\\',\\'extend30d\\')">+30d</button><button class="bad" onclick="keyAct(\\''+esc(k.key)+'\\',\\''+(k.revoked?'unrevoke':'revoke')+'\\')">'+(k.revoked?'Restore':'Revoke')+'</button></td></tr>';
+    }).join("");
+
+  document.getElementById("errBox").innerHTML = d.errors.length
+    ? d.errors.map(e=>'<div style="padding:6px 0;border-bottom:1px solid var(--border)"><code>'+esc(e.source||"app")+'</code> '+esc(e.message||JSON.stringify(e))+'</div>').join("")
+    : "No recent errors.";
+}
+async function genKey(){
+  const d = await api("/v1/admin/dashboard/gen", { method:"POST", body: JSON.stringify({
+    duration: document.getElementById("genDur").value,
+    maxDevices: Number(document.getElementById("genMax").value)||1,
+    note: document.getElementById("genNote").value,
+    admin: document.getElementById("genAdmin").checked
+  })});
+  document.getElementById("genOut").innerHTML = 'Created: <code>'+esc(d.key.key)+'</code> <button class="sec" onclick="navigator.clipboard.writeText(\\''+esc(d.key.key)+'\\')">Copy</button>';
+  loadOverview();
+}
+async function keyAct(key, action){
+  await api("/v1/admin/dashboard/key-action", { method:"POST", body: JSON.stringify({ key, action }) });
+  loadOverview();
+}
+async function createWatchit(){
+  const btn = document.getElementById("wiBtn");
+  btn.disabled = true; btn.textContent = "Downloading on VPS...";
+  document.getElementById("wiOut").textContent = "";
+  try {
+    const d = await api("/v1/admin/dashboard/watchit-create", { method:"POST", body: JSON.stringify({
+      url: document.getElementById("wiUrl").value.trim(),
+      title: document.getElementById("wiTitle").value.trim()
+    })});
+    document.getElementById("wiUrl").value = "";
+    document.getElementById("wiOut").innerHTML = 'Ready ('+((d.sizeBytes||0)/1048576).toFixed(1)+' MB): <a style="color:var(--pink)" target="_blank" href="'+esc(d.watchUrl)+'">'+esc(d.watchUrl)+'</a> <button class="sec" onclick="navigator.clipboard.writeText(\\''+esc(d.watchUrl)+'\\')">Copy</button>';
+    loadOverview();
+  } catch(e){ document.getElementById("wiOut").innerHTML = '<span style="color:var(--bad)">'+esc(e.message)+'</span>'; }
+  btn.disabled = false; btn.textContent = "Create Watchit";
+}
+async function delWatchit(id){
+  await api("/v1/admin/dashboard/watchit-delete", { method:"POST", body: JSON.stringify({ id }) });
+  loadOverview();
+}
+async function clearErrors(){
+  await api("/v1/admin/dashboard/clear-errors", { method:"POST", body:"{}" });
+  loadOverview();
+}
+if (adminKey()) loadOverview().catch(()=>logout());
+</script>
 </body>
 </html>`;
 }
