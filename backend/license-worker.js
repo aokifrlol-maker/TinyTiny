@@ -125,6 +125,25 @@ async function getLicense(env, rawKey) {
   return safeJsonParse(raw, null);
 }
 
+async function deleteLicense(env, rawKey) {
+  const key = canonicalizeLicenseKey(rawKey);
+  if (!key) return { ok: false, key: "" };
+  await Promise.all([
+    env.LICENSES.delete(`lic:${key}`).catch(() => null),
+    env.LICENSES.delete(`backup:${key}`).catch(() => null),
+    env.LICENSES.delete(`backup_ver:${key}`).catch(() => null),
+    env.LICENSES.delete(`backup_prev:${key}`).catch(() => null),
+  ]);
+  try {
+    const idxRaw = await env.LICENSES.get("index:recent");
+    const idx = safeJsonParse(idxRaw, []);
+    if (Array.isArray(idx) && idx.includes(key)) {
+      await env.LICENSES.put("index:recent", JSON.stringify(idx.filter((k) => k !== key)));
+    }
+  } catch {}
+  return { ok: true, key };
+}
+
 function buildLicenseMetadata(rec) {
   const devs = rec.devices && typeof rec.devices === "object" ? Object.values(rec.devices) : [];
   const firstDev = devs[0] || null;
@@ -487,6 +506,9 @@ function keyActionKeyboard(rec) {
           : { text: "🚫 Revoke", callback_data: `k:rev:${rec.key}` },
       ],
       noteRow,
+      [
+        { text: "🗑 Delete Key", callback_data: `k:delask:${rec.key}` },
+      ],
       [
         { text: "🔑 All Keys", callback_data: "keys:all:1" },
         { text: "🏠 Menu", callback_data: "menu:home" },
@@ -1278,6 +1300,39 @@ async function handleTelegramUpdate(env, update) {
         rec.revoked = false;
         await saveLicense(env, rec);
         toast = "Key unrevoked";
+      } else if (action === "delask") {
+        await editTelegramMessage(
+          env,
+          chatId,
+          msgId,
+          `⚠️ <b>Permanently Delete Key?</b>\n\n<code>${rec.key}</code>${rec.note ? ` (${escapeHtmlTg(rec.note)})` : ""}\n\nThis deletes the key and its cloud backup permanently.`,
+          {
+            inline_keyboard: [
+              [{ text: "🗑 Confirm Permanent Delete", callback_data: `k:delconfirm:${rec.key}` }],
+              [{ text: "← Cancel", callback_data: `k:open:${rec.key}` }],
+            ],
+          }
+        );
+        await answerCallbackQuery(env, cq.id, "Confirm deletion");
+        return new Response("ok");
+      } else if (action === "delconfirm") {
+        await deleteLicense(env, rec.key);
+        await editTelegramMessage(
+          env,
+          chatId,
+          msgId,
+          `🗑 <b>Permanently Deleted</b>\n<code>${rec.key}</code>`,
+          {
+            inline_keyboard: [
+              [
+                { text: "🔑 All Keys", callback_data: "keys:all:1" },
+                { text: "🏠 Menu", callback_data: "menu:home" },
+              ],
+            ],
+          }
+        );
+        await answerCallbackQuery(env, cq.id, "Key deleted");
+        return new Response("ok");
       } else if (action === "ref") {
         toast = "Refreshed";
       }
@@ -1636,6 +1691,17 @@ async function handleTelegramUpdate(env, update) {
     rec.maxDevices = Math.min(50, Math.max(1, cap));
     await saveLicense(env, rec);
     await sendTelegram(env, chatId, formatKeyDetails(rec), keyActionKeyboard(rec));
+    return new Response("ok");
+  }
+
+  if (cmd === "/del" || cmd === "/delete") {
+    const rec = await getLicense(env, parts[1]);
+    if (!rec) {
+      await sendTelegram(env, chatId, "Key not found.");
+      return new Response("ok");
+    }
+    await deleteLicense(env, rec.key);
+    await sendTelegram(env, chatId, `🗑 Permanently deleted <code>${rec.key}</code>.`);
     return new Response("ok");
   }
 
@@ -3735,6 +3801,7 @@ export default {
         const errors = safeJsonParse(errRaw, []);
         return json({
           ok: true,
+          currentAdminKey: adminRec.key,
           vpsOnline: Boolean(vpsStats?.ok),
           vpsStats,
           keys: allKeys.slice(0, 100),
@@ -3762,17 +3829,29 @@ export default {
         const rec = await getLicense(env, body.key);
         if (!rec) return json({ ok: false, error: "Key not found" }, 404);
         const action = String(body.action || "");
+        if ((action === "revoke" || action === "delete") && rec.key === adminRec.key) {
+          return json({ ok: false, error: "Cannot revoke or delete the Admin key you are currently signed in with." }, 400);
+        }
+        if (action === "delete") {
+          await deleteLicense(env, rec.key);
+          return json({ ok: true, deleted: rec.key });
+        }
         if (action === "revoke") rec.revoked = true;
         else if (action === "unrevoke") rec.revoked = false;
         else if (action === "unbind") { rec.deviceIds = []; rec.devices = {}; }
-        else if (action === "extend7d") {
+        else if (action === "extend7d" || action === "extend30d") {
+          const addDays = action === "extend7d" ? 7 : 30;
+          const addSec = addDays * DAY_SEC;
           rec.lifetime = false;
-          const base = Math.max(nowSec(), rec.expiresAt || nowSec());
-          rec.expiresAt = base + 7 * DAY_SEC;
-        } else if (action === "extend30d") {
-          rec.lifetime = false;
-          const base = Math.max(nowSec(), rec.expiresAt || nowSec());
-          rec.expiresAt = base + 30 * DAY_SEC;
+          if (rec.activatedAt) {
+            const base = Math.max(nowSec(), rec.expiresAt || nowSec());
+            rec.expiresAt = base + addSec;
+            const totalDaysLeft = Math.max(1, Math.round((rec.expiresAt - nowSec()) / DAY_SEC));
+            rec.durationLabel = `${totalDaysLeft}d left`;
+          } else {
+            rec.durationSeconds = (rec.durationSeconds || 0) + addSec;
+            rec.durationLabel = `${Math.max(1, Math.round(rec.durationSeconds / DAY_SEC))}d`;
+          }
         } else return json({ ok: false, error: "Unknown action" }, 400);
         await saveLicense(env, rec);
         return json({ ok: true, key: rec });
@@ -5234,22 +5313,41 @@ const SKEY = "tt_admin_key";
 let selectedDur = "30d";
 let keyFilter = "all";
 let cachedKeys = [];
+let currentAdminKey = "";
 let toastTimer = null;
+let revealObserver = null;
 
 function adminKey() { return sessionStorage.getItem(SKEY) || ""; }
 
 function showToast(msg) {
   const el = document.getElementById("toast");
+  if (!el) return;
   el.textContent = msg;
   el.classList.add("show");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
 }
 
 async function copyText(text, label) {
+  if (!text) return;
   try {
-    await navigator.clipboard.writeText(text);
-    showToast(label || "Copied to clipboard");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast(label || "Copied to clipboard");
+      return;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    showToast(ok ? (label || "Copied to clipboard") : "Copy failed");
   } catch {
     showToast("Copy failed");
   }
@@ -5258,9 +5356,12 @@ async function copyText(text, label) {
 async function pasteKey() {
   try {
     const txt = await navigator.clipboard.readText();
-    if (txt) document.getElementById("keyInput").value = txt.trim();
+    if (txt) {
+      document.getElementById("keyInput").value = txt.trim();
+      showToast("Key pasted");
+    }
   } catch {
-    showToast("Clipboard permission denied");
+    showToast("Clipboard permission denied — paste manually");
   }
 }
 
@@ -5333,10 +5434,18 @@ function logout() {
 }
 
 function initReveals() {
-  const obs = new IntersectionObserver((entries) => {
-    entries.forEach((e) => { if (e.isIntersecting) e.target.classList.add("in"); });
-  }, { threshold: 0.08 });
-  document.querySelectorAll(".reveal").forEach((el) => obs.observe(el));
+  if (revealObserver) revealObserver.disconnect();
+  const els = document.querySelectorAll(".reveal");
+  if ("IntersectionObserver" in window) {
+    revealObserver = new IntersectionObserver((entries) => {
+      entries.forEach((e) => { if (e.isIntersecting) e.target.classList.add("in"); });
+    }, { threshold: 0, rootMargin: "160px 0px" });
+    els.forEach((el) => revealObserver.observe(el));
+  }
+  // Guaranteed visibility fallback so tall sections never stay hidden
+  setTimeout(() => {
+    document.querySelectorAll(".reveal").forEach((el) => el.classList.add("in"));
+  }, 350);
 }
 
 async function loadOverview(isManual) {
@@ -5344,6 +5453,7 @@ async function loadOverview(isManual) {
   if (isManual) refBtn.classList.add("spinning");
   try {
     const d = await api("/v1/admin/dashboard/overview");
+    currentAdminKey = d.currentAdminKey || "";
     document.getElementById("loginBox").classList.add("hidden");
     document.getElementById("dash").classList.remove("hidden");
     document.getElementById("navLinks").classList.remove("hidden");
@@ -5445,7 +5555,9 @@ function renderKeys() {
           ? '<span class="tag tag-ok">Lifetime</span>'
           : '<span class="tag">' + esc(k.durationLabel || "Active") + '</span>';
 
-      const roleTag = k.admin ? '<span class="tag tag-accent">Admin</span>' : '<span class="tag">Standard</span>';
+      const isSelf = k.key === currentAdminKey;
+      const roleTag = (k.admin ? '<span class="tag tag-accent">Admin</span>' : '<span class="tag">Standard</span>') +
+        (isSelf ? ' <span class="tag tag-ok">Current</span>' : '');
       const safeKey = esc(k.key);
       return (
         '<tr>' +
@@ -5453,10 +5565,13 @@ function renderKeys() {
           '<td>' + roleTag + '</td>' +
           '<td><div style="font-variant-numeric:tabular-nums">' + (k.deviceIds || []).length + ' / ' + (k.maxDevices || 1) + '</div>' + devHtml + '</td>' +
           '<td><div class="row-actions">' +
-            '<button class="btn btn-ghost btn-sm" onclick="copyText(\\'' + safeKey + '\\', \\'Key copied\\')">Copy</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'unbind\\')">Unbind</button>' +
-            '<button class="btn btn-ghost btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'extend30d\\')">+30d</button>' +
-            '<button class="btn ' + (k.revoked ? 'btn-ghost' : 'btn-danger') + ' btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'' + (k.revoked ? 'unrevoke' : 'revoke') + '\\')">' + (k.revoked ? 'Restore' : 'Revoke') + '</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeKey + '" data-copy-label="Key copied">Copy</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-key="' + safeKey + '" data-key-action="unbind">Unbind</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-key="' + safeKey + '" data-key-action="extend30d">+30d</button>' +
+            (isSelf ? '' :
+              '<button type="button" class="btn ' + (k.revoked ? 'btn-ghost' : 'btn-danger') + ' btn-sm" data-key="' + safeKey + '" data-key-action="' + (k.revoked ? 'unrevoke' : 'revoke') + '">' + (k.revoked ? 'Restore' : 'Revoke') + '</button>' +
+              '<button type="button" class="btn btn-danger btn-sm" data-key="' + safeKey + '" data-key-action="delete">Delete</button>'
+            ) +
           '</div></td>' +
         '</tr>'
       );
@@ -5482,8 +5597,9 @@ function renderWatchit(items) {
           '<td><span class="tag tag-ok">' + esc((w.mode || "vps").toUpperCase()) + '</span></td>' +
           '<td style="font-variant-numeric:tabular-nums;color:var(--text-2)">' + mb + '</td>' +
           '<td><div class="row-actions">' +
-            '<button class="btn btn-ghost btn-sm" onclick="copyText(\\'' + safeWatch + '\\', \\'Watch URL copied\\')">Copy URL</button>' +
-            '<button class="btn btn-danger btn-sm" onclick="delWatchit(\\'' + safeId + '\\')">Delete</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button>' +
+            '<button type="button" class="btn btn-danger btn-sm" data-watchit-del="' + safeId + '">Delete</button>' +
           '</div></td>' +
         '</tr>'
       );
@@ -5518,7 +5634,7 @@ async function genKey() {
     const out = document.getElementById("genOut");
     const safeKey = esc(d.key.key);
     out.className = "result-banner";
-    out.innerHTML = '<div><span style="color:var(--text-2);margin-right:10px">Issued</span><span class="key-code">' + safeKey + '</span></div><button class="btn btn-primary btn-sm" onclick="copyText(\\'' + safeKey + '\\', \\'Key copied\\')">Copy Key</button>';
+    out.innerHTML = '<div><span style="color:var(--text-2);margin-right:10px">Issued</span><span class="key-code">' + safeKey + '</span></div><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeKey + '" data-copy-label="Key copied">Copy Key</button>';
     document.getElementById("genNote").value = "";
     showToast("License key generated");
     loadOverview(false);
@@ -5530,13 +5646,16 @@ async function genKey() {
   }
 }
 
-async function keyAct(key, action) {
+async function keyAct(key, action, btn) {
+  const origText = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "..."; }
   try {
     await api("/v1/admin/dashboard/key-action", { method: "POST", body: JSON.stringify({ key, action }) });
-    showToast("Updated " + key);
-    loadOverview(false);
+    showToast(action === "delete" ? ("Deleted " + key) : ("Updated " + key));
+    await loadOverview(false);
   } catch (e) {
     showToast(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = origText; }
   }
 }
 
@@ -5559,9 +5678,10 @@ async function createWatchit() {
     document.getElementById("wiUrl").value = "";
     document.getElementById("wiTitle").value = "";
     const safeWatch = esc(d.watchUrl);
+    const safeDl = esc(d.downloadUrl);
     const mb = ((d.sizeBytes || 0) / 1048576).toFixed(1) + " MB";
     out.className = "result-banner";
-    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><button class="btn btn-primary btn-sm" onclick="copyText(\\'' + safeWatch + '\\', \\'Watch URL copied\\')">Copy URL</button>';
+    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><div class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button><button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button></div>';
     showToast("Watchit link ready");
     loadOverview(false);
   } catch (e) {
@@ -5573,13 +5693,16 @@ async function createWatchit() {
   }
 }
 
-async function delWatchit(id) {
+async function delWatchit(id, btn) {
+  const origText = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "..."; }
   try {
     await api("/v1/admin/dashboard/watchit-delete", { method: "POST", body: JSON.stringify({ id }) });
     showToast("Watchit link deleted");
-    loadOverview(false);
+    await loadOverview(false);
   } catch (e) {
     showToast(e.message);
+    if (btn) { btn.disabled = false; btn.textContent = origText; }
   }
 }
 
@@ -5592,6 +5715,57 @@ async function clearErrors() {
     showToast(e.message);
   }
 }
+
+// Unified Event Delegation for all dynamic buttons (zero inline onclick escaping issues)
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || btn.disabled) return;
+
+  if (btn.dataset.copy !== undefined) {
+    copyText(btn.dataset.copy, btn.dataset.copyLabel || "Copied");
+    return;
+  }
+
+  if (btn.dataset.key && btn.dataset.keyAction) {
+    const action = btn.dataset.keyAction;
+    if (action === "delete" && btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = "Confirm?";
+      setTimeout(() => {
+        if (btn.isConnected && btn.dataset.armed === "1" && !btn.disabled) {
+          btn.dataset.armed = "";
+          btn.textContent = "Delete";
+        }
+      }, 4000);
+      return;
+    }
+    keyAct(btn.dataset.key, action, btn);
+    return;
+  }
+
+  if (btn.dataset.watchitDel) {
+    if (btn.dataset.armed !== "1") {
+      btn.dataset.armed = "1";
+      btn.textContent = "Confirm?";
+      setTimeout(() => {
+        if (btn.isConnected && btn.dataset.armed === "1" && !btn.disabled) {
+          btn.dataset.armed = "";
+          btn.textContent = "Delete";
+        }
+      }, 4000);
+      return;
+    }
+    delWatchit(btn.dataset.watchitDel, btn);
+  }
+});
+
+// Enter-to-submit on composer inputs
+["wiUrl", "wiTitle"].forEach((id) => {
+  const el = document.getElementById(id);
+  if (el) el.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); createWatchit(); } });
+});
+const noteEl = document.getElementById("genNote");
+if (noteEl) noteEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); genKey(); } });
 
 // Track active nav section on scroll
 window.addEventListener("scroll", () => {
