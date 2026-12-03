@@ -2000,13 +2000,106 @@ async function handleTelegramUpdate(env, update) {
 const SEEDR_DAV_BASE = "https://dav.seedr.cc";
 const SEEDR_DAV_DIR = "tt_drops";
 
-function seedrAuthHeader(env) {
-  if (!env.SEEDR_EMAIL || !env.SEEDR_PASSWORD) return null;
-  return "Basic " + btoa(`${env.SEEDR_EMAIL}:${env.SEEDR_PASSWORD}`);
+async function getSeedrCredentials(env) {
+  try {
+    const raw = await env.LICENSES.get("config:seedr");
+    if (raw) {
+      const cfg = safeJsonParse(raw, null);
+      if (cfg && cfg.email && cfg.password) {
+        return { email: String(cfg.email).trim(), password: String(cfg.password), source: "custom", updatedAt: cfg.updatedAt || null };
+      }
+    }
+  } catch {}
+  if (env.SEEDR_EMAIL && env.SEEDR_PASSWORD) {
+    return { email: String(env.SEEDR_EMAIL).trim(), password: String(env.SEEDR_PASSWORD), source: "default", updatedAt: null };
+  }
+  return null;
+}
+
+async function getSeedrAuthHeader(env, overrideCreds = null) {
+  const creds = overrideCreds || (await getSeedrCredentials(env));
+  if (!creds || !creds.email || !creds.password) return null;
+  return "Basic " + btoa(`${creds.email}:${creds.password}`);
+}
+
+async function fetchSeedrAccountInfo(env, overrideCreds = null) {
+  const creds = overrideCreds || (await getSeedrCredentials(env));
+  if (!creds) return { ok: false, linked: false, error: "No Seedr account configured." };
+  const auth = await getSeedrAuthHeader(env, creds);
+  // 1) Try Seedr REST API /api/folder (returns exact space_used, space_max, folders, files)
+  try {
+    const r = await fetch("https://www.seedr.cc/api/folder", {
+      headers: { Authorization: auth, Accept: "application/json", "User-Agent": "TinyTiny-Worker/1.0" },
+    });
+    if (r.status === 401 || r.status === 403) {
+      return { ok: false, linked: true, email: creds.email, source: creds.source, error: "Invalid Seedr email or password (HTTP " + r.status + ")." };
+    }
+    if (r.ok) {
+      const data = await r.json().catch(() => null);
+      if (data && (typeof data.space_max === "number" || typeof data.space_used === "number")) {
+        const spaceMax = Number(data.space_max || 0);
+        const spaceUsed = Number(data.space_used || 0);
+        const folders = Array.isArray(data.folders) ? data.folders : [];
+        const files = Array.isArray(data.files) ? data.files : [];
+        return {
+          ok: true,
+          linked: true,
+          email: creds.email,
+          source: creds.source,
+          updatedAt: creds.updatedAt || null,
+          spaceUsed,
+          spaceMax,
+          spaceFree: Math.max(0, spaceMax - spaceUsed),
+          folderCount: folders.length,
+          fileCount: files.length,
+          folders: folders.slice(0, 12).map((f) => ({ id: f.id, name: f.name, size: Number(f.size || 0) })),
+        };
+      }
+    }
+  } catch {}
+
+  // 2) Fallback: WebDAV PROPFIND quota check on dav.seedr.cc
+  try {
+    const r = await fetch(`${SEEDR_DAV_BASE}/`, {
+      method: "PROPFIND",
+      headers: {
+        Authorization: auth,
+        Depth: "0",
+        "Content-Type": "application/xml",
+      },
+      body: `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:quota-used-bytes/><d:quota-available-bytes/></d:prop></d:propfind>`,
+    });
+    if (r.status === 401 || r.status === 403) {
+      return { ok: false, linked: true, email: creds.email, source: creds.source, error: "Invalid Seedr email or password." };
+    }
+    if (r.status >= 200 && r.status < 300) {
+      const xml = await r.text();
+      const usedM = xml.match(/quota-used-bytes[^>]*>(\d+)</i);
+      const availM = xml.match(/quota-available-bytes[^>]*>(\d+)</i);
+      const spaceUsed = usedM ? Number(usedM[1]) : 0;
+      const spaceFree = availM ? Number(availM[1]) : 0;
+      return {
+        ok: true,
+        linked: true,
+        email: creds.email,
+        source: creds.source,
+        updatedAt: creds.updatedAt || null,
+        spaceUsed,
+        spaceMax: spaceUsed + spaceFree,
+        spaceFree,
+        folderCount: 0,
+        fileCount: 0,
+        folders: [],
+      };
+    }
+    return { ok: false, linked: true, email: creds.email, source: creds.source, error: `Seedr returned HTTP ${r.status}` };
+  } catch (err) {
+    return { ok: false, linked: true, email: creds.email, source: creds.source, error: String(err?.message || "Seedr unreachable") };
+  }
 }
 
 async function seedrUploadEncryptedBlob(env, id, buf) {
-  const auth = seedrAuthHeader(env);
+  const auth = await getSeedrAuthHeader(env);
   if (!auth) return null;
 
   const dirUrl = `${SEEDR_DAV_BASE}/${SEEDR_DAV_DIR}/`;
@@ -2043,7 +2136,7 @@ async function seedrUploadEncryptedBlob(env, id, buf) {
 }
 
 async function seedrFetchEncryptedBlob(env, relPath) {
-  const auth = seedrAuthHeader(env);
+  const auth = await getSeedrAuthHeader(env);
   if (!auth || !relPath) return null;
   const resp = await fetch(`${SEEDR_DAV_BASE}/${relPath}`, {
     method: "GET",
@@ -3624,7 +3717,7 @@ export default {
           });
         }
       } else {
-        const auth = seedrAuthHeader(env);
+        const auth = await getSeedrAuthHeader(env);
         if (!auth) return new Response("Seedr credentials not configured", { status: 500 });
 
         const encodedPath = meta.davPath
@@ -3900,6 +3993,45 @@ export default {
         if (!id) return json({ ok: false, error: "Missing id" }, 400);
         await deleteWatchitEntry(env, id);
         return json({ ok: true, id });
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/dashboard/seedr") {
+        return json(await fetchSeedrAccountInfo(env));
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/seedr") {
+        const body = await request.json().catch(() => ({}));
+        const email = String(body.email || "").trim();
+        const password = String(body.password || "");
+        if (!email || !password) {
+          return json({ ok: false, error: "Both Seedr email and password are required." }, 400);
+        }
+        const check = await fetchSeedrAccountInfo(env, { email, password, source: "custom" });
+        if (!check.ok) {
+          return json({ ok: false, error: check.error || "Could not verify Seedr credentials." }, 400);
+        }
+        await env.LICENSES.put(
+          "config:seedr",
+          JSON.stringify({ email, password, updatedAt: nowSec() })
+        );
+        return json({ ...check, updatedAt: nowSec() });
+      }
+
+      if (request.method === "DELETE" && path === "/v1/admin/dashboard/seedr") {
+        await env.LICENSES.delete("config:seedr").catch(() => null);
+        const info = await fetchSeedrAccountInfo(env);
+        return json({ ok: true, seedr: info });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/seedr/purge-drops") {
+        const auth = await getSeedrAuthHeader(env);
+        if (!auth) return json({ ok: false, error: "No Seedr account configured." }, 400);
+        const delResp = await fetch(`${SEEDR_DAV_BASE}/${SEEDR_DAV_DIR}/`, {
+          method: "DELETE",
+          headers: { Authorization: auth },
+        }).catch(() => null);
+        const info = await fetchSeedrAccountInfo(env);
+        return json({ ok: true, status: delResp?.status || 0, seedr: info });
       }
 
       if (request.method === "POST" && path === "/v1/admin/dashboard/clear-errors") {
@@ -4331,7 +4463,7 @@ async function seedrListWatchitVideos(auth) {
 }
 
 async function syncWatchitFolder(env, baseUrl, notifyEvenIfEmpty = false) {
-  const auth = seedrAuthHeader(env);
+  const auth = await getSeedrAuthHeader(env);
   if (!auth) return { ok: false, error: "Missing SEEDR_EMAIL / SEEDR_PASSWORD", total: 0, sent: 0 };
 
   await seedrEnsureWatchitFolder(auth);
@@ -5157,6 +5289,7 @@ function renderAdminDashboardHTML() {
         <a href="#overview" class="active">Overview</a>
         <a href="#licenses">Licenses</a>
         <a href="#watchit">Watchit</a>
+        <a href="#seedr">Seedr</a>
         <a href="#diagnostics">Diagnostics</a>
       </nav>
 
@@ -5165,10 +5298,10 @@ function renderAdminDashboardHTML() {
           <i class="dot" id="navDot"></i>
           <span id="navStatusText">Connecting</span>
         </div>
-        <button class="btn btn-ghost btn-icon hidden" id="refreshBtn" onclick="loadOverview(true)" title="Refresh" aria-label="Refresh">
+        <button type="button" class="btn btn-ghost btn-icon hidden" id="refreshBtn" title="Refresh" aria-label="Refresh">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
         </button>
-        <button class="btn btn-ghost btn-sm hidden" id="logoutBtn" onclick="logout()">Sign Out</button>
+        <button type="button" class="btn btn-ghost btn-sm hidden" id="logoutBtn">Sign Out</button>
       </div>
     </div>
   </header>
@@ -5177,12 +5310,12 @@ function renderAdminDashboardHTML() {
   <section id="loginBox" class="auth-wrap">
     <div class="auth-eyebrow">TinyTiny Infrastructure</div>
     <h1 class="auth-title">Command, refined.</h1>
-    <p class="auth-sub">Authenticate with your Admin License Key to manage devices, keys, Watchit media pipelines, and live VPS telemetry.</p>
-    <form class="auth-form" onsubmit="event.preventDefault(); login();">
+    <p class="auth-sub">Authenticate with your Admin License Key to manage devices, keys, Watchit media pipelines, Seedr storage, and live VPS telemetry.</p>
+    <form class="auth-form" id="loginForm">
       <div class="auth-input-group">
         <input id="keyInput" class="field field-mono" type="password" autocomplete="off" spellcheck="false" placeholder="TT-XXXX-XXXX-XXXX" aria-label="Admin License Key">
         <div class="auth-input-tools">
-          <button type="button" class="btn btn-ghost btn-sm" onclick="pasteKey()" title="Paste">Paste</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="pasteBtn" title="Paste">Paste</button>
         </div>
       </div>
       <button type="submit" class="btn btn-primary auth-submit" id="loginBtn">Continue</button>
@@ -5220,21 +5353,23 @@ function renderAdminDashboardHTML() {
           <div class="composer-label">Issue New Key</div>
           <div class="composer-row">
             <div class="segmented" id="durSeg" role="group" aria-label="Duration">
-              <button type="button" class="seg-btn" data-val="24h" onclick="setDur('24h')">24h</button>
-              <button type="button" class="seg-btn" data-val="7d" onclick="setDur('7d')">7d</button>
-              <button type="button" class="seg-btn active" data-val="30d" onclick="setDur('30d')">30d</button>
-              <button type="button" class="seg-btn" data-val="lifetime" onclick="setDur('lifetime')">Lifetime</button>
+              <button type="button" class="seg-btn" data-dur="24h">24h</button>
+              <button type="button" class="seg-btn" data-dur="7d">7d</button>
+              <button type="button" class="seg-btn active" data-dur="30d">30d</button>
+              <button type="button" class="seg-btn" data-dur="lifetime">Lifetime</button>
             </div>
-            <label class="stepper" title="Maximum bound devices">
+            <div class="stepper" title="Maximum bound devices">
               <span>Devices</span>
+              <button type="button" class="btn btn-ghost btn-icon" id="devMinus" style="width:24px;height:24px;border-radius:6px" aria-label="Decrease devices">-</button>
               <input id="genMax" type="number" min="1" max="10" value="1">
-            </label>
+              <button type="button" class="btn btn-ghost btn-icon" id="devPlus" style="width:24px;height:24px;border-radius:6px" aria-label="Increase devices">+</button>
+            </div>
             <input id="genNote" class="field" placeholder="Note or recipient (optional)" style="flex:1;min-width:180px">
             <label class="switch-wrap">
               <input type="checkbox" id="genAdmin">
               <span>Admin Role</span>
             </label>
-            <button type="button" class="btn btn-primary" id="genBtn" onclick="genKey()">Generate Key</button>
+            <button type="button" class="btn btn-primary" id="genBtn">Generate Key</button>
           </div>
           <div id="genOut" class="hidden"></div>
         </div>
@@ -5242,13 +5377,13 @@ function renderAdminDashboardHTML() {
         <div class="toolbar">
           <div class="search-wrap">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
-            <input id="keySearch" class="field" placeholder="Search keys, notes, or devices..." oninput="renderKeys()">
+            <input id="keySearch" class="field" placeholder="Search keys, notes, or devices...">
           </div>
           <div class="segmented" id="keyFilterSeg" role="group" aria-label="Filter keys">
-            <button type="button" class="seg-btn active" data-val="all" onclick="setKeyFilter('all')">All</button>
-            <button type="button" class="seg-btn" data-val="active" onclick="setKeyFilter('active')">Active</button>
-            <button type="button" class="seg-btn" data-val="admin" onclick="setKeyFilter('admin')">Admin</button>
-            <button type="button" class="seg-btn" data-val="revoked" onclick="setKeyFilter('revoked')">Revoked</button>
+            <button type="button" class="seg-btn active" data-filter="all">All</button>
+            <button type="button" class="seg-btn" data-filter="active">Active</button>
+            <button type="button" class="seg-btn" data-filter="admin">Admin</button>
+            <button type="button" class="seg-btn" data-filter="revoked">Revoked</button>
           </div>
         </div>
 
@@ -5273,7 +5408,7 @@ function renderAdminDashboardHTML() {
           <div class="composer-row">
             <input id="wiUrl" class="field" placeholder="https://... (Pornhub, Eporner, Rule34Video, Reddit, X, or direct MP4)" style="flex:2;min-width:240px">
             <input id="wiTitle" class="field" placeholder="Custom title (optional)" style="flex:1;min-width:160px">
-            <button type="button" class="btn btn-accent" id="wiBtn" onclick="createWatchit()">Create Link</button>
+            <button type="button" class="btn btn-accent" id="wiBtn">Create Link</button>
           </div>
           <div id="wiOut" class="hidden"></div>
         </div>
@@ -5284,15 +5419,46 @@ function renderAdminDashboardHTML() {
       </div>
     </section>
 
+    <!-- Seedr Storage & Account Management Section -->
+    <section id="seedr" class="band band-alt">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Seedr Storage</h2>
+            <p class="section-desc">Monitor remaining Seedr cloud quota, purge temporary encrypted drops, or switch the linked Seedr account.</p>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="seedrRefreshBtn">Refresh Space</button>
+            <button type="button" class="btn btn-danger btn-sm" id="seedrPurgeBtn">Purge tt_drops</button>
+          </div>
+        </div>
+
+        <div class="telemetry-strip" id="seedrStatsGrid" style="margin-bottom:28px">
+          <div class="metric"><div class="metric-label">Seedr Account</div><div class="metric-value">Loading...</div><div class="metric-sub">Checking storage quota</div></div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-label">Change Linked Seedr Account</div>
+          <div class="composer-row">
+            <input id="seedrEmail" class="field" type="email" autocomplete="off" placeholder="Seedr account email" style="flex:1;min-width:200px">
+            <input id="seedrPass" class="field" type="password" autocomplete="new-password" placeholder="Seedr account password" style="flex:1;min-width:180px">
+            <button type="button" class="btn btn-primary" id="seedrSaveBtn">Verify &amp; Link Account</button>
+            <button type="button" class="btn btn-ghost" id="seedrResetBtn" title="Revert to Worker default environment secret">Reset Default</button>
+          </div>
+          <div id="seedrOut" class="hidden"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- Diagnostics Section -->
-    <section id="diagnostics" class="band band-alt">
+    <section id="diagnostics" class="band">
       <div class="container reveal">
         <div class="section-head">
           <div>
             <h2 class="section-title">Diagnostics</h2>
             <p class="section-desc">Recent client telemetry errors reported by iOS and Android builds.</p>
           </div>
-          <button type="button" class="btn btn-ghost btn-sm" onclick="clearErrors()">Clear Log</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="clearErrBtn">Clear Log</button>
         </div>
         <div id="errBox"></div>
       </div>
@@ -5419,6 +5585,7 @@ async function login() {
   sessionStorage.setItem(SKEY, k);
   try {
     await loadOverview(false);
+    loadSeedr(false);
   } catch (e) {
     sessionStorage.removeItem(SKEY);
     errEl.textContent = e.message;
@@ -5612,13 +5779,156 @@ function renderErrors(errors) {
     box.innerHTML = '<div class="empty-state">All systems nominal. No recent errors recorded.</div>';
     return;
   }
-  box.innerHTML = '<div class="log-list">' + errors.map((e) =>
-    '<div class="log-item"><span class="log-src">' + esc(e.source || "client") + '</span><span class="log-msg">' + esc(e.message || JSON.stringify(e)) + '</span></div>'
-  ).join("") + '</div>';
+  box.innerHTML = '<div class="log-list">' + errors.map((e) => {
+    const src = esc(e.source || "client");
+    const detail = esc(e.detail || e.message || (typeof e === "string" ? e : JSON.stringify(e)));
+    const metaParts = [];
+    if (e.model) metaParts.push(esc(e.model));
+    if (e.ios) metaParts.push(esc(String(e.ios).toLowerCase().startsWith("android") ? e.ios : ("iOS " + e.ios)));
+    if (e.app) metaParts.push("v" + esc(e.app));
+    if (e.at) metaParts.push(fmtAgo(e.at));
+    const metaHtml = metaParts.length ? '<span class="muted" style="font-size:12px;margin-left:auto;white-space:nowrap">' + metaParts.join(" · ") + '</span>' : '';
+    return '<div class="log-item" style="flex-wrap:wrap"><span class="log-src" style="color:var(--text-1);font-weight:600">' + src + '</span><span class="log-msg">' + detail + '</span>' + metaHtml + '</div>';
+  }).join("") + '</div>';
+}
+
+function fmtBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + " MB";
+  return Math.round(b / 1024) + " KB";
+}
+
+function renderSeedr(s) {
+  const grid = document.getElementById("seedrStatsGrid");
+  if (!grid) return;
+  if (!s || !s.linked) {
+    grid.innerHTML = '<div class="metric"><div class="metric-label">Seedr Account</div><div class="metric-value">Not Linked</div><div class="metric-sub">Enter your Seedr email and password below to connect.</div></div>';
+    return;
+  }
+  if (!s.ok) {
+    grid.innerHTML = '<div class="metric"><div class="metric-label">Seedr Account</div><div class="metric-value" style="color:var(--danger)">Auth Error</div><div class="metric-sub">' + esc(s.email || "") + ' · ' + esc(s.error || "Check credentials") + '</div></div>';
+    return;
+  }
+  const pct = s.spaceMax > 0 ? Math.min(100, Math.round((s.spaceUsed / s.spaceMax) * 100)) : 0;
+  const srcLabel = s.source === "custom" ? "Custom Linked" : "Default Secret";
+  grid.innerHTML = [
+    {
+      label: "Linked Account",
+      value: esc(s.email),
+      sub: srcLabel + (s.updatedAt ? (" · updated " + fmtAgo(s.updatedAt)) : ""),
+      pct: 100,
+      cls: "ok"
+    },
+    {
+      label: "Space Available",
+      value: fmtBytes(s.spaceFree),
+      sub: fmtBytes(s.spaceUsed) + " used of " + fmtBytes(s.spaceMax) + " (" + pct + "%)",
+      pct: pct,
+      cls: pct > 85 ? "accent" : "ok"
+    },
+    {
+      label: "Root Contents",
+      value: (s.folderCount || 0) + " folders",
+      sub: (s.fileCount || 0) + " root files",
+      pct: Math.min(100, ((s.folderCount || 0) + (s.fileCount || 0)) * 10),
+      cls: ""
+    }
+  ].map((m) =>
+    '<div class="metric">' +
+      '<div class="metric-label">' + m.label + '</div>' +
+      '<div class="metric-value" style="font-size:clamp(1.2rem,2vw,1.65rem);word-break:break-all">' + m.value + '</div>' +
+      '<div class="metric-sub">' + m.sub + '</div>' +
+      '<div class="meter"><div class="meter-fill ' + m.cls + '" style="width:' + m.pct + '%"></div></div>' +
+    '</div>'
+  ).join("");
+}
+
+async function loadSeedr(isManual) {
+  const btn = document.getElementById("seedrRefreshBtn");
+  if (isManual && btn) { btn.disabled = true; btn.textContent = "Checking..."; }
+  try {
+    const s = await api("/v1/admin/dashboard/seedr");
+    renderSeedr(s);
+    if (isManual) showToast("Seedr storage updated");
+  } catch (e) {
+    renderSeedr({ linked: true, ok: false, error: e.message });
+    if (isManual) showToast(e.message);
+  } finally {
+    if (isManual && btn) { btn.disabled = false; btn.textContent = "Refresh Space"; }
+  }
+}
+
+async function saveSeedrAccount() {
+  const email = (document.getElementById("seedrEmail").value || "").trim();
+  const password = document.getElementById("seedrPass").value || "";
+  const out = document.getElementById("seedrOut");
+  const btn = document.getElementById("seedrSaveBtn");
+  if (!email || !password) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">Enter both Seedr email and password.</span>';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "Verifying...";
+  out.className = "hidden";
+  try {
+    const s = await api("/v1/admin/dashboard/seedr", {
+      method: "POST",
+      body: JSON.stringify({ email, password })
+    });
+    document.getElementById("seedrEmail").value = "";
+    document.getElementById("seedrPass").value = "";
+    renderSeedr(s);
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--ok)">Linked ' + esc(s.email) + ' (' + fmtBytes(s.spaceFree) + ' free of ' + fmtBytes(s.spaceMax) + ')</span>';
+    showToast("Seedr account linked");
+  } catch (e) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Verify & Link Account";
+  }
+}
+
+async function resetSeedrAccount() {
+  const btn = document.getElementById("seedrResetBtn");
+  btn.disabled = true;
+  btn.textContent = "Resetting...";
+  try {
+    const d = await api("/v1/admin/dashboard/seedr", { method: "DELETE" });
+    renderSeedr(d.seedr);
+    showToast("Reverted to default Seedr secret");
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Reset Default";
+  }
+}
+
+async function purgeSeedrDrops(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Purging...";
+  try {
+    const d = await api("/v1/admin/dashboard/seedr/purge-drops", { method: "POST", body: "{}" });
+    if (d.seedr) renderSeedr(d.seedr);
+    showToast("Cleared tt_drops folder on Seedr");
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+    btn.dataset.armed = "";
+  }
 }
 
 async function genKey() {
   const btn = document.getElementById("genBtn");
+  const out = document.getElementById("genOut");
   btn.disabled = true;
   btn.textContent = "Generating...";
   try {
@@ -5626,19 +5936,20 @@ async function genKey() {
       method: "POST",
       body: JSON.stringify({
         duration: selectedDur,
-        maxDevices: Number(document.getElementById("genMax").value) || 1,
+        maxDevices: Math.min(10, Math.max(1, Number(document.getElementById("genMax").value) || 1)),
         note: document.getElementById("genNote").value.trim(),
         admin: document.getElementById("genAdmin").checked
       })
     });
-    const out = document.getElementById("genOut");
     const safeKey = esc(d.key.key);
     out.className = "result-banner";
     out.innerHTML = '<div><span style="color:var(--text-2);margin-right:10px">Issued</span><span class="key-code">' + safeKey + '</span></div><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeKey + '" data-copy-label="Key copied">Copy Key</button>';
     document.getElementById("genNote").value = "";
     showToast("License key generated");
-    loadOverview(false);
+    await loadOverview(false);
   } catch (e) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
     showToast(e.message);
   } finally {
     btn.disabled = false;
@@ -5661,9 +5972,13 @@ async function keyAct(key, action, btn) {
 
 async function createWatchit() {
   const urlVal = document.getElementById("wiUrl").value.trim();
-  if (!urlVal) { showToast("Paste a video URL first"); return; }
-  const btn = document.getElementById("wiBtn");
   const out = document.getElementById("wiOut");
+  if (!urlVal) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">Paste a video URL first.</span>';
+    return;
+  }
+  const btn = document.getElementById("wiBtn");
   btn.disabled = true;
   btn.textContent = "Ingesting on VPS...";
   out.className = "hidden";
@@ -5687,6 +6002,7 @@ async function createWatchit() {
   } catch (e) {
     out.className = "result-banner";
     out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
+    showToast(e.message);
   } finally {
     btn.disabled = false;
     btn.textContent = "Create Link";
@@ -5707,19 +6023,67 @@ async function delWatchit(id, btn) {
 }
 
 async function clearErrors() {
+  const btn = document.getElementById("clearErrBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "Clearing..."; }
   try {
     await api("/v1/admin/dashboard/clear-errors", { method: "POST", body: "{}" });
     showToast("Diagnostics cleared");
-    loadOverview(false);
+    await loadOverview(false);
   } catch (e) {
     showToast(e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Clear Log"; }
   }
 }
 
-// Unified Event Delegation for all dynamic buttons (zero inline onclick escaping issues)
+// Wire static controls via addEventListener (zero inline onclick)
+document.getElementById("loginForm").addEventListener("submit", (e) => { e.preventDefault(); login(); });
+document.getElementById("pasteBtn").addEventListener("click", () => pasteKey());
+document.getElementById("refreshBtn").addEventListener("click", () => { loadOverview(true); loadSeedr(false); });
+document.getElementById("logoutBtn").addEventListener("click", () => logout());
+document.getElementById("genBtn").addEventListener("click", () => genKey());
+document.getElementById("wiBtn").addEventListener("click", () => createWatchit());
+document.getElementById("clearErrBtn").addEventListener("click", () => clearErrors());
+document.getElementById("keySearch").addEventListener("input", () => renderKeys());
+document.getElementById("seedrRefreshBtn").addEventListener("click", () => loadSeedr(true));
+document.getElementById("seedrSaveBtn").addEventListener("click", () => saveSeedrAccount());
+document.getElementById("seedrResetBtn").addEventListener("click", () => resetSeedrAccount());
+document.getElementById("seedrPurgeBtn").addEventListener("click", (e) => {
+  const btn = e.currentTarget;
+  if (btn.dataset.armed !== "1") {
+    btn.dataset.armed = "1";
+    btn.textContent = "Confirm Purge?";
+    setTimeout(() => { if (btn.dataset.armed === "1" && !btn.disabled) { btn.dataset.armed = ""; btn.textContent = "Purge tt_drops"; } }, 4000);
+    return;
+  }
+  purgeSeedrDrops(btn);
+});
+document.getElementById("devMinus").addEventListener("click", () => {
+  const inp = document.getElementById("genMax");
+  inp.value = String(Math.max(1, (Number(inp.value) || 1) - 1));
+});
+document.getElementById("devPlus").addEventListener("click", () => {
+  const inp = document.getElementById("genMax");
+  inp.value = String(Math.min(10, (Number(inp.value) || 1) + 1));
+});
+
+// Unified Event Delegation for segmented controls & all dynamic table buttons
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn || btn.disabled) return;
+
+  if (btn.dataset.dur) {
+    selectedDur = btn.dataset.dur;
+    document.querySelectorAll("#durSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.dur === selectedDur));
+    return;
+  }
+
+  if (btn.dataset.filter) {
+    keyFilter = btn.dataset.filter;
+    document.querySelectorAll("#keyFilterSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.filter === keyFilter));
+    renderKeys();
+    return;
+  }
 
   if (btn.dataset.copy !== undefined) {
     copyText(btn.dataset.copy, btn.dataset.copyLabel || "Copied");
@@ -5766,10 +6130,12 @@ document.addEventListener("click", (e) => {
 });
 const noteEl = document.getElementById("genNote");
 if (noteEl) noteEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); genKey(); } });
+const spEl = document.getElementById("seedrPass");
+if (spEl) spEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveSeedrAccount(); } });
 
 // Track active nav section on scroll
 window.addEventListener("scroll", () => {
-  const sections = ["overview", "licenses", "watchit", "diagnostics"];
+  const sections = ["overview", "licenses", "watchit", "seedr", "diagnostics"];
   let current = "overview";
   for (const id of sections) {
     const el = document.getElementById(id);
@@ -5781,7 +6147,7 @@ window.addEventListener("scroll", () => {
 }, { passive: true });
 
 if (adminKey()) {
-  loadOverview(false).catch(() => logout());
+  loadOverview(false).then(() => loadSeedr(false)).catch(() => logout());
 }
 </script>
 </body>
