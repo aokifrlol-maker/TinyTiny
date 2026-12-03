@@ -4,6 +4,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import express from "express";
 import Redis from "ioredis";
@@ -17,7 +19,7 @@ const RAM_DIR = process.env.RAM_DIR || "/mnt/tt-ram";
 const WATCHIT_DIR = process.env.WATCHIT_DIR || "/var/lib/tinytiny/watchit";
 const WATCHIT_MAX_BYTES = Number(process.env.WATCHIT_MAX_BYTES || 35 * 1024 * 1024 * 1024); // 35 GB
 const RAM_CACHE_MAX_BYTES = Number(process.env.RAM_CACHE_MAX_BYTES || 750 * 1024 * 1024); // 750 MB
-const DEFAULT_WATCHIT_TTL = 7 * 86400; // 7 days
+const DEFAULT_WATCHIT_TTL = 7 * 86400;
 
 const redis = new Redis(process.env.REDIS_URL || "redis://127.0.0.1:6379", {
   maxRetriesPerRequest: 2,
@@ -27,9 +29,8 @@ redis.on("error", () => {});
 
 const app = express();
 app.disable("x-powered-by");
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "4mb" }));
 
-// Constant-time secret verification
 function constantTimeEq(a, b) {
   const ab = Buffer.from(String(a || ""));
   const bb = Buffer.from(String(b || ""));
@@ -46,7 +47,6 @@ function requireSecret(req, res, next) {
   next();
 }
 
-// SSRF guard — only allow public http(s) hosts
 function isSafePublicUrl(raw) {
   try {
     const u = new URL(String(raw || "").trim());
@@ -63,7 +63,8 @@ function isSafePublicUrl(raw) {
 
 function inferReferer(rawUrl) {
   try {
-    const h = new URL(rawUrl).hostname.toLowerCase();
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
     if (h.includes("rule34video")) return "https://rule34video.com/";
     if (h.includes("rule34")) return "https://rule34.xxx/";
     if (h.includes("yande.re")) return "https://yande.re/";
@@ -72,7 +73,12 @@ function inferReferer(rawUrl) {
     if (h.includes("redgifs")) return "https://www.redgifs.com/";
     if (h.includes("eporner")) return "https://www.eporner.com/";
     if (h.includes("pornhub") || h.includes("phncdn")) return "https://www.pornhub.com/";
-    return "";
+    if (h.includes("brazzers")) return "https://www.brazzers.com/";
+    if (h.includes("bangbros")) return "https://www.bangbros.com/";
+    if (h.includes("xvideos")) return "https://www.xvideos.com/";
+    if (h.includes("xhamster")) return "https://xhamster.com/";
+    if (h.includes("spankbang")) return "https://spankbang.com/";
+    return `${u.protocol}//${u.host}/`;
   } catch {
     return "";
   }
@@ -92,15 +98,139 @@ function sanitizeFilename(raw) {
   return clean ? (clean.toLowerCase().endsWith(".mp4") ? clean : `${clean}.mp4`) : "video.mp4";
 }
 
-// Health (public minimal status only — no secrets/info leaked)
+// ============================================================================
+// AES-256-CTR Streaming Encryption & Seekable Range Decryption
+// ============================================================================
+
+function computeCtrCounter(ivBuf, blockIndex) {
+  let ctr = BigInt("0x" + ivBuf.toString("hex"));
+  ctr = (ctr + BigInt(blockIndex)) & ((1n << 128n) - 1n);
+  return Buffer.from(ctr.toString(16).padStart(32, "0"), "hex");
+}
+
+function createCtrDecryptTransform(keyHex, ivHex, byteOffset = 0) {
+  const key = Buffer.from(keyHex, "hex");
+  const iv = Buffer.from(ivHex, "hex");
+  const blockIndex = Math.floor(byteOffset / 16);
+  let skip = byteOffset % 16;
+  const counter = computeCtrCounter(iv, blockIndex);
+  const cipher = crypto.createDecipheriv("aes-256-ctr", key, counter);
+  if (skip > 0) {
+    cipher.update(Buffer.alloc(skip));
+  }
+  return new Transform({
+    transform(chunk, _enc, cb) {
+      try {
+        cb(null, cipher.update(chunk));
+      } catch (e) {
+        cb(e);
+      }
+    },
+    flush(cb) {
+      try {
+        const tail = cipher.final();
+        if (tail && tail.length) this.push(tail);
+        cb();
+      } catch (e) {
+        cb(e);
+      }
+    },
+  });
+}
+
+async function encryptFileAesCtr(srcPath, dstPath) {
+  const key = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(16);
+  const cipher = crypto.createCipheriv("aes-256-ctr", key, iv);
+  await pipeline(fs.createReadStream(srcPath), cipher, fs.createWriteStream(dstPath));
+  return { encKey: key.toString("hex"), encIv: iv.toString("hex") };
+}
+
+// Health (minimal public info)
 app.get("/health", (_req, res) => {
   res.json({ ok: true, service: "tinytiny-vps" });
 });
 
-// All operational endpoints require X-VPS-Secret from Cloudflare Worker
 app.use("/vps", requireSecret);
 
-// 1. System Stats for Admin Dashboard
+// 1. System Stats
+async function listWatchitMeta() {
+  const out = [];
+  const entries = await fsp.readdir(WATCHIT_DIR).catch(() => []);
+  const now = Math.floor(Date.now() / 1000);
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    try {
+      const raw = await fsp.readFile(path.join(WATCHIT_DIR, name), "utf8");
+      const meta = JSON.parse(raw);
+      if (meta.expiresAt && meta.expiresAt <= now) continue;
+      out.push(meta);
+    } catch {}
+  }
+  return out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+}
+
+async function pruneWatchitStorage() {
+  try {
+    const entries = await fsp.readdir(WATCHIT_DIR).catch(() => []);
+    const now = Math.floor(Date.now() / 1000);
+    const live = [];
+    for (const name of entries) {
+      if (!name.endsWith(".json")) continue;
+      const metaPath = path.join(WATCHIT_DIR, name);
+      try {
+        const meta = JSON.parse(await fsp.readFile(metaPath, "utf8"));
+        const dataPath = path.join(WATCHIT_DIR, `${meta.id}.${meta.encrypted ? "ttenc" : "mp4"}`);
+        if (meta.expiresAt && meta.expiresAt <= now) {
+          await fsp.unlink(dataPath).catch(() => {});
+          await fsp.unlink(path.join(WATCHIT_DIR, `${meta.id}.mp4`)).catch(() => {});
+          await fsp.unlink(path.join(WATCHIT_DIR, `${meta.id}.ttenc`)).catch(() => {});
+          await fsp.unlink(metaPath).catch(() => {});
+        } else {
+          live.push({ meta, metaPath, dataPath });
+        }
+      } catch {}
+    }
+    live.sort((a, b) => (a.meta.createdAt || 0) - (b.meta.createdAt || 0));
+    let total = live.reduce((acc, x) => acc + (x.meta.sizeBytes || 0), 0);
+    while (total > WATCHIT_MAX_BYTES && live.length > 0) {
+      const victim = live.shift();
+      total -= victim.meta.sizeBytes || 0;
+      await fsp.unlink(victim.dataPath).catch(() => {});
+      await fsp.unlink(victim.metaPath).catch(() => {});
+    }
+  } catch {}
+}
+
+async function pruneRamCache() {
+  try {
+    const entries = await fsp.readdir(RAM_DIR).catch(() => []);
+    const files = [];
+    let total = 0;
+    for (const name of entries) {
+      if (!name.startsWith("webm_") && !name.startsWith("hls_")) continue;
+      const full = path.join(RAM_DIR, name);
+      const st = await fsp.stat(full).catch(() => null);
+      if (st && st.isFile()) {
+        files.push({ full, size: st.size, mtime: st.mtimeMs });
+        total += st.size;
+      }
+    }
+    if (total <= RAM_CACHE_MAX_BYTES) return;
+    files.sort((a, b) => a.mtime - b.mtime);
+    while (total > RAM_CACHE_MAX_BYTES * 0.7 && files.length > 0) {
+      const f = files.shift();
+      total -= f.size;
+      await fsp.unlink(f.full).catch(() => {});
+    }
+  } catch {}
+}
+
+setInterval(() => {
+  pruneWatchitStorage();
+  pruneRamCache();
+}, 10 * 60 * 1000);
+
 app.get("/vps/stats", async (_req, res) => {
   try {
     const watchitFiles = await listWatchitMeta();
@@ -138,119 +268,222 @@ app.get("/vps/stats", async (_req, res) => {
   }
 });
 
-// 2. Server-Side Watchit (yt-dlp + ffmpeg -> local NVMe, Range-streamed)
-async function listWatchitMeta() {
-  const out = [];
-  const entries = await fsp.readdir(WATCHIT_DIR).catch(() => []);
+// ============================================================================
+// 2. Watchit Ingestion Pipeline (yt-dlp + Generic HTML5 Extractor + Upload + AES-256-CTR -> Seedr)
+// ============================================================================
+
+const watchitJobs = new Map();
+
+function setJob(jobId, patch) {
+  const prev = watchitJobs.get(jobId) || { jobId, createdAt: Math.floor(Date.now() / 1000) };
+  const next = { ...prev, ...patch, updatedAt: Math.floor(Date.now() / 1000) };
+  watchitJobs.set(jobId, next);
+  if (watchitJobs.size > 100) {
+    const firstKey = watchitJobs.keys().next().value;
+    if (firstKey) watchitJobs.delete(firstKey);
+  }
+  return next;
+}
+
+async function extractGenericPageVideo(pageUrl, ref) {
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  };
+  if (ref) headers["Referer"] = ref;
+  const r = await fetch(pageUrl, { headers, redirect: "follow" });
+  if (!r.ok) throw new Error(`Page returned HTTP ${r.status}`);
+  const ctype = (r.headers.get("content-type") || "").toLowerCase();
+  if (ctype.includes("video") || ctype.includes("octet-stream")) {
+    return { mediaUrl: pageUrl, title: "" };
+  }
+  const html = await r.text();
+  const titleM = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) || html.match(/<title>([^<]+)<\/title>/i);
+  const title = titleM ? titleM[1].replace(/&amp;/g, "&").replace(/&#039;/g, "'").replace(/&quot;/g, '"').trim() : "";
+
+  const patterns = [
+    /<meta[^>]+property=["']og:video(?::url|:secure_url)?["'][^>]+content=["'](https?:\/\/[^"']+)["']/i,
+    /"contentUrl"\s*:\s*"(https?:\/\/[^"]+)"/i,
+    /<source[^>]+src=["'](https?:\/\/[^"']+\.(?:mp4|m3u8)[^"']*)["']/i,
+    /<video[^>]+src=["'](https?:\/\/[^"']+)["']/i,
+    /(https?:\\?\/\\?\/[^"'\s<>]+\.(?:mp4|m3u8)(?:\?[^"'\s<>]*)?)/i,
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m && m[1]) {
+      const candidate = m[1].replace(/\\\//g, "/").replace(/&amp;/g, "&");
+      if (isSafePublicUrl(candidate)) return { mediaUrl: candidate, title };
+    }
+  }
+  throw new Error("No direct video or supported stream found on page (login/DRM-protected sites require uploading the video file directly)");
+}
+
+async function finalizeAndEncryptWatchit({ id, rawMp4Path, extractedTitle, ttlSec, seedrAuth, onStage }) {
+  const tmpEnc = `${rawMp4Path}.ttenc`;
+  const outEnc = path.join(WATCHIT_DIR, `${id}.ttenc`);
+  const outMeta = path.join(WATCHIT_DIR, `${id}.json`);
+
+  // Ensure H.264/AAC MP4 + faststart if not already .mp4
+  let readyMp4 = rawMp4Path;
+  if (!rawMp4Path.toLowerCase().endsWith(".mp4")) {
+    if (onStage) onStage("Transcoding to MP4 (H.264/AAC)");
+    const fixedPath = `${rawMp4Path}_fixed.mp4`;
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y", "-i", rawMp4Path,
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+        "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+        "-c:a", "aac", "-b:a", "192k",
+        "-movflags", "+faststart",
+        fixedPath,
+      ],
+      { timeout: 360_000 }
+    );
+    await fsp.unlink(rawMp4Path).catch(() => {});
+    readyMp4 = fixedPath;
+  }
+
+  // Probe resolution & duration
+  let width = 0;
+  let height = 0;
+  let duration = 0;
+  try {
+    const { stdout: pOut } = await execFileAsync(
+      "ffprobe",
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", readyMp4],
+      { timeout: 12_000 }
+    );
+    const pInfo = JSON.parse(pOut);
+    const st0 = pInfo?.streams?.[0];
+    if (st0) {
+      width = Number(st0.width || 0);
+      height = Number(st0.height || 0);
+    }
+    if (pInfo?.format?.duration) duration = Math.round(Number(pInfo.format.duration || 0));
+  } catch {}
+
+  const st = await fsp.stat(readyMp4);
+  if (onStage) onStage("Encrypting (AES-256-CTR)");
+  const { encKey, encIv } = await encryptFileAesCtr(readyMp4, tmpEnc);
+  await fsp.unlink(readyMp4).catch(() => {});
+
   const now = Math.floor(Date.now() / 1000);
-  for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
+  const ttl = Math.min(Math.max(Number(ttlSec) || DEFAULT_WATCHIT_TTL, 3600), 30 * 86400);
+  const cleanFilename = sanitizeFilename(extractedTitle || id);
+
+  // PRIMARY: Upload encrypted .ttenc to Seedr (keys stay strictly in Cloudflare D1, NEVER in Seedr)
+  if (seedrAuth) {
     try {
-      const raw = await fsp.readFile(path.join(WATCHIT_DIR, name), "utf8");
-      const meta = JSON.parse(raw);
-      if (meta.expiresAt && meta.expiresAt <= now) continue;
-      out.push(meta);
+      if (onStage) onStage("Uploading encrypted .ttenc to Seedr");
+      const davFolder = "Watchit";
+      const davPath = `${davFolder}/${id}.ttenc`;
+      await fetch(`https://dav.seedr.cc/${davFolder}/`, {
+        method: "MKCOL",
+        headers: { Authorization: seedrAuth },
+      }).catch(() => null);
+
+      const encSt = await fsp.stat(tmpEnc);
+      const putResp = await fetch(`https://dav.seedr.cc/${davPath}`, {
+        method: "PUT",
+        headers: {
+          Authorization: seedrAuth,
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(encSt.size),
+        },
+        body: fs.createReadStream(tmpEnc),
+        duplex: "half",
+      });
+
+      let seedrOk = putResp.status >= 200 && putResp.status < 300;
+      if (!seedrOk) {
+        const probe = await fetch(`https://dav.seedr.cc/${davPath}`, {
+          method: "GET",
+          headers: { Authorization: seedrAuth, Range: "bytes=0-0" },
+        }).catch(() => null);
+        seedrOk = Boolean(probe && (probe.status === 200 || probe.status === 206));
+      }
+
+      if (seedrOk) {
+        await fsp.unlink(tmpEnc).catch(() => {});
+        return {
+          ok: true,
+          id,
+          title: extractedTitle || `Video ${id}`,
+          filename: cleanFilename,
+          sizeBytes: st.size,
+          width,
+          height,
+          duration,
+          createdAt: now,
+          expiresAt: now + ttl,
+          storage: "seedr_enc",
+          davPath,
+          encKey,
+          encIv,
+        };
+      }
     } catch {}
   }
-  return out.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-}
 
-async function pruneWatchitStorage() {
-  try {
-    const entries = await fsp.readdir(WATCHIT_DIR).catch(() => []);
-    const now = Math.floor(Date.now() / 1000);
-    const live = [];
-    for (const name of entries) {
-      if (!name.endsWith(".json")) continue;
-      const metaPath = path.join(WATCHIT_DIR, name);
-      try {
-        const meta = JSON.parse(await fsp.readFile(metaPath, "utf8"));
-        const mp4Path = path.join(WATCHIT_DIR, `${meta.id}.mp4`);
-        if (meta.expiresAt && meta.expiresAt <= now) {
-          await fsp.unlink(mp4Path).catch(() => {});
-          await fsp.unlink(metaPath).catch(() => {});
-        } else {
-          live.push({ meta, metaPath, mp4Path });
-        }
-      } catch {}
-    }
-    // Enforce storage cap (evict oldest first)
-    live.sort((a, b) => (a.meta.createdAt || 0) - (b.meta.createdAt || 0));
-    let total = live.reduce((acc, x) => acc + (x.meta.sizeBytes || 0), 0);
-    while (total > WATCHIT_MAX_BYTES && live.length > 0) {
-      const victim = live.shift();
-      total -= victim.meta.sizeBytes || 0;
-      await fsp.unlink(victim.mp4Path).catch(() => {});
-      await fsp.unlink(victim.metaPath).catch(() => {});
-    }
-  } catch {}
-}
-
-async function pruneRamCache() {
-  try {
-    const entries = await fsp.readdir(RAM_DIR).catch(() => []);
-    const files = [];
-    let total = 0;
-    for (const name of entries) {
-      if (!name.startsWith("webm_")) continue;
-      const full = path.join(RAM_DIR, name);
-      const st = await fsp.stat(full).catch(() => null);
-      if (st && st.isFile()) {
-        files.push({ full, size: st.size, mtime: st.mtimeMs });
-        total += st.size;
-      }
-    }
-    if (total <= RAM_CACHE_MAX_BYTES) return;
-    files.sort((a, b) => a.mtime - b.mtime);
-    while (total > RAM_CACHE_MAX_BYTES * 0.7 && files.length > 0) {
-      const f = files.shift();
-      total -= f.size;
-      await fsp.unlink(f.full).catch(() => {});
-    }
-  } catch {}
-}
-
-setInterval(() => {
+  // BACKUP: Store encrypted .ttenc on VPS NVMe (key/IV returned to Worker D1 only; not stored in VPS json!)
+  if (onStage) onStage("Saving encrypted .ttenc to VPS backup");
+  await fsp.copyFile(tmpEnc, outEnc);
+  await fsp.unlink(tmpEnc).catch(() => {});
+  const meta = {
+    id,
+    title: extractedTitle || `Video ${id}`,
+    filename: cleanFilename,
+    sizeBytes: st.size,
+    width,
+    height,
+    duration,
+    createdAt: now,
+    expiresAt: now + ttl,
+    storage: "vps_enc",
+    encrypted: true,
+  };
+  await fsp.writeFile(outMeta, JSON.stringify(meta));
   pruneWatchitStorage();
-  pruneRamCache();
-}, 10 * 60 * 1000);
+  return { ok: true, ...meta, encKey, encIv };
+}
 
-app.post("/vps/watchit/create", async (req, res) => {
-  const { id: rawId, url, title: rawTitle, referer: rawRef, ttlSec, quality } = req.body || {};
-  if (!isSafePublicUrl(url)) {
-    return res.status(400).json({ ok: false, error: "Invalid or unsafe URL" });
-  }
-  const id = sanitizeId(rawId);
+async function runUrlWatchitIngestion({ id, url, rawTitle, rawRef, ttlSec, quality, seedrAuth, onStage }) {
   const tmpPrefix = path.join(RAM_DIR, `wi_${id}_${Date.now()}`);
-  const outMp4 = path.join(WATCHIT_DIR, `${id}.mp4`);
-  const outMeta = path.join(WATCHIT_DIR, `${id}.json`);
   const ref = rawRef || inferReferer(url);
   const maxH = quality === "720p" ? 720 : quality === "1080p" ? 1080 : 2160;
 
   try {
-    const args = [
-      "--no-playlist",
-      "--no-warnings",
-      "--max-filesize", "1200M",
-      "--socket-timeout", "30",
-      "--retries", "3",
-      "--concurrent-fragments", "4",
-      "-S", `res:${maxH},vcodec:h264,acodec:aac,ext:mp4:m4a`,
-      "-f", `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
-      "--merge-output-format", "mp4",
-      "--remux-video", "mp4",
-      "--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
-      "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      "-o", `${tmpPrefix}.%(ext)s`,
-      "--print-json",
-    ];
-    if (ref) args.push("--add-header", `Referer:${ref}`);
-    args.push(url);
+    if (onStage) onStage("Extracting & downloading best quality");
+    const baseArgs = (target) => {
+      const a = [
+        "--no-playlist",
+        "--no-warnings",
+        "--geo-bypass",
+        "--no-check-certificate",
+        "--extractor-retries", "3",
+        "--max-filesize", "1200M",
+        "--socket-timeout", "30",
+        "--retries", "3",
+        "--concurrent-fragments", "4",
+        "-S", `res:${maxH},vcodec:h264,acodec:aac,ext:mp4:m4a`,
+        "-f", `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
+        "--merge-output-format", "mp4",
+        "--remux-video", "mp4",
+        "--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
+        "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "-o", `${tmpPrefix}.%(ext)s`,
+        "--print-json",
+      ];
+      if (ref) a.push("--add-header", `Referer:${ref}`);
+      a.push(target);
+      return a;
+    };
 
     let extractedTitle = rawTitle || "";
     try {
-      const { stdout } = await execFileAsync("yt-dlp", args, {
-        timeout: 300_000,
+      const { stdout } = await execFileAsync("yt-dlp", baseArgs(url), {
+        timeout: 360_000,
         maxBuffer: 12 * 1024 * 1024,
       });
       const lastLine = stdout.trim().split("\n").pop();
@@ -258,85 +491,36 @@ app.post("/vps/watchit/create", async (req, res) => {
         const info = JSON.parse(lastLine);
         if (!extractedTitle && info.title) extractedTitle = String(info.title).slice(0, 120);
       }
-    } catch (ytErr) {
-      // Fallback: direct HTTP download if URL is a direct MP4/video
-      const headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-      };
-      if (ref) headers["Referer"] = ref;
-      const r = await fetch(url, { headers, redirect: "follow" });
-      if (!r.ok) {
-        throw new Error(`yt-dlp failed and direct fetch returned HTTP ${r.status}`);
+    } catch {
+      // Fallback: generic HTML5/OG/JSON-LD extractor (supports BangBros, Brazzers previews, custom tubes, direct MP4/.m3u8)
+      if (onStage) onStage("Trying generic HTML5 / HLS extractor");
+      const gen = await extractGenericPageVideo(url, ref);
+      if (!extractedTitle && gen.title) extractedTitle = gen.title.slice(0, 120);
+      if (gen.mediaUrl.toLowerCase().includes(".m3u8")) {
+        await execFileAsync("yt-dlp", baseArgs(gen.mediaUrl), { timeout: 360_000, maxBuffer: 12 * 1024 * 1024 });
+      } else {
+        const headers = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
+        if (ref) headers["Referer"] = ref;
+        const r = await fetch(gen.mediaUrl, { headers, redirect: "follow" });
+        if (!r.ok) throw new Error(`Upstream HTTP ${r.status}`);
+        await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(`${tmpPrefix}.mp4`));
       }
-      const ctype = (r.headers.get("content-type") || "").toLowerCase();
-      if (!ctype.includes("video") && !ctype.includes("octet-stream")) {
-        throw new Error(`Could not extract video (${ytErr.stderr?.slice(0, 180) || ytErr.message})`);
-      }
-      const buf = Buffer.from(await r.arrayBuffer());
-      await fsp.writeFile(`${tmpPrefix}.mp4`, buf);
     }
 
-    // Locate downloaded file in RAM_DIR
     const ramFiles = await fsp.readdir(RAM_DIR);
     const match = ramFiles.find((f) => f.startsWith(path.basename(tmpPrefix)));
     if (!match) throw new Error("Downloaded video file not found");
     const downloadedPath = path.join(RAM_DIR, match);
 
-    // Ensure MP4 faststart (lossless remux if already H.264, high-quality CRF 18 only if re-encoding needed)
-    if (!match.toLowerCase().endsWith(".mp4")) {
-      const fixedPath = `${tmpPrefix}_fixed.mp4`;
-      await execFileAsync(
-        "ffmpeg",
-        ["-y", "-i", downloadedPath, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", fixedPath],
-        { timeout: 240_000 }
-      );
-      await fsp.unlink(downloadedPath).catch(() => {});
-      await fsp.copyFile(fixedPath, outMp4);
-      await fsp.unlink(fixedPath).catch(() => {});
-    } else {
-      await fsp.copyFile(downloadedPath, outMp4);
-      await fsp.unlink(downloadedPath).catch(() => {});
-    }
-
-    // Probe real resolution & duration via ffprobe
-    let width = 0;
-    let height = 0;
-    let duration = 0;
-    try {
-      const { stdout: pOut } = await execFileAsync(
-        "ffprobe",
-        ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", outMp4],
-        { timeout: 10_000 }
-      );
-      const pInfo = JSON.parse(pOut);
-      const st0 = pInfo?.streams?.[0];
-      if (st0) {
-        width = Number(st0.width || 0);
-        height = Number(st0.height || 0);
-      }
-      if (pInfo?.format?.duration) duration = Math.round(Number(pInfo.format.duration || 0));
-    } catch {}
-
-    const st = await fsp.stat(outMp4);
-    const now = Math.floor(Date.now() / 1000);
-    const ttl = Math.min(Math.max(Number(ttlSec) || DEFAULT_WATCHIT_TTL, 3600), 30 * 86400);
-    const meta = {
+    return await finalizeAndEncryptWatchit({
       id,
-      title: extractedTitle || `Video ${id}`,
-      filename: sanitizeFilename(extractedTitle || id),
-      sizeBytes: st.size,
-      width,
-      height,
-      duration,
-      createdAt: now,
-      expiresAt: now + ttl,
-      storage: "vps",
-    };
-    await fsp.writeFile(outMeta, JSON.stringify(meta));
-    pruneWatchitStorage();
-    res.json({ ok: true, ...meta });
+      rawMp4Path: downloadedPath,
+      extractedTitle,
+      ttlSec,
+      seedrAuth,
+      onStage,
+    });
   } catch (err) {
-    // Clean up any partial files in RAM_DIR
     try {
       const ramFiles = await fsp.readdir(RAM_DIR);
       for (const f of ramFiles) {
@@ -345,8 +529,92 @@ app.post("/vps/watchit/create", async (req, res) => {
         }
       }
     } catch {}
+    throw err;
+  }
+}
+
+app.post("/vps/watchit/create", async (req, res) => {
+  const { id: rawId, url, title: rawTitle, referer: rawRef, ttlSec, quality, seedrAuth, async: isAsync } = req.body || {};
+  if (!isSafePublicUrl(url)) {
+    return res.status(400).json({ ok: false, error: "Invalid or unsafe URL" });
+  }
+  const id = sanitizeId(rawId);
+
+  if (isAsync) {
+    setJob(id, { status: "running", stage: "Queued", id });
+    res.json({ ok: true, async: true, jobId: id });
+    runUrlWatchitIngestion({
+      id,
+      url,
+      rawTitle,
+      rawRef,
+      ttlSec,
+      quality,
+      seedrAuth,
+      onStage: (stage) => setJob(id, { status: "running", stage }),
+    })
+      .then((result) => setJob(id, { status: "done", stage: "Ready", result }))
+      .catch((err) => setJob(id, { status: "error", error: String(err?.message || err).slice(0, 300) }));
+    return;
+  }
+
+  try {
+    const result = await runUrlWatchitIngestion({ id, url, rawTitle, rawRef, ttlSec, quality, seedrAuth });
+    res.json(result);
+  } catch (err) {
     res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 300) });
   }
+});
+
+// Direct File Upload (MKV, MP4, MOV, WEBM, AVI, M4V, TS, FLV -> MP4 -> AES-256-CTR -> Seedr/VPS)
+app.post("/vps/watchit/upload", async (req, res) => {
+  const id = sanitizeId(req.get("X-Watchit-Id") || "");
+  const rawName = String(req.get("X-Filename") || "upload.mp4").trim();
+  const rawTitle = String(req.get("X-Title") || "").trim().slice(0, 90);
+  const ttlSec = Number(req.get("X-Ttl-Sec") || DEFAULT_WATCHIT_TTL);
+  const seedrAuth = req.get("X-Seedr-Auth") || "";
+  const extMatch = rawName.toLowerCase().match(/\.(mp4|mkv|mov|webm|avi|m4v|ts|flv)$/);
+  const ext = extMatch ? `.${extMatch[1]}` : ".mp4";
+  const tmpRaw = path.join(RAM_DIR, `up_${id}_${Date.now()}${ext}`);
+
+  setJob(id, { status: "running", stage: "Receiving uploaded video", id });
+  try {
+    await pipeline(req, fs.createWriteStream(tmpRaw));
+    const st = await fsp.stat(tmpRaw);
+    if (st.size < 1024) throw new Error("Uploaded file is empty");
+    if (st.size > 1200 * 1024 * 1024) throw new Error("File exceeds 1.2 GB limit");
+
+    // Respond immediately with jobId so Worker never times out during MKV->MP4 transcode + Seedr upload
+    res.json({ ok: true, async: true, jobId: id });
+
+    const extractedTitle = rawTitle || rawName.replace(/\.[^.]+$/, "");
+    finalizeAndEncryptWatchit({
+      id,
+      rawMp4Path: tmpRaw,
+      extractedTitle,
+      ttlSec,
+      seedrAuth,
+      onStage: (stage) => setJob(id, { status: "running", stage }),
+    })
+      .then((result) => setJob(id, { status: "done", stage: "Ready", result }))
+      .catch(async (err) => {
+        await fsp.unlink(tmpRaw).catch(() => {});
+        setJob(id, { status: "error", error: String(err?.message || err).slice(0, 300) });
+      });
+  } catch (err) {
+    await fsp.unlink(tmpRaw).catch(() => {});
+    setJob(id, { status: "error", error: String(err?.message || err).slice(0, 300) });
+    if (!res.headersSent) {
+      res.status(400).json({ ok: false, error: String(err?.message || err).slice(0, 200) });
+    }
+  }
+});
+
+app.get("/vps/watchit/job/:jobId", (req, res) => {
+  const jobId = sanitizeId(req.params.jobId);
+  const job = watchitJobs.get(jobId);
+  if (!job) return res.status(404).json({ ok: false, error: "job_not_found" });
+  res.json({ ok: true, ...job });
 });
 
 app.get("/vps/watchit/list", async (_req, res) => {
@@ -356,11 +624,12 @@ app.get("/vps/watchit/list", async (_req, res) => {
 app.delete("/vps/watchit/:id", async (req, res) => {
   const id = sanitizeId(req.params.id);
   await fsp.unlink(path.join(WATCHIT_DIR, `${id}.mp4`)).catch(() => {});
+  await fsp.unlink(path.join(WATCHIT_DIR, `${id}.ttenc`)).catch(() => {});
   await fsp.unlink(path.join(WATCHIT_DIR, `${id}.json`)).catch(() => {});
   res.json({ ok: true, id });
 });
 
-async function streamFileWithRange(req, res, filePath, filename, asDownload) {
+async function streamFileWithRange(req, res, filePath, filename, asDownload, encKey = "", encIv = "") {
   const st = await fsp.stat(filePath).catch(() => null);
   if (!st || !st.isFile()) return res.status(404).json({ ok: false, error: "not_found" });
   const total = st.size;
@@ -371,6 +640,7 @@ async function streamFileWithRange(req, res, filePath, filename, asDownload) {
   if (asDownload) {
     res.setHeader("Content-Disposition", `attachment; filename="${sanitizeFilename(filename)}"`);
   }
+  const encrypted = Boolean(encKey && encIv);
   if (range && range.startsWith("bytes=")) {
     const [startStr, endStr] = range.slice(6).split("-");
     let start = startStr ? Number(startStr) : 0;
@@ -381,26 +651,97 @@ async function streamFileWithRange(req, res, filePath, filename, asDownload) {
     res.status(206);
     res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
     res.setHeader("Content-Length", String(end - start + 1));
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    if (req.method === "HEAD") return res.end();
+    const rs = fs.createReadStream(filePath, { start, end });
+    if (encrypted) {
+      rs.pipe(createCtrDecryptTransform(encKey, encIv, start)).pipe(res);
+    } else {
+      rs.pipe(res);
+    }
   } else {
     res.status(200);
     res.setHeader("Content-Length", String(total));
-    fs.createReadStream(filePath).pipe(res);
+    if (req.method === "HEAD") return res.end();
+    const rs = fs.createReadStream(filePath);
+    if (encrypted) {
+      rs.pipe(createCtrDecryptTransform(encKey, encIv, 0)).pipe(res);
+    } else {
+      rs.pipe(res);
+    }
   }
 }
 
+// Decrypt-on-the-fly streaming for Seedr-stored encrypted .ttenc files
+app.get("/vps/watchit/seedr-stream", async (req, res) => {
+  const davPath = String(req.get("X-Dav-Path") || "").replace(/^\/+/, "");
+  const seedrAuth = req.get("X-Seedr-Auth") || "";
+  const encKey = req.get("X-Enc-Key") || "";
+  const encIv = req.get("X-Enc-Iv") || "";
+  const filename = req.get("X-Filename") || "video.mp4";
+  const asDownload = req.get("X-Download") === "1";
+  const totalSize = Number(req.get("X-File-Size") || 0);
+  if (!davPath || !seedrAuth || !encKey || !encIv) {
+    return res.status(400).json({ ok: false, error: "missing_seedr_decrypt_headers" });
+  }
+  const encodedPath = davPath.split("/").map(encodeURIComponent).join("/");
+  const seedrUrl = `https://dav.seedr.cc/${encodedPath}`;
+  const fwdHeaders = { Authorization: seedrAuth };
+  const range = req.headers.range;
+  let start = 0;
+  if (range && range.startsWith("bytes=")) {
+    fwdHeaders["Range"] = range;
+    const m = range.slice(6).split("-")[0];
+    if (m) start = Number(m) || 0;
+  }
+
+  try {
+    const upstream = await fetch(seedrUrl, { method: req.method, headers: fwdHeaders });
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(upstream.status).send("Seedr upstream error");
+    }
+    res.status(upstream.status);
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Accept-Ranges", "bytes");
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    if (asDownload) {
+      res.setHeader("Content-Disposition", `attachment; filename="${sanitizeFilename(filename)}"`);
+    }
+    const cl = upstream.headers.get("content-length") || (totalSize > 0 && !range ? String(totalSize) : "");
+    if (cl) res.setHeader("Content-Length", cl);
+    const cr = upstream.headers.get("content-range");
+    if (cr) res.setHeader("Content-Range", cr);
+    if (req.method === "HEAD" || !upstream.body) return res.end();
+
+    Readable.fromWeb(upstream.body).pipe(createCtrDecryptTransform(encKey, encIv, start)).pipe(res);
+  } catch (err) {
+    if (!res.headersSent) res.status(502).json({ ok: false, error: String(err?.message || err) });
+  }
+});
+
 app.get("/vps/watchit/:id/stream", async (req, res) => {
   const id = sanitizeId(req.params.id);
+  const encKey = req.get("X-Enc-Key") || "";
+  const encIv = req.get("X-Enc-Iv") || "";
+  const encPath = path.join(WATCHIT_DIR, `${id}.ttenc`);
+  if (fs.existsSync(encPath)) {
+    return streamFileWithRange(req, res, encPath, `${id}.mp4`, false, encKey, encIv);
+  }
   await streamFileWithRange(req, res, path.join(WATCHIT_DIR, `${id}.mp4`), `${id}.mp4`, false);
 });
 
 app.get("/vps/watchit/:id/download", async (req, res) => {
   const id = sanitizeId(req.params.id);
+  const encKey = req.get("X-Enc-Key") || "";
+  const encIv = req.get("X-Enc-Iv") || "";
   let filename = `${id}.mp4`;
   try {
     const meta = JSON.parse(await fsp.readFile(path.join(WATCHIT_DIR, `${id}.json`), "utf8"));
     if (meta.filename) filename = meta.filename;
   } catch {}
+  const encPath = path.join(WATCHIT_DIR, `${id}.ttenc`);
+  if (fs.existsSync(encPath)) {
+    return streamFileWithRange(req, res, encPath, filename, true, encKey, encIv);
+  }
   await streamFileWithRange(req, res, path.join(WATCHIT_DIR, `${id}.mp4`), filename, true);
 });
 
@@ -497,7 +838,7 @@ app.get("/vps/thumb", async (req, res) => {
   }
 });
 
-// 5. Cached Scraper API (rule34video.com — Redis 3-min cache, hotfixable on VPS)
+// 5. Phase 3 Redis-Cached Feed Endpoints (Sub-150ms loads for Rule34Video, Reddit, Eporner)
 app.get("/vps/scrape/rule34video", async (req, res) => {
   const q = String(req.query.q || "").trim();
   const sort = String(req.query.sort || "latest").toLowerCase();
@@ -601,7 +942,85 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
   }
 });
 
-// 6. HLS-to-MP4 Lossless Remuxer (for Offline Vault saving of .m3u8 streams)
+// Phase 3: Redis-Cached Public Reddit JSON Proxy (eliminates Reddit IP/rate-limit stalls)
+app.get("/vps/cache/reddit", async (req, res) => {
+  const sub = String(req.query.sub || "all").replace(/[^a-zA-Z0-9_+]/g, "");
+  const sort = ["hot", "new", "top", "rising"].includes(String(req.query.sort || "").toLowerCase())
+    ? String(req.query.sort).toLowerCase()
+    : "hot";
+  const after = String(req.query.after || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const limit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 50);
+  const t = String(req.query.t || "week").replace(/[^a-z]/g, "");
+  const cacheKey = `rd:${sub}:${sort}:${t}:${limit}:${after}`;
+
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) {
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("X-Cache", "HIT");
+      return res.send(cached);
+    }
+    const qs = new URLSearchParams({ limit: String(limit), raw_json: "1", include_over_18: "on" });
+    if (after) qs.set("after", after);
+    if (sort === "top") qs.set("t", t || "week");
+    const target = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}.json?${qs.toString()}`;
+    const r = await fetch(target, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+      },
+    });
+    if (!r.ok) return res.status(r.status).json({ ok: false, error: `reddit_${r.status}` });
+    const text = await r.text();
+    await redis.set(cacheKey, text, "EX", 120).catch(() => {});
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("X-Cache", "MISS");
+    res.send(text);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// Phase 3: Redis-Cached Long Video JSON Proxy (Eporner API cached 3 min)
+app.get("/vps/cache/eporner", async (req, res) => {
+  const q = String(req.query.q || "all").trim();
+  const order = String(req.query.order || "top-weekly").replace(/[^a-z-]/g, "");
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const perPage = Math.min(Math.max(Number(req.query.per_page) || 24, 1), 40);
+  const cacheKey = `ep:${order}:${page}:${perPage}:${q.toLowerCase()}`;
+
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) {
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("X-Cache", "HIT");
+      return res.send(cached);
+    }
+    const qs = new URLSearchParams({
+      query: q || "all",
+      per_page: String(perPage),
+      page: String(page),
+      thumbsize: "big",
+      order: order || "top-weekly",
+      gay: "0",
+      lq: "0",
+      format: "json",
+    });
+    const r = await fetch(`https://www.eporner.com/api/v2/video/search/?${qs.toString()}`, {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+    });
+    if (!r.ok) return res.status(r.status).json({ ok: false, error: `eporner_${r.status}` });
+    const text = await r.text();
+    await redis.set(cacheKey, text, "EX", 180).catch(() => {});
+    res.setHeader("Content-Type", "application/json");
+    res.setHeader("X-Cache", "MISS");
+    res.send(text);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// 6. HLS-to-MP4 Lossless Remuxer
 app.get("/vps/remux/hls", async (req, res) => {
   const rawUrl = String(req.query.url || "").trim();
   const ref = String(req.query.referer || inferReferer(rawUrl)).trim();

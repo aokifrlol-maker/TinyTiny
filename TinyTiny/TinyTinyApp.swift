@@ -40,6 +40,7 @@ struct TinyTinyApp: App {
 
     init() {
         UserStore.configureAudioSession(muted: UserStore.shared.data.settings.muted)
+        _ = SmartTasteEngine.shared
         URLCache.shared = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 400 * 1024 * 1024)
         UITabBar.appearance().isHidden = true
     }
@@ -1495,30 +1496,27 @@ struct GoonedMainShell: View {
 
     /// U3: Compact Session Mode / Vibe Switcher Pill in For You header (Incognito pauses learning).
     private var forYouSessionModeBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                ForEach(TasteSessionMode.allCases) { mode in
-                    let active = taste.sessionMode == mode
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        taste.sessionMode = mode
-                        forYouModel.rerankUnviewedTail()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: mode.icon)
-                                .font(.system(size: 10, weight: .bold))
-                            Text(mode.shortTitle)
-                                .font(.system(size: 11.5, weight: active ? .bold : .medium))
-                        }
-                        .foregroundStyle(active ? (mode == .incognito ? Color.orange : .white) : .white.opacity(0.62))
-                        .fixedSize()
+        HStack(spacing: 10) {
+            ForEach(TasteSessionMode.allCases) { mode in
+                let active = taste.sessionMode == mode
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    taste.sessionMode = mode
+                    forYouModel.rerankUnviewedTail()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode.icon)
+                            .font(.system(size: 10, weight: .bold))
+                        Text(mode.shortTitle)
+                            .font(.system(size: 11.5, weight: active ? .bold : .medium))
                     }
+                    .foregroundStyle(active ? (mode == .incognito ? Color.orange : .white) : .white.opacity(0.62))
+                    .fixedSize()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 5)
         }
-        .fixedSize(horizontal: true, vertical: true)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 5)
         .liquidGlassCapsule(tinted: tinted)
     }
 

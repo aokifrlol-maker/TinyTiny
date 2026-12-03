@@ -195,23 +195,39 @@ actor LongVideoAPI {
         default: order = "most-popular"
         }
         let q = query.isEmpty ? "all" : query
-        var comps = URLComponents(string: "https://www.eporner.com/api/v2/video/search/")!
-        var items: [URLQueryItem] = [
-            URLQueryItem(name: "query", value: q),
-            URLQueryItem(name: "per_page", value: "24"),
-            URLQueryItem(name: "page", value: "\(page)"),
-            URLQueryItem(name: "thumbsize", value: "big"),
-            URLQueryItem(name: "order", value: order),
-            URLQueryItem(name: "format", value: "json")
-        ]
-        if suppressGay && !q.lowercased().contains("gay") {
-            items.append(URLQueryItem(name: "gay", value: "0"))
+        let vpsURLString = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "all")&order=\(order)&page=\(page)&per_page=24"
+        var json: [String: Any]? = nil
+        if let vpsURL = URL(string: vpsURLString) {
+            var vReq = URLRequest(url: vpsURL)
+            vReq.timeoutInterval = 5
+            if let (vData, vResp) = try? await session.data(for: vReq),
+               let http = vResp as? HTTPURLResponse, http.statusCode == 200,
+               let parsed = try? JSONSerialization.jsonObject(with: vData) as? [String: Any],
+               parsed["videos"] != nil {
+                json = parsed
+            }
         }
-        comps.queryItems = items
-        guard let url = comps.url,
-              let (data, _) = try? await session.data(from: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let videos = json["videos"] as? [[String: Any]] else {
+        if json == nil {
+            var comps = URLComponents(string: "https://www.eporner.com/api/v2/video/search/")!
+            var items: [URLQueryItem] = [
+                URLQueryItem(name: "query", value: q),
+                URLQueryItem(name: "per_page", value: "24"),
+                URLQueryItem(name: "page", value: "\(page)"),
+                URLQueryItem(name: "thumbsize", value: "big"),
+                URLQueryItem(name: "order", value: order),
+                URLQueryItem(name: "format", value: "json")
+            ]
+            if suppressGay && !q.lowercased().contains("gay") {
+                items.append(URLQueryItem(name: "gay", value: "0"))
+            }
+            comps.queryItems = items
+            if let url = comps.url,
+               let (data, _) = try? await session.data(from: url),
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                json = parsed
+            }
+        }
+        guard let videos = json?["videos"] as? [[String: Any]] else {
             return []
         }
 

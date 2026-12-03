@@ -356,11 +356,13 @@ final class SmartTasteEngine: ObservableObject {
             self.state = TasteV2Data()
         }
         self.suppressSaveDueToDecryptError = decryptFailed
-        sanitizeStopTagsFromState()
-        applyWallClockDecayIfNeeded()
         rebuildSets()
         let pos = state.positiveVisualPrints
         let neg = state.negativeVisualPrints
+        Task { @MainActor [weak self] in
+            self?.sanitizeStopTagsFromState()
+            self?.applyWallClockDecayIfNeeded()
+        }
         Task.detached(priority: .utility) {
             await VisualTasteAnalyzer.shared.hydrate(positiveData: pos, negativeData: neg)
         }

@@ -1076,6 +1076,7 @@ struct FeedView: View {
             )
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
+            .environmentObject(store)
         }
         .onChange(of: shareTarget != nil) { _, open in
             if open { pauseDwellTimer() } else { resumeDwellTimer() }

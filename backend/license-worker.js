@@ -3394,20 +3394,24 @@ export default {
       const id = randomId(10);
       const baseUrl = getPublicBaseUrl(env) || url.origin;
 
-      // Prefer VPS server-side yt-dlp + ffmpeg download when VPS_ORIGIN is configured
+      // Prefer VPS yt-dlp + ffmpeg download -> Seedr primary storage (with VPS backup fallback!)
       if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET && (rawPageUrl || rawSourceUrl || rawVideoUrl)) {
         const vpsTarget = rawPageUrl || rawSourceUrl || rawVideoUrl;
+        const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
         try {
           const vpsRes = await vpsFetch(env, "/vps/watchit/create", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, url: vpsTarget, title: rawTitle, referer, quality: String(body.quality || "best") }),
+            body: JSON.stringify({ id, url: vpsTarget, title: rawTitle, referer, quality: String(body.quality || "best"), seedrAuth }),
           });
           if (vpsRes.ok) {
             const vData = await vpsRes.json();
             if (vData?.ok) {
+              const isSeedr = (vData.storage === "seedr" || vData.storage === "seedr_enc") && Boolean(vData.davPath);
               const vpsMeta = {
-                mode: "vps",
+                mode: isSeedr ? "seedr_enc" : "vps_enc",
+                ...(isSeedr ? { davPath: vData.davPath } : {}),
+                ...(vData.encKey ? { encKey: vData.encKey, encIv: vData.encIv } : {}),
                 title: vData.title || rawTitle,
                 filename: vData.filename || filename,
                 size: Number(vData.sizeBytes || 0),
@@ -3421,7 +3425,7 @@ export default {
               return json({
                 ok: true,
                 id,
-                storage: "vps",
+                storage: vpsMeta.mode,
                 sizeBytes: vpsMeta.size,
                 width: vpsMeta.width,
                 height: vpsMeta.height,
@@ -3504,9 +3508,39 @@ export default {
         return new Response("Not found", { status: 404 });
       }
 
-      if (meta.mode === "vps" && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+      if ((meta.mode === "seedr_enc" || (meta.mode === "seedr" && meta.encKey)) && meta.davPath && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
+        if (!seedrAuth) return new Response("Seedr credentials not configured", { status: 500 });
+        const fwdHeaders = {
+          "X-Dav-Path": meta.davPath,
+          "X-Seedr-Auth": seedrAuth,
+          "X-Enc-Key": meta.encKey || "",
+          "X-Enc-Iv": meta.encIv || "",
+          "X-Filename": meta.filename || `${id}.mp4`,
+          "X-Download": sub === "download" ? "1" : "0",
+          "X-File-Size": String(meta.size || 0),
+        };
+        const rangeHeader = request.headers.get("Range");
+        if (rangeHeader) fwdHeaders["Range"] = rangeHeader;
+        const upstream = await vpsFetch(env, "/vps/watchit/seedr-stream", {
+          method: request.method,
+          headers: fwdHeaders,
+        });
+        const outHeaders = new Headers(upstream.headers);
+        outHeaders.set("Access-Control-Allow-Origin", "*");
+        return new Response(request.method === "HEAD" ? null : upstream.body, {
+          status: upstream.status,
+          headers: outHeaders,
+        });
+      }
+
+      if ((meta.mode === "vps" || meta.mode === "vps_enc") && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
         const vpsSub = sub === "download" ? "download" : "stream";
         const fwdHeaders = {};
+        if (meta.encKey && meta.encIv) {
+          fwdHeaders["X-Enc-Key"] = meta.encKey;
+          fwdHeaders["X-Enc-Iv"] = meta.encIv;
+        }
         const rangeHeader = request.headers.get("Range");
         if (rangeHeader) fwdHeaders["Range"] = rangeHeader;
         const upstream = await vpsFetch(env, `/vps/watchit/${encodeURIComponent(id)}/${vpsSub}`, {
@@ -3903,6 +3937,22 @@ export default {
       });
     }
 
+    if (request.method === "GET" && path === "/v1/feed/reddit") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/cache/reddit${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/feed/eporner") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/cache/eporner${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
     if (request.method === "GET" && path === "/v1/scrape/rule34video") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);
@@ -3952,11 +4002,15 @@ export default {
           vpsOnline: Boolean(vpsStats?.ok),
           vpsStats,
           keys: allKeys.slice(0, 100),
-          watchit: watchit.map((w) => ({
-            ...w,
-            watchUrl: `${baseUrl}/w/${w.id}`,
-            downloadUrl: `${baseUrl}/w/${w.id}/download`,
-          })),
+          watchit: watchit.map((w) => {
+            const { encKey: _k, encIv: _i, ...safeW } = w;
+            return {
+              ...safeW,
+              encrypted: Boolean(w.encKey || w.mode === "seedr_enc" || w.mode === "vps_enc"),
+              watchUrl: `${baseUrl}/w/${w.id}`,
+              downloadUrl: `${baseUrl}/w/${w.id}/download`,
+            };
+          }),
           errors: Array.isArray(errors) ? errors.slice(0, 25) : [],
         });
       }
@@ -4017,36 +4071,97 @@ export default {
           return json({ ok: false, error: "VPS not configured" }, 503);
         }
         const id = randomId(10);
+        const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
         const vr = await vpsFetch(env, "/vps/watchit/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, url: targetUrl, title, quality, ttlSec }),
+          body: JSON.stringify({ id, url: targetUrl, title, quality, ttlSec, seedrAuth, async: true }),
         });
         const vData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
         if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
-        const vpsMeta = {
-          mode: "vps",
-          title: vData.title || title || `Video ${id}`,
-          filename: vData.filename || `${id}.mp4`,
-          size: Number(vData.sizeBytes || 0),
-          width: Number(vData.width || 0),
-          height: Number(vData.height || 0),
-          duration: Number(vData.duration || 0),
-          contentType: "video/mp4",
-          createdAt: nowSec(),
+        await env.LICENSES.put(`watchit:job:${id}`, JSON.stringify({ id, ttlSec }), { expirationTtl: 3600 });
+        return json({ ok: true, async: true, jobId: id });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/watchit-upload") {
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) {
+          return json({ ok: false, error: "VPS not configured" }, 503);
+        }
+        const id = randomId(10);
+        const filename = request.headers.get("X-Filename") || "upload.mp4";
+        const title = request.headers.get("X-Title") || "";
+        const ttlSec = Math.min(Math.max(Number(request.headers.get("X-Ttl-Sec")) || 7 * DAY_SEC, 3600), 30 * DAY_SEC);
+        const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
+        const fwdHeaders = {
+          "Content-Type": request.headers.get("Content-Type") || "application/octet-stream",
+          "X-Watchit-Id": id,
+          "X-Filename": filename,
+          "X-Title": title,
+          "X-Ttl-Sec": String(ttlSec),
         };
-        await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: ttlSec });
-        return json({
-          ok: true,
-          id,
-          title: vpsMeta.title,
-          sizeBytes: vpsMeta.size,
-          width: vpsMeta.width,
-          height: vpsMeta.height,
-          duration: vpsMeta.duration,
-          watchUrl: `${baseUrl}/w/${id}`,
-          downloadUrl: `${baseUrl}/w/${id}/download`,
+        if (seedrAuth) fwdHeaders["X-Seedr-Auth"] = seedrAuth;
+        const cl = request.headers.get("Content-Length");
+        if (cl) fwdHeaders["Content-Length"] = cl;
+        const vr = await vpsFetch(env, "/vps/watchit/upload", {
+          method: "POST",
+          headers: fwdHeaders,
+          body: request.body,
         });
+        const vData = await vr.json().catch(() => ({ ok: false, error: "VPS upload error" }));
+        if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
+        await env.LICENSES.put(`watchit:job:${id}`, JSON.stringify({ id, ttlSec }), { expirationTtl: 3600 });
+        return json({ ok: true, async: true, jobId: id });
+      }
+
+      if (request.method === "GET" && path.startsWith("/v1/admin/dashboard/watchit-job/")) {
+        const jobId = path.slice("/v1/admin/dashboard/watchit-job/".length).replace(/[^a-z0-9_-]/gi, "");
+        if (!jobId) return json({ ok: false, error: "Missing jobId" }, 400);
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "VPS not configured" }, 503);
+        const vr = await vpsFetch(env, `/vps/watchit/job/${encodeURIComponent(jobId)}`);
+        const jData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+        if (!vr.ok || !jData.ok) return json({ ok: false, error: jData.error || `VPS HTTP ${vr.status}` }, 502);
+
+        if (jData.status === "done" && jData.result) {
+          const r = jData.result;
+          const id = r.id || jobId;
+          const existingRaw = await env.LICENSES.get(`watchit:${id}`);
+          if (!existingRaw) {
+            const jobMetaRaw = await env.LICENSES.get(`watchit:job:${id}`);
+            const jobMeta = safeJsonParse(jobMetaRaw, {});
+            const ttlSec = Math.min(Math.max(Number(jobMeta?.ttlSec) || 7 * DAY_SEC, 3600), 30 * DAY_SEC);
+            const isSeedr = (r.storage === "seedr" || r.storage === "seedr_enc") && Boolean(r.davPath);
+            const vpsMeta = {
+              mode: isSeedr ? "seedr_enc" : "vps_enc",
+              ...(isSeedr ? { davPath: r.davPath } : {}),
+              ...(r.encKey ? { encKey: r.encKey, encIv: r.encIv } : {}),
+              title: r.title || `Video ${id}`,
+              filename: r.filename || `${id}.mp4`,
+              size: Number(r.sizeBytes || 0),
+              width: Number(r.width || 0),
+              height: Number(r.height || 0),
+              duration: Number(r.duration || 0),
+              contentType: "video/mp4",
+              createdAt: nowSec(),
+            };
+            await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: ttlSec });
+            await env.LICENSES.delete(`watchit:job:${id}`).catch(() => null);
+          }
+          return json({
+            ok: true,
+            status: "done",
+            stage: "Ready",
+            id,
+            storage: r.storage,
+            title: r.title,
+            sizeBytes: r.sizeBytes,
+            width: r.width,
+            height: r.height,
+            duration: r.duration,
+            watchUrl: `${baseUrl}/w/${id}`,
+            downloadUrl: `${baseUrl}/w/${id}/download`,
+          });
+        }
+        return json({ ok: true, status: jData.status, stage: jData.stage || "Working...", error: jData.error || null });
       }
 
       if (request.method === "GET" && path === "/v1/admin/dashboard/sources") {
@@ -4413,6 +4528,13 @@ async function deleteWatchitEntry(env, id) {
   await env.LICENSES.delete(`watchit:pending:${id}`).catch(() => null);
   if (meta?.mode === "vps" && env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
     await vpsFetch(env, `/vps/watchit/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => null);
+  }
+  if (meta?.davPath) {
+    const auth = await getSeedrAuthHeader(env).catch(() => null);
+    if (auth) {
+      const encodedPath = String(meta.davPath).split("/").map(encodeURIComponent).join("/");
+      await fetch(`${SEEDR_DAV_BASE}/${encodedPath}`, { method: "DELETE", headers: { Authorization: auth } }).catch(() => null);
+    }
   }
   if (meta?.mode === "r2" && meta.r2Key && env.DIRECT_R2) {
     await env.DIRECT_R2.delete(meta.r2Key).catch(() => null);
@@ -5823,9 +5945,9 @@ function renderAdminDashboardHTML() {
         </div>
 
         <div class="composer">
-          <div class="composer-label">Ingest Video on VPS (Lossless Original Quality)</div>
+          <div class="composer-label">Ingest Video on VPS · AES-256-CTR Encrypted → Seedr</div>
           <div class="composer-row">
-            <input id="wiUrl" class="field" placeholder="https://... (Pornhub, Eporner, Rule34Video, Reddit, X, or direct MP4)" style="flex:2;min-width:240px">
+            <input id="wiUrl" class="field" placeholder="https://... (Pornhub, Eporner, BangBros, Brazzers, Rule34Video, Reddit, X, MP4/M3U8)" style="flex:2;min-width:240px">
             <input id="wiTitle" class="field" placeholder="Custom title (optional)" style="flex:1;min-width:140px">
             <div class="segmented" id="wiQualSeg" role="group" aria-label="Quality">
               <button type="button" class="seg-btn active" data-qual="best">Best / 4K</button>
@@ -5838,6 +5960,12 @@ function renderAdminDashboardHTML() {
               <button type="button" class="seg-btn" data-ttl="2592000">30d</button>
             </div>
             <button type="button" class="btn btn-accent" id="wiBtn">Create Link</button>
+          </div>
+          <div class="composer-row" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--hairline)">
+            <input id="wiFileInput" type="file" accept="video/*,.mkv,.mp4,.mov,.webm,.avi,.m4v,.ts,.flv" class="hidden">
+            <button type="button" class="btn btn-ghost" id="wiPickFileBtn">Choose Video File (.mp4, .mkv, .mov, .webm...)</button>
+            <span id="wiFileName" class="muted" style="flex:1;min-width:180px">No file selected (up to 1.2 GB)</span>
+            <button type="button" class="btn btn-primary" id="wiUploadBtn" disabled>Upload &amp; Encrypt</button>
           </div>
           <div id="wiOut" class="hidden"></div>
         </div>
@@ -6223,10 +6351,11 @@ function renderWatchit(items) {
       const mb = ((w.size || 0) / 1048576).toFixed(1) + " MB";
       const h = Number(w.height || 0);
       const qBadge = h >= 2160 ? "4K" : h >= 1440 ? "1440p" : h >= 1080 ? "1080p" : h >= 720 ? "720p" : (h > 0 ? (h + "p") : "");
+      const modeLabel = w.mode === "seedr_enc" ? "SEEDR · E2EE" : w.mode === "vps_enc" ? "VPS · E2EE" : esc((w.mode || "vps").toUpperCase());
       return (
         '<tr>' +
           '<td><div style="font-weight:500">' + esc(w.title || w.filename || w.id) + (qBadge ? ' <span class="tag tag-accent" style="margin-left:6px">' + qBadge + '</span>' : '') + '</div><div class="sub-line"><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">Open Stream</a><span>·</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeDl + '">Direct Download</a></div></td>' +
-          '<td><span class="tag tag-ok">' + esc((w.mode || "vps").toUpperCase()) + '</span></td>' +
+          '<td><span class="tag tag-ok">' + modeLabel + '</span></td>' +
           '<td style="font-variant-numeric:tabular-nums;color:var(--text-2)">' + mb + '</td>' +
           '<td><div class="row-actions">' +
             '<button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button>' +
@@ -6435,6 +6564,30 @@ async function keyAct(key, action, btn) {
   }
 }
 
+async function pollWatchitJob(jobId, outEl) {
+  for (let i = 0; i < 180; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const j = await api("/v1/admin/dashboard/watchit-job/" + encodeURIComponent(jobId));
+    if (j.status === "done") return j;
+    if (j.status === "error") throw new Error(j.error || "Processing failed");
+    outEl.className = "result-banner";
+    outEl.innerHTML = '<span style="color:var(--text-2)">' + esc(j.stage || "Processing...") + '</span><span class="tag">Job ' + esc(jobId) + '</span>';
+  }
+  throw new Error("Timed out waiting for Watchit job");
+}
+
+function showWatchitReady(d, out) {
+  const safeWatch = esc(d.watchUrl);
+  const safeDl = esc(d.downloadUrl);
+  const mb = ((d.sizeBytes || 0) / 1048576).toFixed(1) + " MB";
+  const qLabel = d.height ? (d.height >= 2160 ? "4K · " : (d.height + "p · ")) : "";
+  const encBadge = d.storage === "seedr_enc" ? "SEEDR · E2EE · " : (d.storage === "vps_enc" ? "VPS · E2EE · " : "");
+  out.className = "result-banner";
+  out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + encBadge + qLabel + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><div class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button><button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button></div>';
+  showToast("Encrypted Watchit link ready");
+  loadOverview(false);
+}
+
 async function createWatchit() {
   const urlVal = document.getElementById("wiUrl").value.trim();
   const out = document.getElementById("wiOut");
@@ -6445,10 +6598,11 @@ async function createWatchit() {
   }
   const btn = document.getElementById("wiBtn");
   btn.disabled = true;
-  btn.textContent = "Ingesting on VPS...";
-  out.className = "hidden";
+  btn.textContent = "Starting...";
+  out.className = "result-banner";
+  out.innerHTML = '<span style="color:var(--text-2)">Starting VPS job...</span>';
   try {
-    const d = await api("/v1/admin/dashboard/watchit-create", {
+    const start = await api("/v1/admin/dashboard/watchit-create", {
       method: "POST",
       body: JSON.stringify({
         url: urlVal,
@@ -6457,16 +6611,10 @@ async function createWatchit() {
         ttlSec: selectedWiTtl
       })
     });
+    const d = start.async ? await pollWatchitJob(start.jobId, out) : start;
     document.getElementById("wiUrl").value = "";
     document.getElementById("wiTitle").value = "";
-    const safeWatch = esc(d.watchUrl);
-    const safeDl = esc(d.downloadUrl);
-    const mb = ((d.sizeBytes || 0) / 1048576).toFixed(1) + " MB";
-    const qLabel = d.height ? (d.height >= 2160 ? "4K · " : (d.height + "p · ")) : "";
-    out.className = "result-banner";
-    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + qLabel + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><div class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button><button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button></div>';
-    showToast("Watchit link ready");
-    loadOverview(false);
+    showWatchitReady(d, out);
   } catch (e) {
     out.className = "result-banner";
     out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
@@ -6474,6 +6622,46 @@ async function createWatchit() {
   } finally {
     btn.disabled = false;
     btn.textContent = "Create Link";
+  }
+}
+
+async function uploadWatchitFile() {
+  const fileInp = document.getElementById("wiFileInput");
+  const file = fileInp.files && fileInp.files[0];
+  const out = document.getElementById("wiOut");
+  if (!file) { showToast("Select a video file first"); return; }
+  const btn = document.getElementById("wiUploadBtn");
+  btn.disabled = true;
+  btn.textContent = "Uploading...";
+  out.className = "result-banner";
+  out.innerHTML = '<span style="color:var(--text-2)">Uploading ' + esc(file.name) + ' (' + (file.size / 1048576).toFixed(1) + ' MB)...</span>';
+  try {
+    const r = await fetch("/v1/admin/dashboard/watchit-upload", {
+      method: "POST",
+      headers: {
+        "X-Admin-Key": adminKey(),
+        "Content-Type": "application/octet-stream",
+        "X-Filename": file.name,
+        "X-Title": document.getElementById("wiTitle").value.trim(),
+        "X-Ttl-Sec": String(selectedWiTtl)
+      },
+      body: file
+    });
+    const start = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
+    if (!r.ok || !start.ok) throw new Error(start.error || ("HTTP " + r.status));
+    btn.textContent = "Processing...";
+    const d = start.async ? await pollWatchitJob(start.jobId, out) : start;
+    fileInp.value = "";
+    document.getElementById("wiFileName").textContent = "No file selected (up to 1.2 GB)";
+    document.getElementById("wiTitle").value = "";
+    showWatchitReady(d, out);
+  } catch (e) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
+    showToast(e.message);
+  } finally {
+    btn.disabled = !(fileInp.files && fileInp.files[0]);
+    btn.textContent = "Upload & Encrypt";
   }
 }
 
@@ -6511,6 +6699,13 @@ document.getElementById("refreshBtn").addEventListener("click", () => { loadOver
 document.getElementById("logoutBtn").addEventListener("click", () => logout());
 document.getElementById("genBtn").addEventListener("click", () => genKey());
 document.getElementById("wiBtn").addEventListener("click", () => createWatchit());
+document.getElementById("wiPickFileBtn").addEventListener("click", () => document.getElementById("wiFileInput").click());
+document.getElementById("wiFileInput").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  document.getElementById("wiFileName").textContent = f ? (f.name + " (" + (f.size / 1048576).toFixed(1) + " MB)") : "No file selected (up to 1.2 GB)";
+  document.getElementById("wiUploadBtn").disabled = !f;
+});
+document.getElementById("wiUploadBtn").addEventListener("click", () => uploadWatchitFile());
 document.getElementById("clearErrBtn").addEventListener("click", () => clearErrors());
 document.getElementById("keySearch").addEventListener("input", () => renderKeys());
 document.getElementById("seedrRefreshBtn").addEventListener("click", () => loadSeedr(true));

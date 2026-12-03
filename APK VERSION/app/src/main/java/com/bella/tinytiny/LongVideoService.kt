@@ -122,8 +122,9 @@ object LongVideoAPI {
         }
         val q = URLEncoder.encode(query.ifEmpty { "all" }, "UTF-8")
         val gayFlag = if (suppressGay && !query.lowercase().contains("gay")) 0 else 1
-        val url = "https://www.eporner.com/api/v2/video/search/?query=$q&per_page=24&page=$page&thumbsize=big&order=$order&gay=$gayFlag&format=json"
-        val raw = fetchString(url) ?: return emptyList()
+        val vpsUrl = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=$q&order=$order&page=$page&per_page=24"
+        val directUrl = "https://www.eporner.com/api/v2/video/search/?query=$q&per_page=24&page=$page&thumbsize=big&order=$order&gay=$gayFlag&format=json"
+        val raw = fetchString(vpsUrl)?.takeIf { it.contains("\"videos\"") } ?: fetchString(directUrl) ?: return emptyList()
         val out = mutableListOf<Gif>()
         try {
             val videos = JSONObject(raw).optJSONArray("videos") ?: return emptyList()
