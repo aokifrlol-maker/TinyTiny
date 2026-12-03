@@ -136,7 +136,7 @@ class UserStore private constructor() {
     @Volatile private var suppressSaveDueToDecryptError = false
 
     private val dataFile: File
-        get() = File(TinyTinyApplication.instance.filesDir, DATA_FILENAME)
+        get() = File(FapFeedApplication.instance.filesDir, DATA_FILENAME)
 
     init {
         var decryptFailed = false
@@ -1149,7 +1149,7 @@ class UserStore private constructor() {
         if (!options.keepOfflineVault) OfflineManager.clearAllDownloads()
         if (!options.keepPasscode) AppState.removePasscodeKeepingData()
 
-        val ctx = TinyTinyApplication.instance
+        val ctx = FapFeedApplication.instance
         File(ctx.cacheDir, "FeedDiskCache").deleteRecursively()
         File(ctx.cacheDir, "http_cache").deleteRecursively()
         ctx.cacheDir.listFiles()?.forEach { if (it.name.startsWith("tt_")) it.deleteRecursively() }

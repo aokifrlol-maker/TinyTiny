@@ -1,4 +1,4 @@
-# TinyTiny License + Encrypted Share Worker (Cloudflare Free Tier)
+# FapFeed License + Encrypted Share Worker (Cloudflare Free Tier)
 
 This Cloudflare Worker runs:
 - Your **Telegram Bot Admin Panel** (`/gen`, `/info`, `/list`, `/extend`, `/unbind`, `/revoke`)
@@ -39,4 +39,4 @@ Then open Telegram and send `/myid` or `/gen 30d` to your bot.
 
 ## 3. Connect App Default Server URL (Optional)
 
-In `TinyTiny/LicenseManager.swift`, `defaultServerURL` is preconfigured to `https://tinytiny-license.aokifrlol.workers.dev` (and users can still customize it in-app under **Server Settings** on the License Key gate).
+In `FapFeed/LicenseManager.swift`, `defaultServerURL` is preconfigured to `https://tinytiny-license.aokifrlol.workers.dev` (and users can still customize it in-app under **Server Settings** on the License Key gate).

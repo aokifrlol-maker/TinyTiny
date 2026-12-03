@@ -60,7 +60,7 @@ object Passcode {
     private val secureRandom = SecureRandom()
 
     private val prefs by lazy {
-        val ctx = TinyTinyApplication.instance
+        val ctx = FapFeedApplication.instance
         val mk = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
         EncryptedSharedPreferences.create(
             ctx, PREFS_NAME, mk,
@@ -94,7 +94,7 @@ object Passcode {
         val cur = try { prefs.getString(HASH_KEY, null) } catch (_: Throwable) { null }
         if (!cur.isNullOrEmpty()) return cur
         // One-time read of legacy fallback for transparent migration
-        val fb = TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+        val fb = FapFeedApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
         return fb.getString(HASH_KEY, null)?.takeIf { it.isNotEmpty() }
     }
 
@@ -102,7 +102,7 @@ object Passcode {
 
     fun set(code: String) {
         prefs.edit().putString(HASH_KEY, encodeV2(code)).apply()
-        TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
             .edit().remove(HASH_KEY).apply()
         clearFailures()
     }
@@ -132,7 +132,7 @@ object Passcode {
 
     fun delete() {
         try { prefs.edit().remove(HASH_KEY).apply() } catch (_: Throwable) {}
-        TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
             .edit().remove(HASH_KEY).apply()
         clearFailures()
     }
@@ -175,13 +175,13 @@ object Passcode {
                 .remove(LOCK_WALL_KEY)
                 .apply()
         } catch (_: Throwable) {}
-        TinyTinyApplication.instance.getSharedPreferences("tt_passcode_lock", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences("tt_passcode_lock", Context.MODE_PRIVATE)
             .edit().remove("lockedUntilMs").apply()
     }
 }
 
 object Biometrics {
-    fun available(context: Context = TinyTinyApplication.instance): Boolean {
+    fun available(context: Context = FapFeedApplication.instance): Boolean {
         val bm = BiometricManager.from(context)
         return bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS ||
             bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_WEAK) == BiometricManager.BIOMETRIC_SUCCESS
@@ -209,7 +209,7 @@ object Biometrics {
             BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.BIOMETRIC_STRONG
         }
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Unlock TinyTiny Vault")
+            .setTitle("Unlock FapFeed Vault")
             .setNegativeButtonText("Enter Passcode")
             .setAllowedAuthenticators(authenticators)
             .build()
@@ -219,7 +219,7 @@ object Biometrics {
 
 object AppState {
     private val prefs by lazy {
-        TinyTinyApplication.instance.getSharedPreferences("tt_app_state", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences("tt_app_state", Context.MODE_PRIVATE)
     }
 
     val ageConfirmed = MutableStateFlow(prefs.getBoolean("ageConfirmed", false))
@@ -340,7 +340,7 @@ fun AgeGateView() {
             }
             Text("18+ Only", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             Text(
-                "TinyTiny contains adult 18+ content. By continuing, you confirm that you are at least 18 years old.",
+                "FapFeed contains adult 18+ content. By continuing, you confirm that you are at least 18 years old.",
                 color = Theme.textSecondary,
                 fontSize = 14.sp,
                 textAlign = TextAlign.Center
@@ -364,7 +364,7 @@ fun AgeGateView() {
         AlertDialog(
             onDismissRequest = { showUnder18Alert = false },
             title = { Text("Access Restricted") },
-            text = { Text("You must be at least 18 years old to use TinyTiny. Please close this app.") },
+            text = { Text("You must be at least 18 years old to use FapFeed. Please close this app.") },
             confirmButton = {
                 TextButton(onClick = { showUnder18Alert = false }) { Text("OK") }
             }
@@ -375,7 +375,7 @@ fun AgeGateView() {
 @Composable
 fun WelcomeOnboardingView(onContinue: () -> Unit) {
     val steps = listOf(
-        Triple("Welcome to TinyTiny", "One Encrypted Vault", "Stream Reddit, 𝕏, Instagram, Rule34, OnlyFans, Erome, and Long Videos in a fast Liquid Glass feed."),
+        Triple("Welcome to FapFeed", "One Encrypted Vault", "Stream Reddit, 𝕏, Instagram, Rule34, OnlyFans, Erome, and Long Videos in a fast Liquid Glass feed."),
         Triple("Smart Taste Engine", "Learns What You Love", "Like, loop, or hide any tag. Your personal algorithm adapts across every platform in real time."),
         Triple("Precision Gestures", "Control Every Frame", "Hold & drag left/right to scrub with live preview. Hold still for 2x speed, pull down to lock 2x, double-tap center to Like or edges to Skip."),
         Triple("Private & Synced", "AES-256-GCM Encrypted", "Your likes, follows, accounts, and offline vault are encrypted on-device and synced seamlessly between iOS and Android.")
@@ -566,7 +566,7 @@ fun PasscodeSetupView(
         AlertDialog(
             onDismissRequest = { showBiometricAsk = false; onDone() },
             title = { Text("Enable Biometric Unlock?") },
-            text = { Text("Use fingerprint or face unlock to open your TinyTiny Vault faster.") },
+            text = { Text("Use fingerprint or face unlock to open your FapFeed Vault faster.") },
             confirmButton = {
                 TextButton(onClick = {
                     UserStore.shared.updateSettings { it.copy(faceID = true) }

@@ -19,9 +19,9 @@ import okhttp3.OkHttpClient
 import java.io.File
 import java.util.concurrent.TimeUnit
 
-class TinyTinyApplication : Application(), ImageLoaderFactory {
+class FapFeedApplication : Application(), ImageLoaderFactory {
     companion object {
-        lateinit var instance: TinyTinyApplication
+        lateinit var instance: FapFeedApplication
             private set
 
         val sharedHttpClient: OkHttpClient by lazy {

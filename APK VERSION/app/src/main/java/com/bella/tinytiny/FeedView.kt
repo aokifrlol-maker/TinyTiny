@@ -517,7 +517,7 @@ fun GoonedReelCell(
                 baseFactory
             } else {
                 CacheDataSource.Factory()
-                    .setCache(TinyTinyApplication.mediaSimpleCache)
+                    .setCache(FapFeedApplication.mediaSimpleCache)
                     .setUpstreamDataSourceFactory(baseFactory)
                     .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             }
@@ -1503,7 +1503,7 @@ private object SharedExoClients {
     val noReferer: okhttp3.OkHttpClient by lazy { buildClient(false) }
 
     private fun buildClient(includeReferer: Boolean): okhttp3.OkHttpClient =
-        TinyTinyApplication.sharedHttpClient.newBuilder()
+        FapFeedApplication.sharedHttpClient.newBuilder()
             .cache(null)
             .addInterceptor { chain ->
                 val req = chain.request()

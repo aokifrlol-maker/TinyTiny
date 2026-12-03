@@ -4,8 +4,8 @@ DerivedData/
 Payload/
 *.ipa
 .DS_Store
-TinyTiny/Info.plist
-TinyTiny_Setup_And_Admin_Guide.txt
+FapFeed/Info.plist
+FapFeed_Setup_And_Admin_Guide.txt
 .wrangler/
 DirectStuff/.env
 DirectStuff/links.txt

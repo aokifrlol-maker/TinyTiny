@@ -113,7 +113,7 @@ object OnlyFansAPI {
     private const val BASE = Config.onlyHavenBase
     private const val MEDIA_CDN = "https://cdn.cum.st/media"
     private const val THUMB_CDN = "https://img.cum.st/thumbnail"
-    private val client = TinyTinyApplication.sharedHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
 
     private val creatorById = ConcurrentHashMap<String, OFCreator>()
     private val creatorByName = ConcurrentHashMap<String, OFCreator>()

@@ -409,7 +409,7 @@ class FeedModel(
         val idx = list.indexOfFirst { it.id == gif.id }
         if (idx >= 0) {
             lastAppearedIndex = idx
-            val ctx = TinyTinyApplication.instance
+            val ctx = FapFeedApplication.instance
             val loader = coil.Coil.imageLoader(ctx)
             for (nextIdx in (idx + 1)..minOf(list.lastIndex, idx + 5)) {
                 val u = list[nextIdx].posterURL ?: list[nextIdx].imageURL ?: continue
@@ -930,7 +930,7 @@ class FeedModel(
     }
 
     private suspend fun loadDiskCache(key: String): List<Gif> = withContext(Dispatchers.IO) {
-        val dir = File(TinyTinyApplication.instance.cacheDir, "FeedDiskCache")
+        val dir = File(FapFeedApplication.instance.cacheDir, "FeedDiskCache")
         val f = File(dir, key.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80) + ".json")
         if (!f.exists()) return@withContext emptyList()
         CryptoBox.openCodable<List<Gif>>(f.readBytes()) ?: emptyList()
@@ -938,7 +938,7 @@ class FeedModel(
 
     private fun saveDiskCache(posts: List<Gif>, key: String) {
         scope.launch(Dispatchers.IO) {
-            val dir = File(TinyTinyApplication.instance.cacheDir, "FeedDiskCache").apply { mkdirs() }
+            val dir = File(FapFeedApplication.instance.cacheDir, "FeedDiskCache").apply { mkdirs() }
             val safeName = key.replace(Regex("[^A-Za-z0-9_-]"), "_").take(80) + ".json"
             val f = File(dir, safeName)
             val lock = diskCacheLocks.computeIfAbsent(safeName) { Any() }

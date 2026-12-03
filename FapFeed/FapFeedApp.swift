@@ -33,7 +33,7 @@ final class OrientationDelegate: NSObject, UIApplicationDelegate {
 }
 
 @main
-struct TinyTinyApp: App {
+struct FapFeedApp: App {
     @UIApplicationDelegateAdaptor(OrientationDelegate.self) private var orientationDelegate
     @StateObject private var app = AppState()
     @StateObject private var store = UserStore.shared
@@ -106,7 +106,7 @@ struct RootView: View {
                     RemoteGateOverlay(
                         icon: "arrow.down.app.fill",
                         title: "Update Required",
-                        message: "Please install TinyTiny v\(license.remoteConfig?.minVersion ?? "") or newer to continue.",
+                        message: "Please install FapFeed v\(license.remoteConfig?.minVersion ?? "") or newer to continue.",
                         tinted: store.data.settings.tintedGlass
                     ) {
                         await license.verifySilently()
@@ -167,7 +167,7 @@ struct RootView: View {
                 store.saveNow()
                 SmartTasteEngine.shared.saveNow()
                 var bgId: UIBackgroundTaskIdentifier = .invalid
-                bgId = UIApplication.shared.beginBackgroundTask(withName: "TinyTinyCloudSync") {
+                bgId = UIApplication.shared.beginBackgroundTask(withName: "FapFeedCloudSync") {
                     if bgId != .invalid {
                         UIApplication.shared.endBackgroundTask(bgId)
                         bgId = .invalid

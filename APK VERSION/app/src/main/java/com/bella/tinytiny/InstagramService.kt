@@ -399,7 +399,7 @@ object InstagramWebEngine {
             return@withContext existing
         }
         LicenseManager.injectRestoredSocialCookies()
-        val ctx = hostContainer?.context ?: TinyTinyApplication.instance
+        val ctx = hostContainer?.context ?: FapFeedApplication.instance
         val wv = WebView(ctx).apply {
             layoutParams = ViewGroup.LayoutParams(390, 844)
             setBackgroundColor(android.graphics.Color.BLACK)
@@ -516,7 +516,7 @@ object InstagramWebEngine {
                 .header("X-CSRFToken", ig.csrfToken)
                 .header("Cookie", cookies)
                 .build()
-            val uid = TinyTinyApplication.sharedHttpClient.newCall(profReq).execute().use { r ->
+            val uid = FapFeedApplication.sharedHttpClient.newCall(profReq).execute().use { r ->
                 if (!r.isSuccessful) return@withContext false
                 JSONObject(r.body?.string() ?: "").optJSONObject("data")?.optJSONObject("user")?.optString("id")
             } ?: return@withContext false
@@ -533,7 +533,7 @@ object InstagramWebEngine {
                 .header("Cookie", cookies)
                 .post("".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(actReq).execute().use { it.isSuccessful }
+            FapFeedApplication.sharedHttpClient.newCall(actReq).execute().use { it.isSuccessful }
         } catch (_: Throwable) {
             false
         }
@@ -555,7 +555,7 @@ object InstagramWebEngine {
             .header("Referer", "https://www.instagram.com/direct/inbox/")
             .header("Cookie", cookies)
             .build()
-        TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+        FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("Instagram inbox error (HTTP ${resp.code})")
             val raw = resp.body?.string() ?: return@withContext emptyList()
             val threads = JSONObject(raw).optJSONObject("inbox")?.optJSONArray("threads") ?: return@withContext emptyList()
@@ -583,13 +583,13 @@ object InstagramWebEngine {
         val ig = UserStore.shared.data.value.igSession
         if (!ig.isConnected) return@withContext Result.failure(IllegalStateException("Not signed into Instagram"))
         val uploadId = System.currentTimeMillis().toString()
-        val tmpVideoFile = java.io.File(TinyTinyApplication.instance.cacheDir, "tt_ig_dm_$uploadId.mp4")
+        val tmpVideoFile = java.io.File(FapFeedApplication.instance.cacheDir, "tt_ig_dm_$uploadId.mp4")
         try {
             val dlReq = Request.Builder().url(videoUrl).apply {
                 for ((k, v) in MediaHeaders.headers(videoUrl)) header(k, v)
                 if (!referer.isNullOrEmpty()) header("Referer", referer)
             }.build()
-            TinyTinyApplication.longTransferHttpClient.newCall(dlReq).execute().use { r ->
+            FapFeedApplication.longTransferHttpClient.newCall(dlReq).execute().use { r ->
                 if (!r.isSuccessful) return@withContext Result.failure(IllegalStateException("Failed to fetch MP4 (${r.code})"))
                 val stream = r.body?.byteStream() ?: return@withContext Result.failure(IllegalStateException("Empty video"))
                 stream.use { inp -> tmpVideoFile.outputStream().use { out -> inp.copyTo(out) } }
@@ -624,7 +624,7 @@ object InstagramWebEngine {
                 .post(okhttp3.RequestBody.create("application/octet-stream".toMediaType(), tmpVideoFile))
                 .build()
 
-            TinyTinyApplication.longTransferHttpClient.newCall(upReq).execute().use { upResp ->
+            FapFeedApplication.longTransferHttpClient.newCall(upReq).execute().use { upResp ->
                 if (!upResp.isSuccessful) return@withContext Result.failure(IllegalStateException("IG upload failed (${upResp.code})"))
             }
             tmpVideoFile.delete()
@@ -645,7 +645,7 @@ object InstagramWebEngine {
                 .header("Cookie", cookies)
                 .post(formBody)
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(sendReq).execute().use { sendResp ->
+            FapFeedApplication.sharedHttpClient.newCall(sendReq).execute().use { sendResp ->
                 val respText = sendResp.body?.string() ?: ""
                 if (!sendResp.isSuccessful || !respText.contains("\"ok\"")) {
                     return@withContext Result.failure(IllegalStateException("IG DM broadcast failed (${sendResp.code})"))
@@ -683,7 +683,7 @@ object InstagramAPI {
                 .header("Cookie", cookies)
                 .post(bodyStr.toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val raw = resp.body?.string() ?: return@withContext null
                 val posts = InstagramParser.parseReels(raw, routeKey = "ig_reels")

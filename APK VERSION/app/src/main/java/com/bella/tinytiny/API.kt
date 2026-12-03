@@ -13,7 +13,7 @@ import java.util.UUID
 class APIException(val code: Int, message: String) : Exception(message)
 
 object GoonedAPI {
-    private val client = TinyTinyApplication.sharedHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
 
     private suspend fun <T> get(
         path: String,

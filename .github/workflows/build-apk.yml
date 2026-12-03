@@ -1,4 +1,4 @@
-name: Build TinyTiny APK
+name: Build FapFeed APK
 
 on:
   push:
@@ -39,7 +39,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TinyTiny-apk
+          name: FapFeed-apk
           path: APK VERSION/app/build/outputs/apk/release/app-release.apk
 
       - name: Publish Latest APK Release Asset
@@ -47,9 +47,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp "APK VERSION/app/build/outputs/apk/release/app-release.apk" TinyTiny.apk
+          cp "APK VERSION/app/build/outputs/apk/release/app-release.apk" FapFeed.apk
+          # Keep old download links pointed at the current build.
+          cp FapFeed.apk TinyTiny.apk
           if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest TinyTiny.apk --clobber
+            gh release upload latest FapFeed.apk TinyTiny.apk --clobber
+            gh release edit latest --title "FapFeed Latest Builds"
           else
-            gh release create latest TinyTiny.apk --title "TinyTiny Latest Builds" --notes "Automated latest Android APK build"
+            gh release create latest FapFeed.apk TinyTiny.apk --title "FapFeed Latest Builds" --notes "Automated latest Android APK build"
           fi

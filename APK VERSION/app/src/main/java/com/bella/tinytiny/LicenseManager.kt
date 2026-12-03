@@ -117,8 +117,8 @@ object LicenseManager {
     private const val CLOCK_OFFSET_KEY = "tinytiny.server.clock.offset.v1"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = TinyTinyApplication.sharedHttpClient
-    private val transferClient = TinyTinyApplication.longTransferHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
+    private val transferClient = FapFeedApplication.longTransferHttpClient
     private val lastErrorReportAt = ConcurrentHashMap<String, Long>()
 
     val status = MutableStateFlow(LicenseStatus())
@@ -224,11 +224,11 @@ object LicenseManager {
     val deviceId: String
 
     private val fallbackPrefs by lazy {
-        TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences(PREFS_NAME + "_fb", Context.MODE_PRIVATE)
     }
 
     private val prefs by lazy {
-        val ctx = TinyTinyApplication.instance
+        val ctx = FapFeedApplication.instance
         try {
             val mk = MasterKey.Builder(ctx).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build()
             EncryptedSharedPreferences.create(
@@ -256,7 +256,7 @@ object LicenseManager {
     }
 
     init {
-        val ctx = TinyTinyApplication.instance
+        val ctx = FapFeedApplication.instance
         val uiPrefs = ctx.getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
         serverClockOffsetSec = java.lang.Double.longBitsToDouble(
             uiPrefs.getLong(CLOCK_OFFSET_KEY, java.lang.Double.doubleToRawLongBits(0.0))
@@ -301,7 +301,7 @@ object LicenseManager {
             val offset = srvTime - (System.currentTimeMillis() / 1000.0)
             serverClockOffsetSec = offset
             runCatching {
-                TinyTinyApplication.instance
+                FapFeedApplication.instance
                     .getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
                     .edit()
                     .putLong(CLOCK_OFFSET_KEY, java.lang.Double.doubleToRawLongBits(offset))
@@ -341,7 +341,7 @@ object LicenseManager {
 
     fun dismissAnnouncement(id: String) {
         dismissedAnnouncementId.value = id
-        TinyTinyApplication.instance.getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
+        FapFeedApplication.instance.getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
             .edit().putString(DISMISSED_ANN_KEY, id).apply()
     }
 

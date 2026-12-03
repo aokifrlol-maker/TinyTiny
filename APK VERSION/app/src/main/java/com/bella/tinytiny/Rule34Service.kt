@@ -101,7 +101,7 @@ data class Rule34TagSuggestion(
 
 object Rule34API {
     private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
-    private val client = TinyTinyApplication.sharedHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
     private val tasteTagPages = ConcurrentHashMap<String, Int>()
     private val savedTagPages = ConcurrentHashMap<String, Int>()
 
@@ -658,7 +658,7 @@ object Rule34API {
  */
 object Rule34VideoAPI {
     private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
-    private val client = TinyTinyApplication.sharedHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
     private val vpsFeedClient by lazy {
         client.newBuilder()
             .connectTimeout(5, TimeUnit.SECONDS)

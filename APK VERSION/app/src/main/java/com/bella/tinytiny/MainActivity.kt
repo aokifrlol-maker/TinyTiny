@@ -206,7 +206,7 @@ fun RootView() {
                 if (!LicenseManager.isAdmin && maint != null) {
                     RemoteGateOverlay("Maintenance", maint, Icons.Default.Build, userData.settings.tintedGlass) { LicenseManager.verifySilently() }
                 } else if (!LicenseManager.isAdmin && LicenseManager.isUpdateRequired) {
-                    RemoteGateOverlay("Update Required", "Please install TinyTiny v${remoteConfig?.minVersion ?: ""} or newer.", Icons.Default.SystemUpdate, userData.settings.tintedGlass) {
+                    RemoteGateOverlay("Update Required", "Please install FapFeed v${remoteConfig?.minVersion ?: ""} or newer.", Icons.Default.SystemUpdate, userData.settings.tintedGlass) {
                         LicenseManager.verifySilently()
                     }
                 }

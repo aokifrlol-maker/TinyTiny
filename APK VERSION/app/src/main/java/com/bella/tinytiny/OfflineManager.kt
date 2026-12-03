@@ -19,7 +19,7 @@ import java.io.FileOutputStream
 
 object OfflineManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val client = TinyTinyApplication.longTransferHttpClient
+    private val client = FapFeedApplication.longTransferHttpClient
 
     val activeDownloads = MutableStateFlow<Set<String>>(emptySet())
     val downloadProgress = MutableStateFlow<Map<String, Double>>(emptyMap())
@@ -27,7 +27,7 @@ object OfflineManager {
     val diskUsageText = MutableStateFlow("0 MB")
 
     private val vaultDir: File by lazy {
-        File(TinyTinyApplication.instance.filesDir, "OfflineVault").apply { mkdirs() }
+        File(FapFeedApplication.instance.filesDir, "OfflineVault").apply { mkdirs() }
     }
 
     private val stemToMediaPath = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -268,7 +268,7 @@ object OfflineManager {
                 "webp" -> "image/webp"
                 else -> "image/jpeg"
             }
-            val ctx = TinyTinyApplication.instance
+            val ctx = FapFeedApplication.instance
             val resolver = ctx.contentResolver
             val collection = if (isVideo) {
                 if (Build.VERSION.SDK_INT >= 29) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -283,7 +283,7 @@ object OfflineManager {
                 if (Build.VERSION.SDK_INT >= 29) {
                     put(
                         MediaStore.MediaColumns.RELATIVE_PATH,
-                        (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/TinyTiny"
+                        (if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/FapFeed"
                     )
                 }
             }

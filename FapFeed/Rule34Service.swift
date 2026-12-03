@@ -945,7 +945,7 @@ actor Rule34VideoAPI {
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 12
         cfg.httpAdditionalHeaders = [
-            "User-Agent": "TinyTiny-iOS/2.0",
+            "User-Agent": "FapFeed-iOS/2.0",
             "Accept": "application/json"
         ]
         return URLSession(configuration: cfg)

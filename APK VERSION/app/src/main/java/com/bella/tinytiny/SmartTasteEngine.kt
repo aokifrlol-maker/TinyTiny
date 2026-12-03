@@ -112,7 +112,7 @@ object AndroidVisualTasteAnalyzer {
         return try {
             val rb = Request.Builder().url(url)
             for ((k, v) in MediaHeaders.headers(url, includeReferer = true)) rb.header(k, v)
-            TinyTinyApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val bytes = resp.body?.bytes() ?: return null
                 val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
@@ -449,7 +449,7 @@ class SmartTasteEngine private constructor() {
     @Volatile private var suppressSaveDueToDecryptError = false
 
     private val tasteFile: File
-        get() = File(TinyTinyApplication.instance.filesDir, TASTE_FILENAME)
+        get() = File(FapFeedApplication.instance.filesDir, TASTE_FILENAME)
 
     init {
         var decryptFailed = false
@@ -531,7 +531,7 @@ class SmartTasteEngine private constructor() {
 
     private fun mirrorHiddenGendersToPrefs() {
         try {
-            TinyTinyApplication.instance
+            FapFeedApplication.instance
                 .getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
                 .edit()
                 .putString(HIDDEN_GENDERS_PREF, currentHiddenOFGendersCSV() ?: "")

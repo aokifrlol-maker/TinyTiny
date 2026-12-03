@@ -95,7 +95,7 @@ object RedditPersonalAPI {
                     .header("Accept", "application/json")
                     .get()
                     .build()
-                TinyTinyApplication.sharedHttpClient.newCall(oReq).execute().use { resp ->
+                FapFeedApplication.sharedHttpClient.newCall(oReq).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val raw = resp.body?.string()
                         if (!raw.isNullOrEmpty()) {
@@ -116,7 +116,7 @@ object RedditPersonalAPI {
                 .header("Cookie", cookieHeader)
                 .get()
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext null
                 val raw = resp.body?.string() ?: return@withContext null
                 val name = JSONObject(raw).optJSONObject("data")?.optString("name")?.trim()
@@ -155,7 +155,7 @@ object RedditPersonalAPI {
                 .header("Cookie", fullWebCookieHeader(rd))
                 .get()
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
                 val setCookies = resp.headers("Set-Cookie").joinToString("; ")
                 val m = Regex("token_v2=([^;\\s]+)").find(setCookies)
                 val token = m?.groupValues?.getOrNull(1)?.trim()
@@ -181,7 +181,7 @@ object RedditPersonalAPI {
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
                 resp.code to (if (resp.isSuccessful) resp.body?.string() else null)
             }
         } catch (_: Throwable) {
@@ -232,7 +232,7 @@ object RedditPersonalAPI {
                 .header("Sec-Fetch-Site", "same-origin")
                 .get()
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@withContext GoonedFeedResponse()
                 val raw = resp.body?.string() ?: return@withContext GoonedFeedResponse()
                 parseListing(raw)

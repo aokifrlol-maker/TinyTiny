@@ -2092,6 +2092,10 @@ fun GoonedSettingsModal(
                 SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
             }
 
+            SettingsCard("Home Screen Privacy", tinted) {
+                LauncherAppearanceSettings()
+            }
+
             // Playback & Appearance
             SettingsCard("Playback & Appearance", tinted) {
                 SettingSwitch("HD Video Quality", userData.settings.hd) { v -> UserStore.shared.updateSettings { it.copy(hd = v) } }

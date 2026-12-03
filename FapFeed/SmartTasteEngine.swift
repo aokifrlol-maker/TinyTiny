@@ -278,7 +278,7 @@ final class SmartTasteEngine: ObservableObject {
     var negativeVisualCount: Int { state.negativeVisualPrints.count }
 
     /// Posted whenever a batch of visual similarity scores finishes computing so FeedModel can re-rank the unviewed queue tail.
-    static let visualScoresUpdatedNotification = Notification.Name("TinyTiny.VisualScoresUpdated")
+    static let visualScoresUpdatedNotification = Notification.Name("FapFeed.VisualScoresUpdated")
 
     private static let hiddenOFGendersDefaultsKey = "tinytiny.of.hidden_genders.v1"
 

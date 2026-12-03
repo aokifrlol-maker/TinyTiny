@@ -1,5 +1,5 @@
 /**
- * TinyTiny License + Zero-Knowledge Backup + Encrypted Share Drop Worker
+ * FapFeed License + Zero-Knowledge Backup + Encrypted Share Drop Worker
  * Deploy on Cloudflare Workers (free tier) with a bound KV namespace `LICENSES`.
  *
  * Required Wrangler Secrets (never commit secrets into source control!):
@@ -281,7 +281,7 @@ async function sendTelegramBinaryFile(env, chatId, sourceUrl, filename, caption 
   if (!env.TELEGRAM_BOT_TOKEN) return { ok: false, error: "no_token" };
   try {
     const dl = await fetch(sourceUrl, {
-      headers: { "User-Agent": "TinyTiny-Worker" },
+      headers: { "User-Agent": "FapFeed-Worker" },
       redirect: "follow",
     });
     if (!dl.ok) return { ok: false, error: `download_${dl.status}` };
@@ -544,7 +544,7 @@ async function buildHomeMenu(env) {
   if (cfg.minVersion) statusBits.push(`📱 Min Ver: <b>v${escapeHtmlTg(cfg.minVersion)}</b>`);
   if (cfg.announcement) statusBits.push(`📢 Banner: <i>${escapeHtmlTg(cfg.announcement)}</i>`);
   const text = [
-    `<b>TinyTiny Admin Panel</b>`,
+    `<b>FapFeed Admin Panel</b>`,
     `Every command is a button — zero typing required.`,
     statusBits.length ? `\n${statusBits.join("\n")}` : null,
   ]
@@ -686,10 +686,9 @@ async function buildErrorsText(env) {
 }
 
 async function sendLatestBuildsToTelegram(env, chatId) {
-  const apkUrl = "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.apk";
-  const apkFallbackUrl = "https://raw.githubusercontent.com/aokifrlol-maker/TinyTiny/main/APK%20VERSION/TinyTiny.apk";
-  const ipaUrl = "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.ipa";
-  const ghHeaders = { "User-Agent": "TinyTiny-Worker" };
+  const apkUrl = "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk";
+  const ipaUrl = "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa";
+  const ghHeaders = { "User-Agent": "FapFeed-Worker" };
   if (env.GITHUB_TOKEN) ghHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
   let commitShort = "main";
   try {
@@ -707,28 +706,19 @@ async function sendLatestBuildsToTelegram(env, chatId) {
     inline_keyboard: [[{ text: "🏠 Back to Menu", callback_data: "menu:home" }]],
   };
 
-  let apkRes = await sendTelegramBinaryFile(
+  const apkRes = await sendTelegramBinaryFile(
     env,
     chatId,
     apkUrl,
-    "TinyTiny.apk",
-    `🤖 <b>TinyTiny Android APK</b> (<code>${escapeHtmlTg(commitShort)}</code>)`
+    "FapFeed.apk",
+    `🤖 <b>FapFeed Android APK</b> (<code>${escapeHtmlTg(commitShort)}</code>)`
   );
-  if (!apkRes.ok && String(apkRes.error || "").startsWith("download_404")) {
-    apkRes = await sendTelegramBinaryFile(
-      env,
-      chatId,
-      apkFallbackUrl,
-      "TinyTiny.apk",
-      `🤖 <b>TinyTiny Android APK</b> (<code>${escapeHtmlTg(commitShort)}</code>)`
-    );
-  }
   const ipaRes = await sendTelegramBinaryFile(
     env,
     chatId,
     ipaUrl,
-    "TinyTiny.ipa",
-    `🍎 <b>TinyTiny iOS IPA</b> (<code>${escapeHtmlTg(commitShort)}</code>)`,
+    "FapFeed.ipa",
+    `🍎 <b>FapFeed iOS IPA</b> (<code>${escapeHtmlTg(commitShort)}</code>)`,
     menuKb
   );
   if (!apkRes.ok || !ipaRes.ok) {
@@ -836,7 +826,7 @@ async function buildUsersStatsMessage(env) {
       .join("\n") || "  • No device telemetry yet";
 
   return [
-    `<b>TinyTiny Fleet &amp; Users</b>`,
+    `<b>FapFeed Fleet &amp; Users</b>`,
     `Total Keys: <b>${all.length}</b> (${admins} admin)`,
     `Active: <b>${active}</b> · Unused: <b>${unused}</b> · Expired: <b>${expired}</b> · Revoked: <b>${revoked}</b>`,
     `Active Devices: <b>${active24h}</b> (24h) · <b>${active7d}</b> (7d)`,
@@ -1045,7 +1035,7 @@ async function handleTelegramUpdate(env, update) {
       }
       if (sub === "help") {
         const helpText = [
-          "<b>TinyTiny Commands (All available as Buttons!)</b>",
+          "<b>FapFeed Commands (All available as Buttons!)</b>",
           "<code>/menu</code> · <code>/users</code> · <code>/allkeys</code> · <code>/myid</code>",
           "<code>/info KEY</code> · <code>/find query</code> · <code>/builds</code>",
           "<code>/gen 30d [maxDev] [note]</code> · <code>/genadmin ...</code>",
@@ -1353,7 +1343,7 @@ async function handleTelegramUpdate(env, update) {
       await env.LICENSES.put(`igdrop:${dropId}`, JSON.stringify({ mp4Url: mp4Info.mp4Url, title: mp4Info.title || "Video", createdAt: nowSec() }), { expirationTtl: DAY_SEC });
       const openUrl = `${getPublicBaseUrl(env)}/ig/${dropId}`;
       await sendTelegram(env, chatId, `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\n${openUrl}`, {
-        inline_keyboard: [[{ text: "📤 Open in TinyTiny", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
+        inline_keyboard: [[{ text: "📤 Open in FapFeed", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
       });
       return new Response("ok");
     }
@@ -1468,7 +1458,7 @@ async function handleTelegramUpdate(env, update) {
       await env.LICENSES.put(`igdrop:${dropId}`, JSON.stringify({ mp4Url: mp4Info.mp4Url, title: mp4Info.title || "Video", createdAt: nowSec() }), { expirationTtl: DAY_SEC });
       const openUrl = `${getPublicBaseUrl(env)}/ig/${dropId}`;
       await sendTelegram(env, chatId, `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\n${openUrl}`, {
-        inline_keyboard: [[{ text: "📤 Open in TinyTiny", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
+        inline_keyboard: [[{ text: "📤 Open in FapFeed", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
       });
       return new Response("ok");
     }
@@ -1541,7 +1531,7 @@ async function handleTelegramUpdate(env, update) {
       env,
       chatId,
       [
-        "<b>TinyTiny Slash Commands</b>",
+        "<b>FapFeed Slash Commands</b>",
         "<code>/menu</code> — Open button panel",
         "<code>/users</code> — Fleet &amp; iPhone/iOS breakdown",
         "<code>/allkeys</code> — Browse all keys",
@@ -1968,7 +1958,7 @@ async function handleTelegramUpdate(env, update) {
     await sendTelegram(
       env,
       chatId,
-      `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\nTap below to list your IG DMs &amp; Group Chats in TinyTiny:\n${openUrl}`
+      `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\nTap below to list your IG DMs &amp; Group Chats in FapFeed:\n${openUrl}`
     );
     return new Response("ok");
   }
@@ -2029,7 +2019,7 @@ async function fetchSeedrAccountInfo(env, overrideCreds = null) {
   // 1) Try Seedr REST API /api/folder (falls through to WebDAV PROPFIND if 401/unavailable)
   try {
     const r = await fetch("https://www.seedr.cc/api/folder", {
-      headers: { Authorization: auth, Accept: "application/json", "User-Agent": "TinyTiny-Worker/1.0" },
+      headers: { Authorization: auth, Accept: "application/json", "User-Agent": "FapFeed-Worker/1.0" },
     });
     if (r.ok) {
       const data = await r.json().catch(() => null);
@@ -2149,7 +2139,7 @@ function renderShareLandingHTML(shareId) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>TinyTiny Shared Collection</title>
+<title>FapFeed Shared Collection</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; background:#09090d; color:#fff; font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif; min-height:100vh; padding:24px 16px 60px; }
@@ -2173,11 +2163,11 @@ function renderShareLandingHTML(shareId) {
   <div class="wrap">
     <div class="header">
       <div>
-        <h1 id="dropTitle">TinyTiny Shared Drop</h1>
+        <h1 id="dropTitle">FapFeed Shared Drop</h1>
         <p class="sub" id="dropSub">End-to-end encrypted with AES-256-GCM. Decrypted locally in your browser.</p>
       </div>
       <div class="actions">
-        <a id="openBtn" class="btn" href="#">Open in TinyTiny</a>
+        <a id="openBtn" class="btn" href="#">Open in FapFeed</a>
         <button id="copyBtn" class="btn secondary">Copy Drop Code</button>
       </div>
     </div>
@@ -2316,7 +2306,7 @@ function renderShareLandingHTML(shareId) {
           statusEl.style.display = "none";
           galleryEl.appendChild(renderPostCard({
             title: payload.title || payload.fileName || "Encrypted Video",
-            author: "TinyTiny Drop",
+            author: "FapFeed Drop",
             mediaType: isImg ? "image" : "video",
             mediaUrl: blobUrl,
             muxedUrl: blobUrl
@@ -2324,7 +2314,7 @@ function renderShareLandingHTML(shareId) {
           return;
         }
 
-        statusEl.textContent = "Tap Open in TinyTiny to view this drop.";
+        statusEl.textContent = "Tap Open in FapFeed to view this drop.";
       } catch (e) {
         statusEl.textContent = "Could not decrypt drop (" + (e && e.message ? e.message : "invalid key") + ").";
       }
@@ -2463,7 +2453,7 @@ function renderDirectVideoHTML(id, meta) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${safeName} · TinyTiny Direct</title>
+<title>${safeName} · FapFeed Direct</title>
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: radial-gradient(circle at top, #220b15, #090609 65%); color: #fff; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
@@ -3222,7 +3212,7 @@ export default {
       if (!rec.admin) return json({ ok: false, error: "Admin license required." }, 403);
 
       const id = randomId(10);
-      const rawTitle = String(body.title || "TinyTiny Video").trim().slice(0, 90);
+      const rawTitle = String(body.title || "FapFeed Video").trim().slice(0, 90);
       const baseName = rawTitle.replace(/[^a-zA-Z0-9._ -]/g, "").trim() || "video";
       const filename = baseName.toLowerCase().endsWith(".mp4") ? baseName : `${baseName}.mp4`;
 
@@ -3298,7 +3288,7 @@ export default {
       const size = Number(body.size || 0);
       const chunkCount = Number(body.chunkCount || 0);
       const chunkSize = Number(body.chunkSize || pending.chunkSize || 8 * 1024 * 1024);
-      const rawTitle = String(body.title || pending.filename || "TinyTiny Video").trim().slice(0, 90);
+      const rawTitle = String(body.title || pending.filename || "FapFeed Video").trim().slice(0, 90);
       const baseName = rawTitle.replace(/[^a-zA-Z0-9._ -]/g, "").trim() || "video";
       const filename = baseName.toLowerCase().endsWith(".mp4") ? baseName : `${baseName}.mp4`;
 
@@ -3385,7 +3375,7 @@ export default {
       }
 
       const isHls = Boolean(parsedUrl && (parsedUrl.pathname.toLowerCase().endsWith(".m3u8") || rawVideoUrl.toLowerCase().includes(".m3u8")));
-      const rawTitle = String(body.title || "TinyTiny Video").trim().slice(0, 90);
+      const rawTitle = String(body.title || "FapFeed Video").trim().slice(0, 90);
       const baseName = rawTitle.replace(/[^a-zA-Z0-9._ -]/g, "").trim() || "video";
       const ext = isHls ? ".m3u8" : ".mp4";
       const filename = baseName.toLowerCase().endsWith(ext) ? baseName : `${baseName}${ext}`;
@@ -3839,7 +3829,7 @@ export default {
       const id = path.slice(4).replace(/[^a-z0-9]/gi, "");
       const deepLink = `tinytiny://directig/${id}`;
       return new Response(
-        `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open TinyTiny</title><meta http-equiv="refresh" content="0;url=${deepLink}"><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070306;color:#fff;font-family:-apple-system,sans-serif;text-align:center;padding:24px;}a{display:inline-block;margin-top:16px;padding:14px 24px;border-radius:999px;background:#f73677;color:#fff;font-weight:700;text-decoration:none;}</style></head><body><div><h2>Send MP4 to Instagram</h2><p>Opening TinyTiny IG DM/Group Picker...</p><a href="${deepLink}">Open in TinyTiny</a></div><script>location.href="${deepLink}";</script></body></html>`,
+        `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open FapFeed</title><meta http-equiv="refresh" content="0;url=${deepLink}"><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070306;color:#fff;font-family:-apple-system,sans-serif;text-align:center;padding:24px;}a{display:inline-block;margin-top:16px;padding:14px 24px;border-radius:999px;background:#f73677;color:#fff;font-weight:700;text-decoration:none;}</style></head><body><div><h2>Send MP4 to Instagram</h2><p>Opening FapFeed IG DM/Group Picker...</p><a href="${deepLink}">Open in FapFeed</a></div><script>location.href="${deepLink}";</script></body></html>`,
         { headers: { "Content-Type": "text/html; charset=utf-8" } }
       );
     }
@@ -3899,25 +3889,24 @@ export default {
 
     // AltStore / SideStore Auto-Update Source JSON + App Latest Metadata
     if (request.method === "GET" && path === "/apps.json") {
-      const cfg = await getRemoteConfig(env);
-      const ver = cfg.minVersion || "1.7.2";
+      const ver = "1.7.3";
       return json({
-        name: "TinyTiny Official",
+        name: "FapFeed Official",
         identifier: "com.bella.tinytiny.source",
         apps: [
           {
-            name: "TinyTiny",
-            bundleIdentifier: "com.bella.tinytiny",
-            developerName: "TinyTiny",
+            name: "FapFeed",
+            bundleIdentifier: "com.tinytiny.calc",
+            developerName: "FapFeed",
             localizedDescription: "Private multi-source media feed with algorithm studio, Watchit, and encrypted vault.",
-            iconURL: "https://raw.githubusercontent.com/aokifrlol-maker/TinyTiny/main/TinyTiny/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+            iconURL: "https://raw.githubusercontent.com/aokifrlol-maker/TinyTiny/main/FapFeed/Assets.xcassets/AppIcon.appiconset/icon.png",
             tintColor: "F43F73",
             versions: [
               {
                 version: ver,
                 date: new Date().toISOString().slice(0, 10),
-                localizedDescription: "Latest TinyTiny iOS release.",
-                downloadURL: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.ipa",
+                localizedDescription: "Latest FapFeed iOS release.",
+                downloadURL: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
                 size: 3200000,
               },
             ],
@@ -3931,8 +3920,8 @@ export default {
       return json({
         ok: true,
         minVersion: cfg.minVersion || null,
-        apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.apk",
-        ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.ipa",
+        apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
+        ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
       });
     }
@@ -4269,7 +4258,7 @@ export default {
 async function autoDeliverLatestBuildsToTelegram(env) {
   if (!env.TELEGRAM_BOT_TOKEN || !env.ADMIN_USER_ID) return;
   try {
-    const ghHeaders = { "User-Agent": "TinyTiny-Worker" };
+    const ghHeaders = { "User-Agent": "FapFeed-Worker" };
     if (env.GITHUB_TOKEN) ghHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
     const r = await fetch("https://api.github.com/repos/aokifrlol-maker/TinyTiny/actions/workflows/build.yml/runs?per_page=1", {
       headers: ghHeaders,
@@ -4716,7 +4705,7 @@ async function syncWatchitFolder(env, baseUrl, notifyEvenIfEmpty = false) {
 }
 
 function renderWatchitHTML(id, meta) {
-  const rawTitle = String(meta.title || meta.filename || "TinyTiny Video").replace(/\.mp4$/i, "");
+  const rawTitle = String(meta.title || meta.filename || "FapFeed Video").replace(/\.mp4$/i, "");
   const safeTitle = rawTitle
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -4988,7 +4977,7 @@ function renderWatchitHTML(id, meta) {
         <span class="brand-mark" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.5h10M8 4.5v7.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </span>
-        <span>TinyTiny</span>
+        <span>FapFeed</span>
         <span class="brand-sub">/ Watchit</span>
       </div>
       <div class="nav-meta">
@@ -5128,7 +5117,7 @@ function renderAdminDashboardHTML() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark">
-<title>TinyTiny — Command</title>
+<title>FapFeed — Command</title>
 <style>
   :root {
     --bg-0: #000000;
@@ -5823,7 +5812,7 @@ function renderAdminDashboardHTML() {
         <span class="brand-mark" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.5h10M8 4.5v7.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         </span>
-        <span>TinyTiny</span>
+        <span>FapFeed</span>
       </a>
 
       <nav class="nav-links hidden" id="navLinks" aria-label="Primary">
@@ -5849,7 +5838,7 @@ function renderAdminDashboardHTML() {
 
   <!-- Cinematic Minimal Sign-In -->
   <section id="loginBox" class="auth-wrap">
-    <div class="auth-eyebrow">TinyTiny Infrastructure</div>
+    <div class="auth-eyebrow">FapFeed Infrastructure</div>
     <h1 class="auth-title">Command, refined.</h1>
     <p class="auth-sub">Authenticate with your Admin License Key to manage devices, keys, Watchit media pipelines, Seedr storage, and live VPS telemetry.</p>
     <form class="auth-form" id="loginForm">
@@ -6054,7 +6043,7 @@ function renderAdminDashboardHTML() {
 
     <footer class="footer">
       <div class="container footer-inner">
-        <span>TinyTiny Command · Cloudflare D1 + Zero-Log GCP Media Node</span>
+        <span>FapFeed Command · Cloudflare D1 + Zero-Log GCP Media Node</span>
         <span>RAM-only transcode cache · No access logging</span>
       </div>
     </footer>

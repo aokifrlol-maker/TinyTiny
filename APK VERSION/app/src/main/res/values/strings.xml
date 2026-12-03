@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">TinyTiny</string>
+    <string name="app_name">FapFeed</string>
+    <string name="launcher_calc">Calc</string>
+    <string name="launcher_notes">Notes</string>
 </resources>

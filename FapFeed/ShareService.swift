@@ -59,7 +59,7 @@ final class ShareService: ObservableObject {
     }
 
     /// Creates an AES-256-GCM encrypted multi-video collection share URL (`https://.../s/<id>#k=<key>`).
-    /// Recipients can watch all shared videos in any browser or open the full collection inside TinyTiny.
+    /// Recipients can watch all shared videos in any browser or open the full collection inside FapFeed.
     func createEncryptedCollectionShareLink(for posts: [Gif], title: String? = nil) async -> (link: String, code: String)? {
         guard !posts.isEmpty else { return nil }
         if posts.count == 1, let single = posts.first {
@@ -138,7 +138,7 @@ final class ShareService: ObservableObject {
         let base = LicenseManager.shared.normalizedBaseURL
         let licKey = LicenseManager.shared.status.licenseKey
         let devId = LicenseManager.shared.deviceId
-        let title = post.title ?? post.author ?? "TinyTiny Video"
+        let title = post.title ?? post.author ?? "FapFeed Video"
         let maxBytes: Int64 = 500 * 1024 * 1024
 
         // 1. Obtain a local MP4 file (reuse Offline Vault copy if downloaded, otherwise stream-download on device IP)
@@ -532,14 +532,14 @@ struct ShareItemSheet: View {
                         }
                     }
 
-                    // 1. Copy / Send Encrypted TinyTiny Drop Link (for another TinyTiny user)
+                    // 1. Copy / Send Encrypted FapFeed Drop Link (for another FapFeed user)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Image(systemName: "paperplane.fill").foregroundStyle(Theme.accentBright)
                             Text("Send to Another User (Encrypted Drop)")
                                 .font(.system(size: 15, weight: .bold))
                         }
-                        Text("Encrypts this clip end-to-end and generates a secret TinyTiny drop link & code.")
+                        Text("Encrypts this clip end-to-end and generates a secret FapFeed drop link & code.")
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.68))
 
@@ -891,7 +891,7 @@ struct ShareCollectionSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Share \(posts.count) Video\(posts.count == 1 ? "" : "s")")
                                 .font(.system(size: 20, weight: .bold))
-                            Text("Anyone with this link can watch in browser or TinyTiny")
+                            Text("Anyone with this link can watch in browser or FapFeed")
                                 .font(.caption)
                                 .foregroundStyle(.white.opacity(0.65))
                         }
@@ -921,7 +921,7 @@ struct ShareCollectionSheet: View {
 
                         if let link = generatedLink {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Share URL (Web + TinyTiny)")
+                                Text("Share URL (Web + FapFeed)")
                                     .font(.caption2.bold())
                                     .foregroundStyle(.white.opacity(0.65))
                                 HStack {

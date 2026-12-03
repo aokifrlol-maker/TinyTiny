@@ -64,7 +64,7 @@ data class DirectIGDropPayload(
 )
 
 object ShareService {
-    private val client = TinyTinyApplication.longTransferHttpClient
+    private val client = FapFeedApplication.longTransferHttpClient
 
     val pendingReceivedPost = MutableStateFlow<Gif?>(null)
     val pendingReceivedPosts = MutableStateFlow<List<Gif>?>(null)
@@ -272,7 +272,7 @@ object ShareService {
             try {
                 val plainBytes = Base64.decode(payload.inlineBase64, Base64.DEFAULT)
                 val safeExt = (payload.fileExtension ?: "mp4").lowercase().filter { it.isLetterOrDigit() }.take(8).ifEmpty { "mp4" }
-                val local = File(TinyTinyApplication.instance.cacheDir, "tt_drop_${UUID.randomUUID().toString().take(8)}.$safeExt")
+                val local = File(FapFeedApplication.instance.cacheDir, "tt_drop_${UUID.randomUUID().toString().take(8)}.$safeExt")
                 local.writeBytes(plainBytes)
                 val localStr = "file://${local.absolutePath}"
                 val synth = Gif(
@@ -305,7 +305,7 @@ object ShareService {
                             val cipher = resp.body?.bytes() ?: return "Empty blob."
                             val plainBytes = CryptoBox.open(cipher, key)
                             val safeExt = (payload.fileExtension ?: "mp4").lowercase().filter { it.isLetterOrDigit() }.take(8).ifEmpty { "mp4" }
-                            val local = File(TinyTinyApplication.instance.cacheDir, "tt_drop_${UUID.randomUUID().toString().take(8)}.$safeExt")
+                            val local = File(FapFeedApplication.instance.cacheDir, "tt_drop_${UUID.randomUUID().toString().take(8)}.$safeExt")
                             local.writeBytes(plainBytes)
                             val localStr = "file://${local.absolutePath}"
                             val synth = Gif(
@@ -343,7 +343,7 @@ object ShareService {
     }
 
     private val watchitClient: okhttp3.OkHttpClient by lazy {
-        TinyTinyApplication.longTransferHttpClient.newBuilder()
+        FapFeedApplication.longTransferHttpClient.newBuilder()
             .connectTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(15, java.util.concurrent.TimeUnit.MINUTES)
             .writeTimeout(15, java.util.concurrent.TimeUnit.MINUTES)
@@ -358,7 +358,7 @@ object ShareService {
         val base = LicenseManager.normalizedBaseURL
         val licKey = LicenseManager.status.value.licenseKey
         val devId = LicenseManager.deviceId
-        val title = gif.title ?: gif.author ?: "TinyTiny Video"
+        val title = gif.title ?: gif.author ?: "FapFeed Video"
         val maxBytes = 500L * 1024L * 1024L
 
         var localFile: File? = null
@@ -384,7 +384,7 @@ object ShareService {
             withContext(Dispatchers.Main) { onProgress?.invoke("Downloading video on device...") }
             outer@ for (cand in mp4Candidates.take(3)) {
                 for (useRef in listOf(true, false)) {
-                    val tmp = File(TinyTinyApplication.instance.cacheDir, "tt_watchit_${UUID.randomUUID()}.mp4")
+                    val tmp = File(FapFeedApplication.instance.cacheDir, "tt_watchit_${UUID.randomUUID()}.mp4")
                     try {
                         val rb = Request.Builder().url(cand)
                         for ((k, v) in MediaHeaders.headers(cand, includeReferer = useRef)) rb.header(k, v)
@@ -631,7 +631,7 @@ fun ShareItemSheet(gif: Gif, onDismiss: () -> Unit) {
                         Button(
                             onClick = {
                                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("TinyTiny Drop", link ?: code))
+                                cm.setPrimaryClip(ClipData.newPlainText("FapFeed Drop", link ?: code))
                                 copied = true
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Theme.accent)
@@ -846,7 +846,7 @@ fun ShareCollectionSheet(posts: List<Gif>, title: String? = null, onDismiss: () 
                         Button(
                             onClick = {
                                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("TinyTiny Collection", link ?: code))
+                                cm.setPrimaryClip(ClipData.newPlainText("FapFeed Collection", link ?: code))
                                 copied = true
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Theme.accent)
@@ -912,7 +912,7 @@ fun ReceiveDropSheet(onDismiss: () -> Unit, onOpenPost: ((Gif) -> Unit)? = null)
                         if (res != null) {
                             uploadedLink = res.first
                             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("TinyTiny Drop", res.first))
+                            cm.setPrimaryClip(ClipData.newPlainText("FapFeed Drop", res.first))
                         } else {
                             err = "Upload failed (file must be under 90 MB)."
                         }

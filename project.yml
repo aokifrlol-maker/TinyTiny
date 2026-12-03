@@ -1,4 +1,4 @@
-name: TinyTiny
+name: FapFeed
 options:
   bundleIdPrefix: com.tinytiny
   deploymentTarget:
@@ -6,16 +6,16 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.7.2"
-    CURRENT_PROJECT_VERSION: "172"
+    MARKETING_VERSION: "1.7.3"
+    CURRENT_PROJECT_VERSION: "173"
 targets:
-  TinyTiny:
+  FapFeed:
     type: application
     platform: iOS
     sources:
-      - TinyTiny
+      - FapFeed
     info:
-      path: TinyTiny/Info.plist
+      path: FapFeed/Info.plist
       properties:
         # Discreet name shown under the icon. Change this to whatever you want.
         CFBundleDisplayName: Calc
@@ -43,6 +43,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tinytiny.calc
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "CalcIcon NotesIcon"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Manual

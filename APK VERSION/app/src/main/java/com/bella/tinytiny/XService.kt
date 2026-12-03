@@ -657,7 +657,7 @@ class XWebLane(private val laneName: String) {
             return@withContext existing
         }
         LicenseManager.injectRestoredSocialCookies()
-        val ctx = hostContainer?.context ?: TinyTinyApplication.instance
+        val ctx = hostContainer?.context ?: FapFeedApplication.instance
         val wv = WebView(ctx).apply {
             layoutParams = ViewGroup.LayoutParams(390, 844)
             setBackgroundColor(android.graphics.Color.BLACK)
@@ -741,7 +741,7 @@ class XWebLane(private val laneName: String) {
                 }
             }
             if (x.ct0.isNotEmpty()) rb.header("x-csrf-token", x.ct0)
-            TinyTinyApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
+            FapFeedApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
                 if (resp.code == 429) {
                     rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
                     return@withContext null
@@ -901,7 +901,7 @@ class XWebLane(private val laneName: String) {
                 .header("Referer", "https://x.com/$clean")
                 .post("screen_name=${URLEncoder.encode(clean, "UTF-8")}".toRequestBody("application/x-www-form-urlencoded".toMediaType()))
                 .build()
-            TinyTinyApplication.sharedHttpClient.newCall(req).execute().use { it.isSuccessful }
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { it.isSuccessful }
         } catch (_: Throwable) {
             false
         }

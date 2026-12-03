@@ -30,7 +30,7 @@ object LongVideoAPI {
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
-    private val client = TinyTinyApplication.sharedHttpClient
+    private val client = FapFeedApplication.sharedHttpClient
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val resolvedCache = ConcurrentHashMap<String, Pair<List<String>, Long>>()
 

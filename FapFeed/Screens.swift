@@ -2201,7 +2201,7 @@ struct GoonedSettingsModal: View {
     @State private var expandedSection: SettingsSection? = .accounts
 
     enum SettingsSection: String, Hashable {
-        case accounts, algorithm, playback, appearance, vault
+        case accounts, algorithm, playback, appearance, privacy, vault
     }
 
     private let delays = [3, 6, 10, 15]
@@ -2657,6 +2657,15 @@ struct GoonedSettingsModal: View {
                         }
 
                         // 4. APPEARANCE DROPDOWN
+                        settingsDropdown(
+                            .privacy,
+                            icon: "app.badge",
+                            title: "Home Screen Privacy",
+                            summary: "Change the app icon or set up a shortcut"
+                        ) {
+                            LauncherAppearanceSettings()
+                        }
+
                         settingsDropdown(
                             .appearance,
                             icon: "drop.fill",

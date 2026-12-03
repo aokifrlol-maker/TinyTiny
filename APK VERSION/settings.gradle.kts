@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TinyTiny"
+rootProject.name = "FapFeed"
 include(":app")

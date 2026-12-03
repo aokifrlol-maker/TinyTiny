@@ -37,7 +37,7 @@ object CryptoBox {
     private var cachedSeedrKey: ByteArray? = null
 
     private fun openEncryptedPrefs(): SharedPreferences? {
-        val context = TinyTinyApplication.instance
+        val context = FapFeedApplication.instance
         return try {
             val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -89,7 +89,7 @@ object CryptoBox {
             }
         }
         // One-time read of legacy fallback if it exists, migrating into EncryptedSharedPreferences
-        val legacyPrefs = TinyTinyApplication.instance.getSharedPreferences(PREFS_NAME + "_fallback", Context.MODE_PRIVATE)
+        val legacyPrefs = FapFeedApplication.instance.getSharedPreferences(PREFS_NAME + "_fallback", Context.MODE_PRIVATE)
         val legacyVal = legacyPrefs.getString(LOCAL_VAULT_KEY_PREF, null)
         if (!legacyVal.isNullOrEmpty()) {
             val decoded = importKeyBase64URL(legacyVal)

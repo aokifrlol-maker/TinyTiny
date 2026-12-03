@@ -1,6 +1,6 @@
-# TinyTiny Android ↔ iOS Exhaustive Line-by-Line Parity Audit (Complete Unabridged Edition)
+# FapFeed Android ↔ iOS Exhaustive Line-by-Line Parity Audit (Complete Unabridged Edition)
 
-> **Scope:** Every single line of all **19 iOS Swift files** (`TinyTiny/*.swift`) compared 1:1 against all **19 Android Kotlin files** (`APK VERSION/app/src/main/java/com/bella/tinytiny/*.kt`) + `AndroidManifest.xml`, `build.gradle.kts`, `proguard-rules.pro`, and `res/*`.
+> **Scope:** Every single line of all **19 iOS Swift files** (`FapFeed/*.swift`) compared 1:1 against all **19 Android Kotlin files** (`APK VERSION/app/src/main/java/com/bella/tinytiny/*.kt`) + `AndroidManifest.xml`, `build.gradle.kts`, `proguard-rules.pro`, and `res/*`.
 > **Total Discrepancies & Bugs Cataloged:** **185+ verified, line-numbered items across all 20 audit sections.**
 > **Hard Constraint:** NEVER break existing iOS code or iOS Cloudflare KV cloud saves (`backup:<KEY>`).
 > **Status:** Complete audit — awaiting user greenlight before modifying any code.
@@ -17,7 +17,7 @@
 7. [`ShareService.swift` vs `ShareService.kt`](#7-shareserviceswift-vs-shareservicekt)
 8. [`Security.swift` vs `Security.kt`](#8-securityswift-vs-securitykt)
 9. [`OfflineManager.swift` vs `OfflineManager.kt`](#9-offlinemanagerswift-vs-offlinemanagerkt)
-10. [`TinyTinyApp.swift` vs `TinyTinyApplication.kt` + `MainActivity.kt`](#10-tinytinyappswift-vs-tinytinyapplicationkt--mainactivitykt)
+10. [`FapFeedApp.swift` vs `FapFeedApplication.kt` + `MainActivity.kt`](#10-tinytinyappswift-vs-tinytinyapplicationkt--mainactivitykt)
 11. [`FeedView.swift` vs `FeedView.kt`](#11-feedviewswift-vs-feedviewkt)
 12. [`Screens.swift` vs `Screens.kt`](#12-screensswift-vs-screenskt)
 13. [`FeedModel.swift` vs `FeedModel.kt`](#13-feedmodelswift-vs-feedmodelkt)
@@ -35,7 +35,7 @@
 ## 1. Android Build, Manifest, ProGuard & Resources
 
 - [ ] **`AndroidManifest.xml:17` — CRITICAL Cleartext HTTP Block:** `android:usesCleartextTraffic="false"` with NO `android:networkSecurityConfig`. Any `http://` media URL (allowed by `Models.kt:238`) or HTTP redirect from scraped CDNs fails in OkHttp, ExoPlayer, Coil, and WebView with `Cleartext HTTP traffic not permitted`. Fix: add `res/xml/network_security_config.xml` (or enable cleartext for media CDNs) and reference it in the manifest.
-- [ ] **`AndroidManifest.xml:11-17` — Missing App Icon:** No `android:icon` or `android:roundIcon` and no `mipmap`/`drawable` icon resources in `res/` — APK installs with the default green Android robot icon instead of the TinyTiny logo.
+- [ ] **`AndroidManifest.xml:11-17` — Missing App Icon:** No `android:icon` or `android:roundIcon` and no `mipmap`/`drawable` icon resources in `res/` — APK installs with the default green Android robot icon instead of the FapFeed logo.
 - [ ] **`AndroidManifest.xml:21` — Incomplete `configChanges`:** Only declares `orientation|screenSize|screenLayout|keyboardHidden` — missing `smallestScreenSize|uiMode|density` (split-screen, foldable, or system dark-mode changes destroy & recreate `MainActivity`, wiping all in-memory `FeedModel` state).
 - [ ] **`res/xml/file_paths.xml:1-5` — Overly Broad FileProvider Scope:** Exposes entire `<files-path path="."/>` (including encrypted stores!) instead of restricting to `OfflineVault/` and `cache/`. Also `FileProvider` is declared in `AndroidManifest.xml:38-46` but **never referenced anywhere in Kotlin** (local file sharing in `ShareItemSheet` is unwired).
 - [ ] **`proguard-rules.pro:1-3` — R8/ProGuard Stripping Bugs:** Missing `-keepattributes *Annotation*, JavascriptInterface, InnerClasses, EnclosingMethod`, missing `-keepclassmembers class * { @android.webkit.JavascriptInterface <methods>; }` (would silently destroy X & IG JS bridges if `isMinifyEnabled = true`), and missing `-dontwarn org.bouncycastle.**, org.openjsse.**, javax.annotation.**`.
@@ -47,7 +47,7 @@
 
 - [ ] **Missing `Lossy<T>` Decoding Wrapper (`API.swift:43`, `Models.swift:11-14` vs `API.kt:65, 83, 91, 99, 107, 116, 120`):** A single malformed `Gif` or `GoonedSearchItem` in any feed/search JSON array crashes the **entire** request with `SerializationException` on Android; iOS silently drops the bad item and keeps the rest.
 - [ ] **Path Encoding Divergence (`API.swift:46-48` vs `API.kt:41`):** `encPath` uses `URLEncoder.encode` (encodes `/`, `&`, `@`, `+`) vs iOS `.urlPathAllowed`.
-- [ ] **Timeout Parity (`API.swift:19-31` vs `TinyTinyApplication.kt:17-24`):** Android uses 25s read/write timeout (iOS uses 18s with `.reloadIgnoringLocalCacheData`).
+- [ ] **Timeout Parity (`API.swift:19-31` vs `FapFeedApplication.kt:17-24`):** Android uses 25s read/write timeout (iOS uses 18s with `.reloadIgnoringLocalCacheData`).
 
 ---
 
@@ -84,7 +84,7 @@
   - `liquidGlassCard`: tinted uses crimson `0.62` vs iOS `Color.white.opacity(0.10)`; clear `0.08` vs iOS `0.05`.
   - `liquidGlassBackground`: gradient `0.92..0.96` vs iOS `0.62` / `0.35`.
 - [ ] **Missing `ScalePressButtonStyle` (`Theme.swift:215-222`):** Press scale `0.92` + opacity `0.85` (130ms easeOut).
-- [ ] **Brand Logos (`TinyTinyApp.swift:1342-1530` vs `Theme.kt:113-219`):**
+- [ ] **Brand Logos (`FapFeedApp.swift:1342-1530` vs `Theme.kt:113-219`):**
   - Missing `active: Boolean` & `connected: Boolean` props, active/inactive border strokes (`1.5..1.8` white vs `0.7..0.8` white `0.28`), inactive dim opacity, and `6dp` `Theme.accentBright` connected dot with black stroke.
   - `BrandLogoX`: missing `26dp` circle container (currently bare white `"𝕏"` text).
   - `BrandLogoInstagram`: uses Material `CameraAlt` + 3-stop gradient instead of iOS 4-stop gradient (`#FCC247`, `#F54557`, `#C229A6`, `#613DE0`) + custom-drawn camera outline/lens/flash glyph.
@@ -159,18 +159,18 @@
 
 ---
 
-## 10. `TinyTinyApp.swift` vs `TinyTinyApplication.kt` + `MainActivity.kt`
+## 10. `FapFeedApp.swift` vs `FapFeedApplication.kt` + `MainActivity.kt`
 
-- [ ] **Missing OkHttp Disk Cache (`TinyTinyApplication.kt:17-24`):** Configure `Cache(cacheDir/http_cache, 200MB)` (iOS has 64MB mem / 400MB disk `URLCache`) + dedicated 300s/120s clients for offline downloads & share blobs.
+- [ ] **Missing OkHttp Disk Cache (`FapFeedApplication.kt:17-24`):** Configure `Cache(cacheDir/http_cache, 200MB)` (iOS has 64MB mem / 400MB disk `URLCache`) + dedicated 300s/120s clients for offline downloads & share blobs.
 - [ ] **Missing `onStop()` Background Sync & Taste Save (`MainActivity.kt:68-73`):** Must call `SmartTasteEngine.shared.saveNow()` AND `LicenseManager.syncEncryptedBackupNow()`.
 - [ ] **Missing Foreground License Re-verify (`MainActivity.kt:114-119`):** Re-run `LicenseManager.verifySilently()` on `ON_RESUME`, not only once on cold start.
 - [ ] **Unconditional `FLAG_SECURE` & Privacy Cover Bug (`MainActivity.kt:53, 741-748`):** Only apply `FLAG_SECURE` / `PrivacyCover` when `AppState.hasPasscode && AppState.requirePasscodeOnOpen`.
-- [ ] **Missing Dynamic Orientation Lock (`TinyTinyApp.swift:4-32, 728-737`):** Allow landscape on Home feed; lock portrait on Likes/Browse/Profile.
+- [ ] **Missing Dynamic Orientation Lock (`FapFeedApp.swift:4-32, 728-737`):** Allow landscape on Home feed; lock portrait on Likes/Browse/Profile.
 - [ ] **Missing `key(activeChannel)` Around `FeedView` (`MainActivity.kt:482-496`):** Switching channels inherits stale `pagerState.currentPage`.
 - [ ] **Persistent Per-Site LongVideo `FeedModel`s (`MainActivity.kt:45, 236-237, 595-602`):** Maintain 7 separate `FeedModel` instances (`longAll`, `longEporner`, `longXVideos`, `longPornhub`, `longXHamster`, `longSpankBang`, `longErome`) instead of mutating 1 model and destroying scroll position. Label `"All"` instead of `"All Sites"`.
 - [ ] **Sub-Channel Memory (`MainActivity.kt:540-562`):** Remember `lastXChannel`, `lastIGChannel`, `lastOFChannel`, `lastLongChannel`.
 - [ ] **Tap Active Channel to Force-Reload & Tap Home When on Home to Refresh (`MainActivity.kt:341-363, 535-567, 687`).**
-- [ ] **Live Taste-Change Feed Observers (`TinyTinyApp.swift:688-705`):** Observe `boostedTags`/`blockedTags` to immediately call `refreshTailForUpdatedTaste` and `purgeSuppressedItems` on all main models.
+- [ ] **Live Taste-Change Feed Observers (`FapFeedApp.swift:688-705`):** Observe `boostedTags`/`blockedTags` to immediately call `refreshTailForUpdatedTaste` and `purgeSuppressedItems` on all main models.
 - [ ] **Inverted X Connection Dot & Missing IG Dot (`MainActivity.kt:539`):** Fix `showDot = userData.xSession.isConnected` (currently `!isConnected`!) and add connected dot on IG.
 - [ ] **Top Channel Rail Auto-Centering & Edge Fade Mask (`MainActivity.kt:530-568`):** Center active icon with smooth scroll + horizontal fade gradient mask + scale/opacity animation (`1.08` vs `0.90`), no underline under brand icons.
 - [ ] **Sub-Channel Bar (`MainActivity.kt:605-624`):** Single centered `liquidGlassCapsule` wrapping sub-channel text items (matching iOS) instead of separate left-aligned pills.
@@ -391,7 +391,7 @@
 Once you give the **greenlight**, I will execute all **185+ items** in **5 verified build phases**, compiling locally with Gradle 8.9 after each phase:
 
 1. **Phase 1 — Foundation, Sync, Security & Manifest:** `AndroidManifest.xml` (cleartext config, app icon, `configChanges`), `proguard-rules.pro`, `CryptoBox.kt` (cached prefs + `>=`), `Models.kt` (`Lossy`, `thumbURL`, `iconUrl`, `MediaHeaders`, `MediaMetaRegistry`, `Gif` equality/relativeTime), `LicenseManager.kt` (cookie domain/expiry, sync triggers, merge safety, `clearLicense`, `NaN`/lifetime fixes, `LicenseGateView`), `ShareService.kt` (`ShareDropPayload` iOS wire parity, no infinite spinner, file/IG DM sheets), `OfflineManager.kt` (LongVideo URLs, cookies, `Content-Type`, `_thumb.jpg`, progress map, stop `file://` pollution), `Security.kt` (`PasscodeSetupView` `.change`, `LockView` resume biometrics, 4-page swipeable onboarding, AgeGate).
-2. **Phase 2 — Video Playback & FeedView Overhaul:** `TinyTinyApplication.kt` (OkHttp disk cache + ExoPlayer `SimpleCache`), `FeedView.kt` (`TextureView`, decoupled `DisposableEffect`, `DefaultDataSource` + per-request headers + HLS MIME, poster until `onRenderedFirstFrame`, 4.8s stall watchdog + no-Referer retry, `retryToken`, preloading, dwell/loop signals, fixed gestures/hold HUD/scrubber/collapsed mode/landscape Full Wide/dislike toast/album chevrons/PostMoreSheet/end-of-feed card).
+2. **Phase 2 — Video Playback & FeedView Overhaul:** `FapFeedApplication.kt` (OkHttp disk cache + ExoPlayer `SimpleCache`), `FeedView.kt` (`TextureView`, decoupled `DisposableEffect`, `DefaultDataSource` + per-request headers + HLS MIME, poster until `onRenderedFirstFrame`, 4.8s stall watchdog + no-Referer retry, `retryToken`, preloading, dwell/loop signals, fixed gestures/hold HUD/scrubber/collapsed mode/landscape Full Wide/dislike toast/album chevrons/PostMoreSheet/end-of-feed card).
 3. **Phase 3 — All 5 Social & Media Services:** `XService.kt` (fix `@JsonNames` crash, GraphQL capture/replay, dual lanes, FIFO lock, 45s rate-limit, fixed `XTweetParser` + strict porn/no-ad filter, background pump, stable `XLoginSheet` + OAuth + manual cookies), `InstagramService.kt` (`mixIntoForYou`, ad/following/adult filters, `apiTriggerJS`, fixed DM send, manual cookies), `OnlyFansService.kt` (`o` param, `type=videos`, endpoints/sorts, `.mp4` variants, 4-bucket `forYou`, femboy/trans rescue, `lookupCreator`), `Rule34Service.kt` (default creds, hypnohub/realbooru, rating filter, GIF/MP4 fixes), `LongVideoService.kt` (`tasteQuery` all 6 sites, `\/` unescape, SpankBang CF fallback, Pornhub/Eporner/xHamster/XVideos/Erome parity).
 4. **Phase 4 — Algorithm, `UserStore`, `SmartTasteEngine` & `FeedModel`:** Full `PornTagCatalog` (105 tags / 250+ aliases / 20 clusters), full `AdultContentClassifier`, `RecentFeedEntry` Apple epoch, `SmartTasteEngine` schema/sign parity + immutable `StateFlow` + SimClusters + Archetype Guardrails, `UserStore` full signal/decay/75-25 Exploit-Explore ranking, `FeedModel` concurrency/cancellation fixes + multi-source `Following` + DRR `ForYou` + `MultiSearch` timeouts/Reddit.
-5. **Phase 5 — UI Carbon Copy (`MainActivity.kt`, `Screens.kt`, `Theme.kt`) & Release Build:** Exact iOS Search screen (scope pills, debounced parallel search, All Sources hero, OF creators w/ Follow, Erome 2-col grid, R34 `+` tag composer, Categories/Subreddits/Users), Likes/Vault, Following (avatars + Unfollow + Reddit Creators + IG quick pills), Settings, AlgorithmEditor (Guardrails + Learned Signals), CreatorGrid pagination, `MainActivity` (7 persistent LongVideo models, sub-channel memory, auto-centering rail + fade mask, orientation lock, live taste observers, dock swipe-down), `Theme.kt` (`BrandLogo*` active/connected styling), full `gradle assembleRelease --no-daemon`, copy to `APK VERSION/TinyTiny.apk`, and push.
+5. **Phase 5 — UI Carbon Copy (`MainActivity.kt`, `Screens.kt`, `Theme.kt`) & Release Build:** Exact iOS Search screen (scope pills, debounced parallel search, All Sources hero, OF creators w/ Follow, Erome 2-col grid, R34 `+` tag composer, Categories/Subreddits/Users), Likes/Vault, Following (avatars + Unfollow + Reddit Creators + IG quick pills), Settings, AlgorithmEditor (Guardrails + Learned Signals), CreatorGrid pagination, `MainActivity` (7 persistent LongVideo models, sub-channel memory, auto-centering rail + fade mask, orientation lock, live taste observers, dock swipe-down), `Theme.kt` (`BrandLogo*` active/connected styling), full `gradle assembleRelease --no-daemon`, copy to `APK VERSION/FapFeed.apk`, and push.

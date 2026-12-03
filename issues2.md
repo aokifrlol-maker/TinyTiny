@@ -1,7 +1,7 @@
-# TinyTiny — Deep-Dive Audit & Upgrade Roadmap (`issues2.md`)
+# FapFeed — Deep-Dive Audit & Upgrade Roadmap (`issues2.md`)
 
 **Date:** 2026-11-30  
-**Scope:** Three major focus areas across **Android (`APK VERSION/`)**, **iOS (`TinyTiny/`)**, and **Backend (`backend/license-worker.js`)**:
+**Scope:** Three major focus areas across **Android (`APK VERSION/`)**, **iOS (`FapFeed/`)**, and **Backend (`backend/license-worker.js`)**:
 1. **License Key Login & Auth Reliability (L1–L6)**
 2. **Recommendation Algorithm Deep-Dive, Engine Overhaul & UI/UX (A1–A6, U1–U5)**
 3. **Rule34 Complete Redo — Bug Fixes, Loading, AI Filter, `rule34video.com`, & UI/UX (R1–R10)**
@@ -10,7 +10,7 @@
 
 ## Part 1: License Key Login & Auth Reliability (`L1–L6`)
 
-Audited `APK VERSION/.../LicenseManager.kt`, `MainActivity.kt`, `Screens.kt`, `Security.kt`, `TinyTiny/LicenseManager.swift`, `TinyTinyApp.swift`, and `backend/license-worker.js`.
+Audited `APK VERSION/.../LicenseManager.kt`, `MainActivity.kt`, `Screens.kt`, `Security.kt`, `FapFeed/LicenseManager.swift`, `FapFeedApp.swift`, and `backend/license-worker.js`.
 
 ### Root Causes & Planned Fixes
 
@@ -27,9 +27,9 @@ Audited `APK VERSION/.../LicenseManager.kt`, `MainActivity.kt`, `Screens.kt`, `S
 
 - [x] **L2. Fix `onStart()` `verifySilently()` Race Clobbering Freshly Activated Keys (Android & iOS)**
   - **Root Cause:**
-    - When a user with an expired key switches to Telegram to copy a new key and returns to TinyTiny, `MainActivity.onStart()` (`MainActivity.kt:100-112`) launches `verifySilently()` on the **old** key.
+    - When a user with an expired key switches to Telegram to copy a new key and returns to FapFeed, `MainActivity.onStart()` (`MainActivity.kt:100-112`) launches `verifySilently()` on the **old** key.
     - `verifySilently()` captures `val s = status.value` *before* the HTTP request (`LicenseManager.kt:348`). If the user activates the new key while `verifySilently()` is in flight, the stale response overwrites the new key with `isExpiredOrRevoked = true` and kicks the user back to `LicenseGateView`.
-    - iOS (`TinyTinyApp.swift:153-162`, `LicenseManager.swift:354-390`) has the same race (marks the newly activated key as expired/revoked).
+    - iOS (`FapFeedApp.swift:153-162`, `LicenseManager.swift:354-390`) has the same race (marks the newly activated key as expired/revoked).
   - **Fix:**
     - Cancel any in-flight `verifySilently()` job/task at the start of `activate()`.
     - Before writing `next` in `verifySilently()`, verify `status.value.licenseKey == s.licenseKey` and `!isChecking`.
@@ -143,7 +143,7 @@ Audited `SmartTasteEngine.swift`, `SmartTasteEngine.kt`, `UserStore.swift`, `Use
 
 ## Part 3: Rule34 Complete Redo — Bugs, Loading, AI Filter, `rule34video.com`, & UI/UX (`R1–R10`)
 
-Audited `TinyTiny/Rule34Service.swift` (718 lines), `APK VERSION/.../Rule34Service.kt` (556 lines), `Screens.swift`, `Screens.kt`, `FeedView.swift`, `FeedView.kt`, `FeedModel.swift`, `FeedModel.kt`, `Models.swift`, and `Models.kt`.
+Audited `FapFeed/Rule34Service.swift` (718 lines), `APK VERSION/.../Rule34Service.kt` (556 lines), `Screens.swift`, `Screens.kt`, `FeedView.swift`, `FeedView.kt`, `FeedModel.swift`, `FeedModel.kt`, `Models.swift`, and `Models.kt`.
 
 ### Current Bugs & Loading Problems Found
 1. **iOS Loads Multi-MB Original `fileUrl` as Grid Thumbnails (`Rule34Service.swift:482`, `Models.swift:303-310`):** Sets `posterUrl: sampleIsFastImg ? fileUrl : previewUrl` and `thumbURL` picks `posterUrl` first — downloading 5–20 MB PNGs for every grid tile instead of 20 KB `previewUrl`s!
@@ -190,7 +190,7 @@ Audited `TinyTiny/Rule34Service.swift` (718 lines), `APK VERSION/.../Rule34Servi
   - **Fast Thumbnails:** Always use `previewUrl` for grid tiles, `sampleUrl` (falling back to `fileUrl` only when empty) for feed display, and optional **"Load Original HD"** toggle/button for full uncompressed PNGs.
   - **Real Animated GIF/WebP Playback on iOS:** Decode multi-frame animated GIFs/WebPs properly (`CGImageSource` frame loop / `FLAnimatedImage`-style lightweight `UIImageView` animation) instead of freezing on frame 0.
   - **Fix `.webm` on iOS:** Stop misclassifying `.webm` posts as static JPG images; filter unplayable `.webm`-only posts out on iOS (while showing `.mp4` + `rule34video.com` videos) instead of showing broken static thumbnails; keep native VP8/VP9 `.webm` support on Android with clean fallback.
-  - **Smart Prefetching & Image Cache:** Prefetch next 3–5 Rule34 images/thumbnails ahead of scroll and enable Coil disk cache on Android (`TinyTinyApplication.kt`).
+  - **Smart Prefetching & Image Cache:** Prefetch next 3–5 Rule34 images/thumbnails ahead of scroll and enable Coil disk cache on Android (`FapFeedApplication.kt`).
 
 - [x] **R5. Fix Pagination, Empty-Search Loops, HTML Entities & URL Encoding**
   - Return `after = nil` immediately when a specific tag search returns 0 posts (stop `isInfiniteSource` from looping empty pages `pid=0..4`).

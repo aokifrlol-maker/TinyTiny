@@ -1475,7 +1475,7 @@ enum PornTagCatalog {
         "lesbian": "lesbian", "lesbians": "lesbian", "girlskissing": "lesbian", "girlswithgirls": "lesbian", "lesbian_gifs": "lesbian", "cutelesbians": "lesbian", "wlw": "lesbian", "yuri": "lesbian",
         "gay": "gay", "gayporn": "gay", "malesmasturbating": "gay", "gaybrosgonewild": "gay", "twink": "twink", "m4m": "gay",
         "yaoi": "yaoi", "bara": "bara",
-        "trans_woman": "trans_woman", "trans_man": "trans_man", "ftm": "trans_man",
+        "trans_man": "trans_man", "ftm": "trans_man",
         "threesome": "threesome", "threesomesnsfw": "threesome", "threesomegw": "threesome",
         "gangbang": "gangbang", "groupsex_gw": "gangbang", "groupsexnsfw": "gangbang",
         "cuckold": "cuckold", "hotwife": "hotwife", "hotwifecuckolds": "cuckold", "wifesharing": "cuckold",
