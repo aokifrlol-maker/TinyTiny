@@ -2026,14 +2026,11 @@ async function fetchSeedrAccountInfo(env, overrideCreds = null) {
   const creds = overrideCreds || (await getSeedrCredentials(env));
   if (!creds) return { ok: false, linked: false, error: "No Seedr account configured." };
   const auth = await getSeedrAuthHeader(env, creds);
-  // 1) Try Seedr REST API /api/folder (returns exact space_used, space_max, folders, files)
+  // 1) Try Seedr REST API /api/folder (falls through to WebDAV PROPFIND if 401/unavailable)
   try {
     const r = await fetch("https://www.seedr.cc/api/folder", {
       headers: { Authorization: auth, Accept: "application/json", "User-Agent": "TinyTiny-Worker/1.0" },
     });
-    if (r.status === 401 || r.status === 403) {
-      return { ok: false, linked: true, email: creds.email, source: creds.source, error: "Invalid Seedr email or password (HTTP " + r.status + ")." };
-    }
     if (r.ok) {
       const data = await r.json().catch(() => null);
       if (data && (typeof data.space_max === "number" || typeof data.space_used === "number")) {
