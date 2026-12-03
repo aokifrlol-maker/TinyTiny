@@ -4374,181 +4374,1241 @@ function renderAdminDashboardHTML() {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TinyTiny Admin</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>TinyTiny — Command</title>
 <style>
-  :root{--bg:#08050a;--card:#130e17;--border:#261c2e;--pink:#f73677;--txt:#f5eef8;--muted:#9e8ea8;--ok:#34d399;--warn:#fbbf24;--bad:#f87171}
-  *{box-sizing:border-box}
-  body{margin:0;background:var(--bg);color:var(--txt);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:20px;max-width:1160px;margin:0 auto}
-  h1,h2,h3{margin:0 0 10px;font-weight:700}
-  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
-  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:14px}
-  .stat-val{font-size:24px;font-weight:800;margin-top:4px}
-  .muted{color:var(--muted);font-size:13px}
-  input,select{background:#0c0810;border:1px solid var(--border);color:var(--txt);padding:10px 12px;border-radius:10px;font-size:14px}
-  button{background:var(--pink);color:#fff;border:0;border-radius:10px;padding:10px 16px;font-weight:700;cursor:pointer;font-size:13px}
-  button.sec{background:#23192b;color:var(--txt);border:1px solid var(--border)}
-  button.bad{background:#4c1422;color:#fca5a5}
-  button:disabled{opacity:.5;cursor:wait}
-  table{width:100%;border-collapse:collapse;font-size:13px}
-  th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:top}
-  code{background:#1d1425;padding:3px 6px;border-radius:6px;font-size:12px;user-select:all}
-  .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
-  .ok{background:#064e3b;color:#6ee7b7}.warn{background:#451a03;color:#fcd34d}.badp{background:#450a0a;color:#fca5a5}
-  .hidden{display:none}
+  :root {
+    --bg-0: #000000;
+    --bg-1: #0A0A0A;
+    --bg-2: #111111;
+    --bg-3: #18181B;
+    --bg-hover: #1D1D21;
+    --text-1: #F5F5F7;
+    --text-2: #A1A1A6;
+    --text-3: #6E6E73;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --accent: #F43F73;
+    --accent-hover: #FF5585;
+    --ok: #30D158;
+    --warn: #FFD60A;
+    --danger: #FF453A;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html {
+    background: var(--bg-0);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    scroll-behavior: smooth;
+    text-rendering: optimizeLegibility;
+  }
+  body { margin: 0; background: var(--bg-0); min-height: 100vh; overflow-x: hidden; }
+  a { color: inherit; text-decoration: none; }
+  button, input, select { font-family: inherit; }
+
+  .hidden { display: none !important; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+
+  /* Subtle top studio light */
+  .ambient-light {
+    position: fixed;
+    inset: 0 0 auto 0;
+    height: 460px;
+    pointer-events: none;
+    background: radial-gradient(65% 55% at 50% 0%, rgba(255, 255, 255, 0.045) 0%, rgba(244, 63, 115, 0.025) 45%, transparent 100%);
+    z-index: 0;
+  }
+
+  /* Slim Translucent Navigation Bar */
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    height: 54px;
+    background: rgba(0, 0, 0, 0.76);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .nav-inner {
+    max-width: 1180px;
+    margin: 0 auto;
+    height: 100%;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: var(--text-1);
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--text-1);
+    color: var(--bg-0);
+    display: grid;
+    place-items: center;
+  }
+  .nav-links {
+    display: flex;
+    align-items: center;
+    gap: 26px;
+  }
+  .nav-links a {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-2);
+    transition: color 0.2s var(--ease);
+  }
+  .nav-links a:hover, .nav-links a.active { color: var(--text-1); }
+  .nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .status-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-2);
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--hairline);
+  }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-3);
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.bad { background: var(--danger); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background 0.18s var(--ease), border-color 0.18s var(--ease), color 0.18s var(--ease), transform 0.14s var(--ease), opacity 0.18s var(--ease);
+    white-space: nowrap;
+  }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--text-1); color: var(--bg-0); font-weight: 600; }
+  .btn-primary:hover:not(:disabled) { background: #FFFFFF; }
+  .btn-accent { background: var(--accent); color: #FFFFFF; font-weight: 600; }
+  .btn-accent:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-ghost { background: transparent; color: var(--text-2); border-color: var(--hairline); }
+  .btn-ghost:hover:not(:disabled) { background: var(--bg-3); color: var(--text-1); border-color: var(--hairline-strong); }
+  .btn-danger { background: transparent; color: var(--danger); border-color: rgba(255, 69, 58, 0.22); }
+  .btn-danger:hover:not(:disabled) { background: rgba(255, 69, 58, 0.12); border-color: rgba(255, 69, 58, 0.36); }
+  .btn-sm { height: 30px; padding: 0 11px; font-size: 12px; border-radius: 7px; }
+  .btn-icon { width: 32px; height: 32px; padding: 0; border-radius: 8px; }
+
+  /* Inputs */
+  .field {
+    height: 40px;
+    padding: 0 13px;
+    background: var(--bg-2);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    color: var(--text-1);
+    font-size: 14px;
+    transition: border-color 0.2s var(--ease), background 0.2s var(--ease);
+  }
+  .field::placeholder { color: var(--text-3); }
+  .field:hover { border-color: var(--hairline-strong); }
+  .field:focus { outline: none; border-color: rgba(255, 255, 255, 0.34); background: var(--bg-3); }
+  .field-mono { font-family: var(--font-mono); letter-spacing: 0.04em; font-size: 13px; }
+
+  /* Segmented Control */
+  .segmented {
+    display: inline-flex;
+    background: var(--bg-2);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg-btn {
+    height: 32px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.18s var(--ease), color 0.18s var(--ease);
+  }
+  .seg-btn:hover { color: var(--text-1); }
+  .seg-btn.active { background: var(--bg-3); color: var(--text-1); box-shadow: inset 0 0 0 1px var(--hairline-strong); }
+
+  /* Cinematic Auth Gate */
+  .auth-wrap {
+    position: relative;
+    z-index: 1;
+    min-height: calc(100vh - 54px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 48px 24px 80px;
+    text-align: center;
+  }
+  .auth-eyebrow {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 14px;
+    animation: fadeUp 0.65s var(--ease) both;
+  }
+  .auth-title {
+    font-size: clamp(2.15rem, 5vw, 3.4rem);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    line-height: 1.06;
+    margin: 0 0 16px;
+    max-width: 14ch;
+    animation: fadeUp 0.65s var(--ease) 0.06s both;
+  }
+  .auth-sub {
+    font-size: 16px;
+    line-height: 1.5;
+    color: var(--text-2);
+    max-width: 42ch;
+    margin: 0 0 36px;
+    animation: fadeUp 0.65s var(--ease) 0.12s both;
+  }
+  .auth-form {
+    width: 100%;
+    max-width: 440px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    animation: fadeUp 0.65s var(--ease) 0.18s both;
+  }
+  .auth-input-group {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .auth-input-group .field {
+    width: 100%;
+    height: 48px;
+    padding: 0 88px 0 16px;
+    border-radius: var(--radius-md);
+    font-size: 14px;
+  }
+  .auth-input-tools {
+    position: absolute;
+    right: 8px;
+    display: flex;
+    gap: 4px;
+  }
+  .auth-submit {
+    height: 48px;
+    border-radius: var(--radius-md);
+    font-size: 15px;
+  }
+  .auth-err {
+    min-height: 20px;
+    font-size: 13px;
+    color: var(--danger);
+    margin-top: 4px;
+  }
+
+  /* Main Container & Editorial Bands */
+  .main { position: relative; z-index: 1; }
+  .band {
+    border-bottom: 1px solid var(--hairline);
+    padding: 64px 0;
+  }
+  .band-alt { background: var(--bg-1); }
+  .container {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 0 24px;
+  }
+
+  /* Dashboard Hero & Open Telemetry Strip */
+  .hero-band { padding: 56px 0 52px; }
+  .hero-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+    margin-bottom: 44px;
+  }
+  .hero-eyebrow {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    margin-bottom: 10px;
+  }
+  .hero-title {
+    font-size: clamp(1.9rem, 3.6vw, 2.85rem);
+    font-weight: 700;
+    letter-spacing: -0.038em;
+    line-height: 1.08;
+    margin: 0;
+  }
+  .hero-meta {
+    font-size: 13px;
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .telemetry-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    border-top: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .metric {
+    padding: 28px 24px 28px 0;
+    border-right: 1px solid var(--hairline);
+    padding-left: 24px;
+  }
+  .metric:first-child { padding-left: 0; }
+  .metric:last-child { border-right: 0; padding-right: 0; }
+  .metric-label {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-3);
+    letter-spacing: 0.01em;
+    margin-bottom: 10px;
+  }
+  .metric-value {
+    font-size: clamp(1.5rem, 2.4vw, 2rem);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-1);
+    line-height: 1.15;
+  }
+  .metric-sub {
+    margin-top: 8px;
+    font-size: 12.5px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .meter {
+    margin-top: 14px;
+    height: 2px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%;
+    background: var(--text-1);
+    border-radius: 2px;
+    transition: width 0.6s var(--ease);
+  }
+  .meter-fill.accent { background: var(--accent); }
+  .meter-fill.ok { background: var(--ok); }
+
+  /* Section Headers */
+  .section-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 20px;
+    flex-wrap: wrap;
+    margin-bottom: 28px;
+  }
+  .section-title {
+    font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    margin: 0 0 6px;
+  }
+  .section-desc {
+    font-size: 14px;
+    color: var(--text-2);
+    margin: 0;
+  }
+
+  /* Composer Bars (Elevated Surface, Minimal Chrome) */
+  .composer {
+    background: var(--bg-2);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+    margin-bottom: 28px;
+  }
+  .composer-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .composer-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    margin-bottom: 12px;
+  }
+  .stepper {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 12px;
+    background: var(--bg-1);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    color: var(--text-2);
+  }
+  .stepper input {
+    width: 36px;
+    background: transparent;
+    border: 0;
+    color: var(--text-1);
+    font-weight: 600;
+    font-size: 13px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .stepper input:focus { outline: none; }
+
+  /* Switch Toggle */
+  .switch-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--hairline);
+    background: var(--bg-1);
+    font-size: 13px;
+    color: var(--text-2);
+    cursor: pointer;
+    user-select: none;
+  }
+  .switch-wrap input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+
+  .result-banner {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--hairline-strong);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    animation: fadeUp 0.35s var(--ease) both;
+  }
+
+  /* Filter Toolbar */
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .search-wrap {
+    position: relative;
+    flex: 1;
+    min-width: 220px;
+    max-width: 340px;
+  }
+  .search-wrap svg {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--text-3);
+    pointer-events: none;
+  }
+  .search-wrap .field {
+    width: 100%;
+    height: 36px;
+    padding-left: 36px;
+    font-size: 13px;
+  }
+
+  /* Open Hairline Data Tables */
+  .table-wrap { width: 100%; overflow-x: auto; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  thead th {
+    text-align: left;
+    padding: 12px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    border-bottom: 1px solid var(--hairline-strong);
+  }
+  thead th:first-child, tbody td:first-child { padding-left: 0; }
+  thead th:last-child, tbody td:last-child { padding-right: 0; text-align: right; }
+  tbody tr {
+    border-bottom: 1px solid var(--hairline);
+    transition: background 0.16s var(--ease);
+  }
+  tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+  tbody td {
+    padding: 16px 10px;
+    vertical-align: middle;
+  }
+  .key-code {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-1);
+    letter-spacing: 0.03em;
+    user-select: all;
+  }
+  .sub-line {
+    font-size: 12px;
+    color: var(--text-2);
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--hairline);
+    color: var(--text-2);
+    background: rgba(255, 255, 255, 0.03);
+  }
+  .tag-ok { color: var(--ok); border-color: rgba(48, 209, 88, 0.25); background: rgba(48, 209, 88, 0.08); }
+  .tag-accent { color: var(--accent); border-color: rgba(244, 63, 115, 0.28); background: rgba(244, 63, 115, 0.09); }
+  .tag-danger { color: var(--danger); border-color: rgba(255, 69, 58, 0.28); background: rgba(255, 69, 58, 0.08); }
+  .row-actions {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .link-inline {
+    color: var(--text-1);
+    font-weight: 500;
+    font-size: 13px;
+    transition: color 0.16s var(--ease);
+  }
+  .link-inline:hover { color: var(--accent); }
+
+  /* Diagnostics Feed */
+  .log-list { border-top: 1px solid var(--hairline); }
+  .log-item {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    padding: 13px 0;
+    border-bottom: 1px solid var(--hairline);
+    font-size: 13px;
+  }
+  .log-src {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-3);
+    min-width: 96px;
+    flex-shrink: 0;
+  }
+  .log-msg { color: var(--text-2); word-break: break-word; }
+  .empty-state {
+    padding: 36px 0;
+    text-align: center;
+    color: var(--text-3);
+    font-size: 14px;
+  }
+
+  /* Footer */
+  .footer {
+    padding: 36px 0 48px;
+    font-size: 12px;
+    color: var(--text-3);
+  }
+  .footer-inner {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 60;
+    background: var(--bg-3);
+    color: var(--text-1);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--radius-md);
+    padding: 11px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.24s var(--ease), transform 0.24s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  /* Scroll Reveal & Animations */
+  .reveal {
+    opacity: 0;
+    transform: translateY(14px);
+    transition: opacity 0.6s var(--ease), transform 0.6s var(--ease);
+  }
+  .reveal.in { opacity: 1; transform: translateY(0); }
+
+  @keyframes fadeUp {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  .spinning svg { animation: spin 0.7s linear infinite; }
+
+  /* Responsive Design */
+  @media (max-width: 960px) {
+    .telemetry-strip { grid-template-columns: repeat(2, 1fr); }
+    .metric { padding: 22px 16px; border-bottom: 1px solid var(--hairline); }
+    .metric:nth-child(2n) { border-right: 0; }
+    .metric:nth-child(odd) { padding-left: 0; }
+    .metric:nth-last-child(-n+2) { border-bottom: 0; }
+  }
+  @media (max-width: 720px) {
+    .nav-links { display: none; }
+    .nav-inner, .container { padding: 0 16px; }
+    .band { padding: 44px 0; }
+    .hero-band { padding: 36px 0 36px; }
+    .telemetry-strip { grid-template-columns: 1fr; }
+    .metric { padding: 18px 0; border-right: 0; border-bottom: 1px solid var(--hairline); }
+    .metric:last-child { border-bottom: 0; }
+    .composer { padding: 16px; }
+    .composer-row > * { width: 100%; }
+    .segmented { width: 100%; justify-content: space-between; }
+    .seg-btn { flex: 1; }
+    .search-wrap { max-width: none; }
+    .status-indicator span { display: none; }
+    thead { display: none; }
+    tbody tr { display: block; padding: 14px 0; }
+    tbody td { display: block; padding: 4px 0; text-align: left !important; }
+    .row-actions { justify-content: flex-start; margin-top: 8px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+    .reveal { opacity: 1; transform: none; }
+  }
 </style>
 </head>
 <body>
-  <div class="row" style="justify-content:space-between;margin-bottom:16px">
-    <div><h1>TinyTiny Admin</h1><div class="muted">Zero-Log VPS + Cloudflare D1 Control Panel</div></div>
-    <div class="row">
-      <button class="sec hidden" id="refreshBtn" onclick="loadOverview()">Refresh</button>
-      <button class="bad hidden" id="logoutBtn" onclick="logout()">Sign Out</button>
-    </div>
-  </div>
+  <div class="ambient-light" aria-hidden="true"></div>
 
-  <div id="loginBox" class="card" style="max-width:440px;margin:60px auto">
-    <h2>Admin Sign In</h2>
-    <p class="muted">Enter your TinyTiny Admin License Key (TT-XXXX-XXXX-XXXX).</p>
-    <div class="row" style="margin-top:12px">
-      <input id="keyInput" type="password" placeholder="TT-XXXX-XXXX-XXXX" style="flex:1">
-      <button onclick="login()">Unlock</button>
-    </div>
-    <div id="loginErr" class="muted" style="color:var(--bad);margin-top:8px"></div>
-  </div>
+  <header class="nav">
+    <div class="nav-inner">
+      <a href="#overview" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.5h10M8 4.5v7.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </span>
+        <span>TinyTiny</span>
+      </a>
 
-  <div id="dash" class="hidden">
-    <div class="grid" id="statsGrid"></div>
+      <nav class="nav-links hidden" id="navLinks" aria-label="Primary">
+        <a href="#overview" class="active">Overview</a>
+        <a href="#licenses">Licenses</a>
+        <a href="#watchit">Watchit</a>
+        <a href="#diagnostics">Diagnostics</a>
+      </nav>
 
-    <div class="card">
-      <h3>Quick Generate License Key</h3>
-      <div class="row" style="margin-top:10px">
-        <select id="genDur"><option value="24h">24 Hours</option><option value="7d">7 Days</option><option value="30d" selected>30 Days</option><option value="lifetime">Lifetime</option></select>
-        <input id="genMax" type="number" min="1" max="10" value="1" style="width:90px" title="Max Devices">
-        <input id="genNote" placeholder="Note (optional)" style="flex:1;min-width:160px">
-        <label class="muted"><input type="checkbox" id="genAdmin"> Admin</label>
-        <button onclick="genKey()">Generate Key</button>
+      <div class="nav-actions">
+        <div class="status-indicator hidden" id="navStatus">
+          <i class="dot" id="navDot"></i>
+          <span id="navStatusText">Connecting</span>
+        </div>
+        <button class="btn btn-ghost btn-icon hidden" id="refreshBtn" onclick="loadOverview(true)" title="Refresh" aria-label="Refresh">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+        <button class="btn btn-ghost btn-sm hidden" id="logoutBtn" onclick="logout()">Sign Out</button>
       </div>
-      <div id="genOut" style="margin-top:10px"></div>
     </div>
+  </header>
 
-    <div class="card">
-      <h3>Create VPS Watchit Link (yt-dlp + ffmpeg)</h3>
-      <div class="row" style="margin-top:10px">
-        <input id="wiUrl" placeholder="Paste Pornhub / Eporner / Rule34Video / Reddit / X / MP4 URL..." style="flex:2;min-width:240px">
-        <input id="wiTitle" placeholder="Title (optional)" style="flex:1;min-width:140px">
-        <button id="wiBtn" onclick="createWatchit()">Create Watchit</button>
+  <!-- Cinematic Minimal Sign-In -->
+  <section id="loginBox" class="auth-wrap">
+    <div class="auth-eyebrow">TinyTiny Infrastructure</div>
+    <h1 class="auth-title">Command, refined.</h1>
+    <p class="auth-sub">Authenticate with your Admin License Key to manage devices, keys, Watchit media pipelines, and live VPS telemetry.</p>
+    <form class="auth-form" onsubmit="event.preventDefault(); login();">
+      <div class="auth-input-group">
+        <input id="keyInput" class="field field-mono" type="password" autocomplete="off" spellcheck="false" placeholder="TT-XXXX-XXXX-XXXX" aria-label="Admin License Key">
+        <div class="auth-input-tools">
+          <button type="button" class="btn btn-ghost btn-sm" onclick="pasteKey()" title="Paste">Paste</button>
+        </div>
       </div>
-      <div id="wiOut" style="margin-top:10px"></div>
-      <div style="margin-top:14px;overflow-x:auto"><table id="wiTable"></table></div>
-    </div>
+      <button type="submit" class="btn btn-primary auth-submit" id="loginBtn">Continue</button>
+      <div id="loginErr" class="auth-err" role="alert"></div>
+    </form>
+  </section>
 
-    <div class="card" style="overflow-x:auto">
-      <h3>License Keys</h3>
-      <table id="keysTable"></table>
-    </div>
-
-    <div class="card">
-      <div class="row" style="justify-content:space-between">
-        <h3>Recent App Errors</h3>
-        <button class="sec" onclick="clearErrors()">Clear Errors</button>
+  <!-- Main Command Interface -->
+  <main id="dash" class="main hidden">
+    <!-- Hero & Open Telemetry Strip -->
+    <section id="overview" class="band hero-band">
+      <div class="container">
+        <div class="hero-header reveal in">
+          <div>
+            <div class="hero-eyebrow">Control Plane</div>
+            <h1 class="hero-title">System Overview</h1>
+          </div>
+          <div class="hero-meta" id="lastSyncText">Synced just now</div>
+        </div>
+        <div class="telemetry-strip reveal in" id="statsGrid"></div>
       </div>
-      <div id="errBox" class="muted" style="margin-top:8px"></div>
-    </div>
-  </div>
+    </section>
+
+    <!-- Licenses Section -->
+    <section id="licenses" class="band band-alt">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">License Registry</h2>
+            <p class="section-desc">Issue access keys, inspect bound devices, and adjust entitlements in real time.</p>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-label">Issue New Key</div>
+          <div class="composer-row">
+            <div class="segmented" id="durSeg" role="group" aria-label="Duration">
+              <button type="button" class="seg-btn" data-val="24h" onclick="setDur('24h')">24h</button>
+              <button type="button" class="seg-btn" data-val="7d" onclick="setDur('7d')">7d</button>
+              <button type="button" class="seg-btn active" data-val="30d" onclick="setDur('30d')">30d</button>
+              <button type="button" class="seg-btn" data-val="lifetime" onclick="setDur('lifetime')">Lifetime</button>
+            </div>
+            <label class="stepper" title="Maximum bound devices">
+              <span>Devices</span>
+              <input id="genMax" type="number" min="1" max="10" value="1">
+            </label>
+            <input id="genNote" class="field" placeholder="Note or recipient (optional)" style="flex:1;min-width:180px">
+            <label class="switch-wrap">
+              <input type="checkbox" id="genAdmin">
+              <span>Admin Role</span>
+            </label>
+            <button type="button" class="btn btn-primary" id="genBtn" onclick="genKey()">Generate Key</button>
+          </div>
+          <div id="genOut" class="hidden"></div>
+        </div>
+
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input id="keySearch" class="field" placeholder="Search keys, notes, or devices..." oninput="renderKeys()">
+          </div>
+          <div class="segmented" id="keyFilterSeg" role="group" aria-label="Filter keys">
+            <button type="button" class="seg-btn active" data-val="all" onclick="setKeyFilter('all')">All</button>
+            <button type="button" class="seg-btn" data-val="active" onclick="setKeyFilter('active')">Active</button>
+            <button type="button" class="seg-btn" data-val="admin" onclick="setKeyFilter('admin')">Admin</button>
+            <button type="button" class="seg-btn" data-val="revoked" onclick="setKeyFilter('revoked')">Revoked</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table id="keysTable"></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Watchit Media Pipeline Section -->
+    <section id="watchit" class="band">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Watchit Studio</h2>
+            <p class="section-desc">Server-side yt-dlp and ffmpeg ingestion. Paste any supported URL to publish an instant stream and download link.</p>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-label">Ingest Video on VPS</div>
+          <div class="composer-row">
+            <input id="wiUrl" class="field" placeholder="https://... (Pornhub, Eporner, Rule34Video, Reddit, X, or direct MP4)" style="flex:2;min-width:240px">
+            <input id="wiTitle" class="field" placeholder="Custom title (optional)" style="flex:1;min-width:160px">
+            <button type="button" class="btn btn-accent" id="wiBtn" onclick="createWatchit()">Create Link</button>
+          </div>
+          <div id="wiOut" class="hidden"></div>
+        </div>
+
+        <div class="table-wrap">
+          <table id="wiTable"></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Diagnostics Section -->
+    <section id="diagnostics" class="band band-alt">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Diagnostics</h2>
+            <p class="section-desc">Recent client telemetry errors reported by iOS and Android builds.</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="clearErrors()">Clear Log</button>
+        </div>
+        <div id="errBox"></div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>TinyTiny Command · Cloudflare D1 + Zero-Log GCP Media Node</span>
+        <span>RAM-only transcode cache · No access logging</span>
+      </div>
+    </footer>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 const SKEY = "tt_admin_key";
-function adminKey(){ return sessionStorage.getItem(SKEY) || ""; }
-async function api(path, opts={}){
-  const headers = Object.assign({"X-Admin-Key": adminKey()}, opts.headers || {});
-  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
-  const r = await fetch(path, { ...opts, headers });
-  const j = await r.json().catch(()=>({ok:false,error:"HTTP "+r.status}));
-  if (!r.ok) throw new Error(j.error || ("HTTP "+r.status));
-  return j;
+let selectedDur = "30d";
+let keyFilter = "all";
+let cachedKeys = [];
+let toastTimer = null;
+
+function adminKey() { return sessionStorage.getItem(SKEY) || ""; }
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
 }
-async function login(){
-  const k = document.getElementById("keyInput").value.trim();
-  if(!k) return;
-  sessionStorage.setItem(SKEY, k);
-  document.getElementById("loginErr").textContent = "Checking...";
-  try { await loadOverview(); } catch(e){
-    sessionStorage.removeItem(SKEY);
-    document.getElementById("loginErr").textContent = e.message;
+
+async function copyText(text, label) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(label || "Copied to clipboard");
+  } catch {
+    showToast("Copy failed");
   }
 }
-function logout(){
+
+async function pasteKey() {
+  try {
+    const txt = await navigator.clipboard.readText();
+    if (txt) document.getElementById("keyInput").value = txt.trim();
+  } catch {
+    showToast("Clipboard permission denied");
+  }
+}
+
+function setDur(v) {
+  selectedDur = v;
+  document.querySelectorAll("#durSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === v));
+}
+
+function setKeyFilter(v) {
+  keyFilter = v;
+  document.querySelectorAll("#keyFilterSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.val === v));
+  renderKeys();
+}
+
+function esc(s) {
+  return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+function fmtUptime(sec) {
+  const s = Number(sec || 0);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return d + "d " + h + "h uptime";
+  if (h > 0) return h + "h " + m + "m uptime";
+  return Math.max(1, m) + "m uptime";
+}
+
+function fmtAgo(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(ts));
+  if (diff < 60) return "just now";
+  if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+  if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+  return Math.floor(diff / 86400) + "d ago";
+}
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({ "X-Admin-Key": adminKey() }, opts.headers || {});
+  if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+  const r = await fetch(path, { ...opts, headers });
+  const j = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+async function login() {
+  const k = document.getElementById("keyInput").value.trim();
+  const errEl = document.getElementById("loginErr");
+  const btn = document.getElementById("loginBtn");
+  if (!k) { errEl.textContent = "Enter your Admin License Key."; return; }
+  btn.disabled = true;
+  btn.textContent = "Verifying...";
+  errEl.textContent = "";
+  sessionStorage.setItem(SKEY, k);
+  try {
+    await loadOverview(false);
+  } catch (e) {
+    sessionStorage.removeItem(SKEY);
+    errEl.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Continue";
+  }
+}
+
+function logout() {
   sessionStorage.removeItem(SKEY);
   location.reload();
 }
-function esc(s){ return String(s||"").replace(/[&<>"]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
-async function loadOverview(){
-  const d = await api("/v1/admin/dashboard/overview");
-  document.getElementById("loginBox").classList.add("hidden");
-  document.getElementById("dash").classList.remove("hidden");
-  document.getElementById("refreshBtn").classList.remove("hidden");
-  document.getElementById("logoutBtn").classList.remove("hidden");
-  const vs = d.vpsStats || {};
-  document.getElementById("statsGrid").innerHTML = [
-    ["VPS Status", d.vpsOnline ? '<span class="pill ok">ONLINE</span>' : '<span class="pill badp">OFFLINE</span>', d.vpsOnline ? "Load " + (vs.loadAvg||[]).join(" / ") : "Check VPS"],
-    ["VPS Memory", d.vpsOnline ? (vs.memFreeMB + " / " + vs.memTotalMB + " MB free") : "-", "RAM Cache: " + (vs.ramCacheMB||0) + " MB (" + (vs.ramCacheFiles||0) + " files)"],
-    ["VPS Watchit", (vs.watchitCount||0) + " videos", (vs.watchitMB||0) + " MB used · Redis " + (vs.redisKeys||0) + " keys"],
-    ["License Keys", d.keys.length + " total", d.keys.filter(k=>!k.revoked).length + " active"]
-  ].map(([t,v,s])=>'<div class="card" style="margin:0"><div class="muted">'+t+'</div><div class="stat-val">'+v+'</div><div class="muted">'+s+'</div></div>').join("");
 
-  document.getElementById("wiTable").innerHTML = "<tr><th>Title</th><th>Mode</th><th>Size</th><th>Links</th><th></th></tr>" +
-    (d.watchit.length ? d.watchit.map(w=>'<tr><td>'+esc(w.title||w.filename||w.id)+'</td><td><span class="pill ok">'+esc(w.mode||"vps")+'</span></td><td>'+((w.size||0)/1048576).toFixed(1)+' MB</td><td><a style="color:var(--pink)" target="_blank" href="'+esc(w.watchUrl)+'">Watch</a> · <a style="color:var(--muted)" target="_blank" href="'+esc(w.downloadUrl)+'">Download</a></td><td><button class="bad" onclick="delWatchit(\\''+esc(w.id)+'\\')">Delete</button></td></tr>').join("") : '<tr><td colspan="5" class="muted">No Watchit links yet.</td></tr>');
+function initReveals() {
+  const obs = new IntersectionObserver((entries) => {
+    entries.forEach((e) => { if (e.isIntersecting) e.target.classList.add("in"); });
+  }, { threshold: 0.08 });
+  document.querySelectorAll(".reveal").forEach((el) => obs.observe(el));
+}
 
-  document.getElementById("keysTable").innerHTML = "<tr><th>Key</th><th>Role / Note</th><th>Devices</th><th>Actions</th></tr>" +
-    d.keys.map(k=>{
-      const devs = Object.values(k.devices||{}).map(x=>esc((x.model||"Device")+" · "+(x.ios||"?")+" · v"+(x.app||"1"))).join("<br>");
-      return '<tr><td><code>'+esc(k.key)+'</code>'+(k.revoked?' <span class="pill badp">REVOKED</span>':k.lifetime?' <span class="pill ok">LIFETIME</span>':'')+'</td><td>'+(k.admin?'<b>ADMIN</b>':'Standard')+(k.note?'<div class="muted">'+esc(k.note)+'</div>':'')+'</td><td>'+(k.deviceIds||[]).length+'/'+(k.maxDevices||1)+'<div class="muted">'+devs+'</div></td><td class="row"><button class="sec" onclick="keyAct(\\''+esc(k.key)+'\\',\\'unbind\\')">Unbind</button><button class="sec" onclick="keyAct(\\''+esc(k.key)+'\\',\\'extend30d\\')">+30d</button><button class="bad" onclick="keyAct(\\''+esc(k.key)+'\\',\\''+(k.revoked?'unrevoke':'revoke')+'\\')">'+(k.revoked?'Restore':'Revoke')+'</button></td></tr>';
-    }).join("");
-
-  document.getElementById("errBox").innerHTML = d.errors.length
-    ? d.errors.map(e=>'<div style="padding:6px 0;border-bottom:1px solid var(--border)"><code>'+esc(e.source||"app")+'</code> '+esc(e.message||JSON.stringify(e))+'</div>').join("")
-    : "No recent errors.";
-}
-async function genKey(){
-  const d = await api("/v1/admin/dashboard/gen", { method:"POST", body: JSON.stringify({
-    duration: document.getElementById("genDur").value,
-    maxDevices: Number(document.getElementById("genMax").value)||1,
-    note: document.getElementById("genNote").value,
-    admin: document.getElementById("genAdmin").checked
-  })});
-  document.getElementById("genOut").innerHTML = 'Created: <code>'+esc(d.key.key)+'</code> <button class="sec" onclick="navigator.clipboard.writeText(\\''+esc(d.key.key)+'\\')">Copy</button>';
-  loadOverview();
-}
-async function keyAct(key, action){
-  await api("/v1/admin/dashboard/key-action", { method:"POST", body: JSON.stringify({ key, action }) });
-  loadOverview();
-}
-async function createWatchit(){
-  const btn = document.getElementById("wiBtn");
-  btn.disabled = true; btn.textContent = "Downloading on VPS...";
-  document.getElementById("wiOut").textContent = "";
+async function loadOverview(isManual) {
+  const refBtn = document.getElementById("refreshBtn");
+  if (isManual) refBtn.classList.add("spinning");
   try {
-    const d = await api("/v1/admin/dashboard/watchit-create", { method:"POST", body: JSON.stringify({
-      url: document.getElementById("wiUrl").value.trim(),
-      title: document.getElementById("wiTitle").value.trim()
-    })});
+    const d = await api("/v1/admin/dashboard/overview");
+    document.getElementById("loginBox").classList.add("hidden");
+    document.getElementById("dash").classList.remove("hidden");
+    document.getElementById("navLinks").classList.remove("hidden");
+    document.getElementById("navStatus").classList.remove("hidden");
+    document.getElementById("refreshBtn").classList.remove("hidden");
+    document.getElementById("logoutBtn").classList.remove("hidden");
+
+    const vs = d.vpsStats || {};
+    const dot = document.getElementById("navDot");
+    dot.className = "dot " + (d.vpsOnline ? "ok" : "bad");
+    document.getElementById("navStatusText").textContent = d.vpsOnline ? "VPS Online" : "VPS Offline";
+    document.getElementById("lastSyncText").textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+    const memUsedPct = vs.memTotalMB ? Math.min(100, Math.round(((vs.memTotalMB - vs.memFreeMB) / vs.memTotalMB) * 100)) : 0;
+    const watchitPct = Math.min(100, Math.round(((vs.watchitMB || 0) / 35840) * 100));
+    const activeCount = d.keys.filter((k) => !k.revoked).length;
+    const activePct = d.keys.length ? Math.round((activeCount / d.keys.length) * 100) : 0;
+
+    document.getElementById("statsGrid").innerHTML = [
+      {
+        label: "Media Node",
+        value: d.vpsOnline ? "Operational" : "Offline",
+        sub: d.vpsOnline ? ("Load " + (vs.loadAvg || []).join(" · ") + " · " + fmtUptime(vs.uptimeSec)) : "Check GCP instance",
+        pct: d.vpsOnline ? 100 : 0,
+        cls: d.vpsOnline ? "ok" : ""
+      },
+      {
+        label: "Memory Headroom",
+        value: d.vpsOnline ? (vs.memFreeMB + " MB") : "—",
+        sub: d.vpsOnline ? ("of " + vs.memTotalMB + " MB · RAM cache " + (vs.ramCacheMB || 0) + " MB") : "Unavailable",
+        pct: memUsedPct,
+        cls: ""
+      },
+      {
+        label: "Watchit Storage",
+        value: (vs.watchitCount || 0) + " videos",
+        sub: (vs.watchitMB || 0) + " MB used · Redis " + (vs.redisKeys || 0) + " cached",
+        pct: Math.max(watchitPct, (vs.watchitCount || 0) > 0 ? 4 : 0),
+        cls: "accent"
+      },
+      {
+        label: "Active Licenses",
+        value: activeCount + " / " + d.keys.length,
+        sub: d.keys.filter((k) => k.admin && !k.revoked).length + " admin · " + d.keys.filter((k) => k.revoked).length + " revoked",
+        pct: activePct,
+        cls: ""
+      }
+    ].map((m) =>
+      '<div class="metric">' +
+        '<div class="metric-label">' + m.label + '</div>' +
+        '<div class="metric-value">' + m.value + '</div>' +
+        '<div class="metric-sub">' + m.sub + '</div>' +
+        '<div class="meter"><div class="meter-fill ' + m.cls + '" style="width:' + m.pct + '%"></div></div>' +
+      '</div>'
+    ).join("");
+
+    cachedKeys = d.keys || [];
+    renderKeys();
+    renderWatchit(d.watchit || []);
+    renderErrors(d.errors || []);
+    initReveals();
+    if (isManual) showToast("Telemetry refreshed");
+  } finally {
+    refBtn.classList.remove("spinning");
+  }
+}
+
+function renderKeys() {
+  const q = (document.getElementById("keySearch").value || "").trim().toLowerCase();
+  const filtered = cachedKeys.filter((k) => {
+    if (keyFilter === "active" && k.revoked) return false;
+    if (keyFilter === "admin" && !k.admin) return false;
+    if (keyFilter === "revoked" && !k.revoked) return false;
+    if (!q) return true;
+    const hay = [k.key, k.note, ...Object.values(k.devices || {}).map((x) => (x.model || "") + " " + (x.ios || ""))].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+
+  const table = document.getElementById("keysTable");
+  if (!filtered.length) {
+    table.innerHTML = '<tbody><tr><td colspan="4" class="empty-state">No license keys match your filter.</td></tr></tbody>';
+    return;
+  }
+
+  table.innerHTML =
+    '<thead><tr><th>License Key</th><th>Entitlement</th><th>Bound Devices</th><th>Actions</th></tr></thead><tbody>' +
+    filtered.map((k) => {
+      const devList = Object.values(k.devices || {});
+      const devHtml = devList.length
+        ? devList.map((x) => {
+            const seen = fmtAgo(x.lastSeen || x.seenAt);
+            return '<div class="sub-line"><span>' + esc(x.model || "Device") + '</span><span>·</span><span>' + esc(x.ios || "?") + '</span><span>·</span><span>v' + esc(x.app || "1.0") + '</span>' + (seen ? '<span>·</span><span>' + seen + '</span>' : '') + '</div>';
+          }).join("")
+        : '<div class="sub-line">Unbound</div>';
+
+      const statusTag = k.revoked
+        ? '<span class="tag tag-danger">Revoked</span>'
+        : k.lifetime
+          ? '<span class="tag tag-ok">Lifetime</span>'
+          : '<span class="tag">' + esc(k.durationLabel || "Active") + '</span>';
+
+      const roleTag = k.admin ? '<span class="tag tag-accent">Admin</span>' : '<span class="tag">Standard</span>';
+      const safeKey = esc(k.key);
+      return (
+        '<tr>' +
+          '<td><div class="key-code">' + safeKey + '</div><div class="sub-line">' + statusTag + (k.note ? '<span>' + esc(k.note) + '</span>' : '') + '</div></td>' +
+          '<td>' + roleTag + '</td>' +
+          '<td><div style="font-variant-numeric:tabular-nums">' + (k.deviceIds || []).length + ' / ' + (k.maxDevices || 1) + '</div>' + devHtml + '</td>' +
+          '<td><div class="row-actions">' +
+            '<button class="btn btn-ghost btn-sm" onclick="copyText(\\'' + safeKey + '\\', \\'Key copied\\')">Copy</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'unbind\\')">Unbind</button>' +
+            '<button class="btn btn-ghost btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'extend30d\\')">+30d</button>' +
+            '<button class="btn ' + (k.revoked ? 'btn-ghost' : 'btn-danger') + ' btn-sm" onclick="keyAct(\\'' + safeKey + '\\', \\'' + (k.revoked ? 'unrevoke' : 'revoke') + '\\')">' + (k.revoked ? 'Restore' : 'Revoke') + '</button>' +
+          '</div></td>' +
+        '</tr>'
+      );
+    }).join("") + '</tbody>';
+}
+
+function renderWatchit(items) {
+  const table = document.getElementById("wiTable");
+  if (!items.length) {
+    table.innerHTML = '<tbody><tr><td colspan="4" class="empty-state">No Watchit links published yet. Paste a video URL above to create one.</td></tr></tbody>';
+    return;
+  }
+  table.innerHTML =
+    '<thead><tr><th>Title</th><th>Storage</th><th>Size</th><th>Actions</th></tr></thead><tbody>' +
+    items.map((w) => {
+      const safeId = esc(w.id);
+      const safeWatch = esc(w.watchUrl);
+      const safeDl = esc(w.downloadUrl);
+      const mb = ((w.size || 0) / 1048576).toFixed(1) + " MB";
+      return (
+        '<tr>' +
+          '<td><div style="font-weight:500">' + esc(w.title || w.filename || w.id) + '</div><div class="sub-line"><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">Open Stream</a><span>·</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeDl + '">Direct Download</a></div></td>' +
+          '<td><span class="tag tag-ok">' + esc((w.mode || "vps").toUpperCase()) + '</span></td>' +
+          '<td style="font-variant-numeric:tabular-nums;color:var(--text-2)">' + mb + '</td>' +
+          '<td><div class="row-actions">' +
+            '<button class="btn btn-ghost btn-sm" onclick="copyText(\\'' + safeWatch + '\\', \\'Watch URL copied\\')">Copy URL</button>' +
+            '<button class="btn btn-danger btn-sm" onclick="delWatchit(\\'' + safeId + '\\')">Delete</button>' +
+          '</div></td>' +
+        '</tr>'
+      );
+    }).join("") + '</tbody>';
+}
+
+function renderErrors(errors) {
+  const box = document.getElementById("errBox");
+  if (!errors.length) {
+    box.innerHTML = '<div class="empty-state">All systems nominal. No recent errors recorded.</div>';
+    return;
+  }
+  box.innerHTML = '<div class="log-list">' + errors.map((e) =>
+    '<div class="log-item"><span class="log-src">' + esc(e.source || "client") + '</span><span class="log-msg">' + esc(e.message || JSON.stringify(e)) + '</span></div>'
+  ).join("") + '</div>';
+}
+
+async function genKey() {
+  const btn = document.getElementById("genBtn");
+  btn.disabled = true;
+  btn.textContent = "Generating...";
+  try {
+    const d = await api("/v1/admin/dashboard/gen", {
+      method: "POST",
+      body: JSON.stringify({
+        duration: selectedDur,
+        maxDevices: Number(document.getElementById("genMax").value) || 1,
+        note: document.getElementById("genNote").value.trim(),
+        admin: document.getElementById("genAdmin").checked
+      })
+    });
+    const out = document.getElementById("genOut");
+    const safeKey = esc(d.key.key);
+    out.className = "result-banner";
+    out.innerHTML = '<div><span style="color:var(--text-2);margin-right:10px">Issued</span><span class="key-code">' + safeKey + '</span></div><button class="btn btn-primary btn-sm" onclick="copyText(\\'' + safeKey + '\\', \\'Key copied\\')">Copy Key</button>';
+    document.getElementById("genNote").value = "";
+    showToast("License key generated");
+    loadOverview(false);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate Key";
+  }
+}
+
+async function keyAct(key, action) {
+  try {
+    await api("/v1/admin/dashboard/key-action", { method: "POST", body: JSON.stringify({ key, action }) });
+    showToast("Updated " + key);
+    loadOverview(false);
+  } catch (e) {
+    showToast(e.message);
+  }
+}
+
+async function createWatchit() {
+  const urlVal = document.getElementById("wiUrl").value.trim();
+  if (!urlVal) { showToast("Paste a video URL first"); return; }
+  const btn = document.getElementById("wiBtn");
+  const out = document.getElementById("wiOut");
+  btn.disabled = true;
+  btn.textContent = "Ingesting on VPS...";
+  out.className = "hidden";
+  try {
+    const d = await api("/v1/admin/dashboard/watchit-create", {
+      method: "POST",
+      body: JSON.stringify({
+        url: urlVal,
+        title: document.getElementById("wiTitle").value.trim()
+      })
+    });
     document.getElementById("wiUrl").value = "";
-    document.getElementById("wiOut").innerHTML = 'Ready ('+((d.sizeBytes||0)/1048576).toFixed(1)+' MB): <a style="color:var(--pink)" target="_blank" href="'+esc(d.watchUrl)+'">'+esc(d.watchUrl)+'</a> <button class="sec" onclick="navigator.clipboard.writeText(\\''+esc(d.watchUrl)+'\\')">Copy</button>';
-    loadOverview();
-  } catch(e){ document.getElementById("wiOut").innerHTML = '<span style="color:var(--bad)">'+esc(e.message)+'</span>'; }
-  btn.disabled = false; btn.textContent = "Create Watchit";
+    document.getElementById("wiTitle").value = "";
+    const safeWatch = esc(d.watchUrl);
+    const mb = ((d.sizeBytes || 0) / 1048576).toFixed(1) + " MB";
+    out.className = "result-banner";
+    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><button class="btn btn-primary btn-sm" onclick="copyText(\\'' + safeWatch + '\\', \\'Watch URL copied\\')">Copy URL</button>';
+    showToast("Watchit link ready");
+    loadOverview(false);
+  } catch (e) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Create Link";
+  }
 }
-async function delWatchit(id){
-  await api("/v1/admin/dashboard/watchit-delete", { method:"POST", body: JSON.stringify({ id }) });
-  loadOverview();
+
+async function delWatchit(id) {
+  try {
+    await api("/v1/admin/dashboard/watchit-delete", { method: "POST", body: JSON.stringify({ id }) });
+    showToast("Watchit link deleted");
+    loadOverview(false);
+  } catch (e) {
+    showToast(e.message);
+  }
 }
-async function clearErrors(){
-  await api("/v1/admin/dashboard/clear-errors", { method:"POST", body:"{}" });
-  loadOverview();
+
+async function clearErrors() {
+  try {
+    await api("/v1/admin/dashboard/clear-errors", { method: "POST", body: "{}" });
+    showToast("Diagnostics cleared");
+    loadOverview(false);
+  } catch (e) {
+    showToast(e.message);
+  }
 }
-if (adminKey()) loadOverview().catch(()=>logout());
+
+// Track active nav section on scroll
+window.addEventListener("scroll", () => {
+  const sections = ["overview", "licenses", "watchit", "diagnostics"];
+  let current = "overview";
+  for (const id of sections) {
+    const el = document.getElementById(id);
+    if (el && el.getBoundingClientRect().top <= 140) current = id;
+  }
+  document.querySelectorAll("#navLinks a").forEach((a) => {
+    a.classList.toggle("active", a.getAttribute("href") === "#" + current);
+  });
+}, { passive: true });
+
+if (adminKey()) {
+  loadOverview(false).catch(() => logout());
+}
 </script>
 </body>
 </html>`;
