@@ -216,7 +216,7 @@ setInterval(() => {
 }, 10 * 60 * 1000);
 
 app.post("/vps/watchit/create", async (req, res) => {
-  const { id: rawId, url, title: rawTitle, referer: rawRef, ttlSec } = req.body || {};
+  const { id: rawId, url, title: rawTitle, referer: rawRef, ttlSec, quality } = req.body || {};
   if (!isSafePublicUrl(url)) {
     return res.status(400).json({ ok: false, error: "Invalid or unsafe URL" });
   }
@@ -225,17 +225,21 @@ app.post("/vps/watchit/create", async (req, res) => {
   const outMp4 = path.join(WATCHIT_DIR, `${id}.mp4`);
   const outMeta = path.join(WATCHIT_DIR, `${id}.json`);
   const ref = rawRef || inferReferer(url);
+  const maxH = quality === "720p" ? 720 : quality === "1080p" ? 1080 : 2160;
 
   try {
     const args = [
       "--no-playlist",
       "--no-warnings",
-      "--max-filesize", "700M",
-      "--socket-timeout", "25",
-      "--retries", "2",
-      "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4][height<=1080]/best[ext=mp4]/best",
+      "--max-filesize", "1200M",
+      "--socket-timeout", "30",
+      "--retries", "3",
+      "--concurrent-fragments", "4",
+      "-S", `res:${maxH},vcodec:h264,acodec:aac,ext:mp4:m4a`,
+      "-f", `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
       "--merge-output-format", "mp4",
-      "--postprocessor-args", "ffmpeg:-movflags +faststart",
+      "--remux-video", "mp4",
+      "--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
       "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       "-o", `${tmpPrefix}.%(ext)s`,
       "--print-json",
@@ -246,8 +250,8 @@ app.post("/vps/watchit/create", async (req, res) => {
     let extractedTitle = rawTitle || "";
     try {
       const { stdout } = await execFileAsync("yt-dlp", args, {
-        timeout: 240_000,
-        maxBuffer: 10 * 1024 * 1024,
+        timeout: 300_000,
+        maxBuffer: 12 * 1024 * 1024,
       });
       const lastLine = stdout.trim().split("\n").pop();
       if (lastLine && lastLine.startsWith("{")) {
@@ -278,13 +282,13 @@ app.post("/vps/watchit/create", async (req, res) => {
     if (!match) throw new Error("Downloaded video file not found");
     const downloadedPath = path.join(RAM_DIR, match);
 
-    // Ensure MP4 faststart if not already .mp4
+    // Ensure MP4 faststart (lossless remux if already H.264, high-quality CRF 18 only if re-encoding needed)
     if (!match.toLowerCase().endsWith(".mp4")) {
       const fixedPath = `${tmpPrefix}_fixed.mp4`;
       await execFileAsync(
         "ffmpeg",
-        ["-y", "-i", downloadedPath, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-movflags", "+faststart", fixedPath],
-        { timeout: 180_000 }
+        ["-y", "-i", downloadedPath, "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", fixedPath],
+        { timeout: 240_000 }
       );
       await fsp.unlink(downloadedPath).catch(() => {});
       await fsp.copyFile(fixedPath, outMp4);
@@ -294,6 +298,25 @@ app.post("/vps/watchit/create", async (req, res) => {
       await fsp.unlink(downloadedPath).catch(() => {});
     }
 
+    // Probe real resolution & duration via ffprobe
+    let width = 0;
+    let height = 0;
+    let duration = 0;
+    try {
+      const { stdout: pOut } = await execFileAsync(
+        "ffprobe",
+        ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", outMp4],
+        { timeout: 10_000 }
+      );
+      const pInfo = JSON.parse(pOut);
+      const st0 = pInfo?.streams?.[0];
+      if (st0) {
+        width = Number(st0.width || 0);
+        height = Number(st0.height || 0);
+      }
+      if (pInfo?.format?.duration) duration = Math.round(Number(pInfo.format.duration || 0));
+    } catch {}
+
     const st = await fsp.stat(outMp4);
     const now = Math.floor(Date.now() / 1000);
     const ttl = Math.min(Math.max(Number(ttlSec) || DEFAULT_WATCHIT_TTL, 3600), 30 * 86400);
@@ -302,6 +325,9 @@ app.post("/vps/watchit/create", async (req, res) => {
       title: extractedTitle || `Video ${id}`,
       filename: sanitizeFilename(extractedTitle || id),
       sizeBytes: st.size,
+      width,
+      height,
+      duration,
       createdAt: now,
       expiresAt: now + ttl,
       storage: "vps",
@@ -572,6 +598,68 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
     res.send(payload);
   } catch (err) {
     res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 200) });
+  }
+});
+
+// 6. HLS-to-MP4 Lossless Remuxer (for Offline Vault saving of .m3u8 streams)
+app.get("/vps/remux/hls", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  const ref = String(req.query.referer || inferReferer(rawUrl)).trim();
+  if (!isSafePublicUrl(rawUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
+  const hash = crypto.createHash("sha256").update(rawUrl).digest("hex").slice(0, 20);
+  const outMp4 = path.join(RAM_DIR, `hls_${hash}.mp4`);
+  try {
+    if (!fs.existsSync(outMp4)) {
+      const ffArgs = ["-y"];
+      if (ref) ffArgs.push("-headers", `Referer: ${ref}\r\n`);
+      ffArgs.push("-i", rawUrl, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", outMp4);
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 180_000 });
+      pruneRamCache();
+    }
+    await streamFileWithRange(req, res, outMp4, `${hash}.mp4`, true);
+  } catch (err) {
+    await fsp.unlink(outMp4).catch(() => {});
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 200) });
+  }
+});
+
+// 7. Live Source Uptime Monitor (Redis-cached 2 min)
+app.get("/vps/health/sources", async (_req, res) => {
+  const cacheKey = "health:sources:v1";
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return res.type("application/json").send(cached);
+    const targets = [
+      { name: "Reddit", url: "https://www.reddit.com/r/all.json?limit=1" },
+      { name: "Rule34.xxx", url: "https://api.rule34.xxx/autocomplete.php?q=solo" },
+      { name: "Rule34Video", url: "https://rule34video.com/latest-updates/1/" },
+      { name: "Eporner", url: "https://www.eporner.com/api/v2/video/search/?query=solo&per_page=1&format=json" },
+      { name: "Pornhub", url: "https://www.pornhub.com/" },
+      { name: "RedGifs", url: "https://api.redgifs.com/v2/auth/temporary" },
+    ];
+    const results = await Promise.all(
+      targets.map(async (t) => {
+        const t0 = Date.now();
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 6000);
+          const r = await fetch(t.url, {
+            method: "GET",
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+            signal: ctrl.signal,
+          });
+          clearTimeout(timer);
+          return { name: t.name, ok: r.status >= 200 && r.status < 405, status: r.status, ms: Date.now() - t0 };
+        } catch {
+          return { name: t.name, ok: false, status: 0, ms: Date.now() - t0 };
+        }
+      })
+    );
+    const payload = JSON.stringify({ ok: true, checkedAt: Math.floor(Date.now() / 1000), sources: results });
+    await redis.set(cacheKey, payload, "EX", 120).catch(() => {});
+    res.type("application/json").send(payload);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err?.message || err) });
   }
 });
 

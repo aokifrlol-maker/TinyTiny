@@ -35,6 +35,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 enum class Rule34SubTab(val rawValue: String, val label: String) {
     ALL("all", "All"),
@@ -99,9 +100,23 @@ data class Rule34TagSuggestion(
 }
 
 object Rule34API {
+    private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
     private val client = TinyTinyApplication.sharedHttpClient
     private val tasteTagPages = ConcurrentHashMap<String, Int>()
     private val savedTagPages = ConcurrentHashMap<String, Int>()
+
+    private fun vpsThumbUrl(imageUrl: String, width: Int = 420): String {
+        val lower = imageUrl.lowercase().substringBefore('?')
+        if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov") || lower.endsWith(".webm")) {
+            return imageUrl
+        }
+        val ub = "$VPS_BASE/v1/media/thumb".toHttpUrlOrNull()?.newBuilder() ?: return imageUrl
+        return ub
+            .addQueryParameter("url", imageUrl)
+            .addQueryParameter("w", width.toString())
+            .build()
+            .toString()
+    }
 
     // R1: ~21 known AI tags for client-side safety net across rule34.xxx & fallback boorus
     val aiTags: Set<String> = setOf(
@@ -526,7 +541,9 @@ object Rule34API {
             }
             // R4: Use sampleUrl for fast feed display (keep original fileUrl in MediaMetaRegistry for "Load Original HD")
             val preferredImg = if (isGif) fileUrl else (sampleUrl ?: fileUrl)
-            val poster = previewUrl ?: preferredImg
+            // Fast WebP grid thumbnail via VPS when preview_url is missing
+            val fastThumb = previewUrl ?: vpsThumbUrl(sampleUrl ?: fileUrl)
+            val poster = fastThumb
             val score = item.optInt("score", 0)
             val w = item.optInt("width", 0).takeIf { it > 0 }
             val h = item.optInt("height", 0).takeIf { it > 0 }
@@ -608,6 +625,7 @@ object Rule34API {
             MediaMetaRegistry.registerQualityBadge(postId, if (isMp4) "MP4" else if (isGif) "GIF" else "IMG")
             if (algoTags.isNotEmpty()) MediaMetaRegistry.register(postId, algoTags.take(24), creatorName = author)
             val preferredImg = if (isGif) fileUrl else (sampleUrl ?: fileUrl)
+            val fastThumb = previewUrl ?: vpsThumbUrl(sampleUrl ?: fileUrl)
             val permalink = "https://$siteHost/post/show/$idVal"
 
             posts.add(
@@ -623,8 +641,8 @@ object Rule34API {
                     mediaUrl = if (isMp4) fileUrl else preferredImg,
                     muxedUrl = if (isMp4) fileUrl else null,
                     muxedUrlHd = if (isMp4) fileUrl else null,
-                    posterUrl = previewUrl ?: sampleUrl ?: fileUrl,
-                    thumbnailUrl = previewUrl ?: sampleUrl ?: fileUrl,
+                    posterUrl = fastThumb,
+                    thumbnailUrl = fastThumb,
                     sourceUrl = permalink,
                     permalink = permalink
                 )
@@ -639,13 +657,129 @@ object Rule34API {
  * and lazy MP4 resolution (flashvars video_url / video_alt_url + KVS function/0/ de-obfuscation).
  */
 object Rule34VideoAPI {
+    private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
     private val client = TinyTinyApplication.sharedHttpClient
+    private val vpsFeedClient by lazy {
+        client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
+    private val vpsResolveClient by lazy {
+        client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .build()
+    }
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val resolvedCache = ConcurrentHashMap<String, Pair<List<String>, Long>>()
     private const val CACHE_TTL_MS = 20 * 60 * 1000L
 
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+
+    private fun fetchFeedViaVps(cleanQ: String, sort: String, page: Int): List<Gif> {
+        return try {
+            val vpsSort = when (sort) {
+                "top" -> "top"
+                "new" -> "latest"
+                else -> "popular"
+            }
+            val ub = "$VPS_BASE/v1/scrape/rule34video".toHttpUrlOrNull()?.newBuilder() ?: return emptyList()
+            ub.addQueryParameter("sort", vpsSort)
+            ub.addQueryParameter("page", page.toString())
+            if (cleanQ.isNotEmpty()) ub.addQueryParameter("q", cleanQ)
+
+            val req = Request.Builder()
+                .url(ub.build())
+                .header("Accept", "application/json")
+                .build()
+            vpsFeedClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val body = resp.body?.string() ?: return emptyList()
+                val root = JSONObject(body)
+                if (!root.optBoolean("ok", false)) return emptyList()
+                val arr = root.optJSONArray("items") ?: return emptyList()
+                val out = mutableListOf<Gif>()
+                val seen = mutableSetOf<String>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val vidId = obj.optString("videoId").trim()
+                    val rawId = obj.optString("id").trim()
+                    val postId = when {
+                        rawId.isNotEmpty() -> rawId
+                        vidId.isNotEmpty() -> "r34v_$vidId"
+                        else -> continue
+                    }
+                    if (!seen.add(postId)) continue
+                    val pageUrl = obj.optString("pageUrl").trim()
+                    val thumb = obj.optString("thumbUrl").trim()
+                    if (pageUrl.isEmpty() || thumb.isEmpty()) continue
+                    val rawTitle = obj.optString("title").trim().ifEmpty { "Rule34Video #$vidId" }
+                    val title = Rule34API.decodeHtmlEntities(rawTitle).trim()
+                    val durSec = parseColonDuration(obj.optString("durationText"))
+
+                    val titleTags = PornTagCatalog.extractRecognizedTagsFromQuery(title)
+                    MediaMetaRegistry.registerFullTags(postId, (listOf("animated", "sound", "video") + titleTags).distinct())
+                    MediaMetaRegistry.register(postId, (listOf("animated", "sound") + titleTags).distinct(), creatorName = "rule34video.com")
+                    MediaMetaRegistry.registerQualityBadge(postId, "HD")
+
+                    out.add(
+                        Gif(
+                            id = postId,
+                            title = title,
+                            author = "rule34video.com",
+                            subreddit = "rule34video.com",
+                            duration = durSec,
+                            width = 1280,
+                            height = 720,
+                            mediaType = "video",
+                            posterUrl = thumb,
+                            thumbnailUrl = thumb,
+                            sourceUrl = pageUrl,
+                            permalink = pageUrl
+                        )
+                    )
+                    if (out.size >= 28) break
+                }
+                out
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun resolveViaVps(pageUrl: String): List<String> {
+        return try {
+            val ub = "$VPS_BASE/v1/scrape/rule34video/resolve".toHttpUrlOrNull()?.newBuilder() ?: return emptyList()
+            ub.addQueryParameter("url", pageUrl)
+            val req = Request.Builder()
+                .url(ub.build())
+                .header("Accept", "application/json")
+                .build()
+            vpsResolveClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return emptyList()
+                val body = resp.body?.string() ?: return emptyList()
+                val root = JSONObject(body)
+                if (!root.optBoolean("ok", false)) return emptyList()
+                val out = mutableListOf<String>()
+                val mp4 = root.optString("mp4Url").trim()
+                if (mp4.startsWith("http")) out.add(mp4)
+                val urlsArr = root.optJSONArray("urls")
+                if (urlsArr != null) {
+                    for (i in 0 until urlsArr.length()) {
+                        val u = urlsArr.optString(i).trim()
+                        if (u.startsWith("http") && !out.contains(u)) out.add(u)
+                    }
+                }
+                out
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
 
     private suspend fun fetchHtml(url: String): String? = withContext(Dispatchers.IO) {
         try {
@@ -667,6 +801,20 @@ object Rule34VideoAPI {
     suspend fun fetchFeed(query: String? = null, sort: String = "hot", page: Int = 1): List<Gif> = withContext(Dispatchers.IO) {
         val p = maxOf(1, page)
         val cleanQ = (query ?: "").trim().replace("_", " ").replace(Regex("\\s+"), " ")
+
+        // 1. Try fast Redis-cached VPS scraper endpoint first (<150ms on hit, 5s timeout)
+        val vpsItems = fetchFeedViaVps(cleanQ, sort, p)
+        if (vpsItems.isNotEmpty()) {
+            val toPre = vpsItems.take(2)
+            bgScope.launch {
+                for (item in toPre) {
+                    try { resolvePlayableURLs(item) } catch (_: Throwable) {}
+                }
+            }
+            return@withContext vpsItems
+        }
+
+        // 2. Seamless fallback to direct scraping
         val url = if (cleanQ.isNotEmpty()) {
             val slug = URLEncoder.encode(cleanQ, "UTF-8").replace("+", "-")
             val sortSuffix = when (sort) {
@@ -760,6 +908,16 @@ object Rule34VideoAPI {
             if (now - ts < CACHE_TTL_MS && urls.isNotEmpty()) return@withContext urls
         }
         val pageUrl = post.permalink ?: post.sourceUrl ?: return@withContext emptyList()
+
+        // 1. Try VPS Redis-cached resolver first (15-min cache on VPS)
+        val vpsUrls = resolveViaVps(pageUrl)
+        if (vpsUrls.isNotEmpty()) {
+            resolvedCache[post.id] = vpsUrls to now
+            MediaMetaRegistry.register(post.id, extraVideoURLs = vpsUrls)
+            return@withContext vpsUrls
+        }
+
+        // 2. Seamless fallback to direct HTML flashvars parsing
         val html = fetchHtml(pageUrl) ?: return@withContext emptyList()
 
         // Extract tags from detail page and register them

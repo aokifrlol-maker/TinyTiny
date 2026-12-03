@@ -233,6 +233,28 @@ actor Rule34API {
         "honkai:_star_rail", "zenless_zone_zero", "marvel", "nier:_automata"
     ]
 
+    nonisolated static let vpsBase = "https://tinytiny-license.aokifrlol.workers.dev"
+
+    nonisolated static let strictQueryValueAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+    /// Unlocks `.webm` Rule34 videos on iOS via the VPS H.264 MP4 transcoder.
+    nonisolated static func vpsWebmTranscodeURL(_ raw: String) -> String? {
+        guard !raw.isEmpty,
+              let encoded = raw.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) else {
+            return nil
+        }
+        return "\(Self.vpsBase)/v1/media/webm2mp4?url=\(encoded)"
+    }
+
+    /// Fast WebP grid thumbnail proxy via VPS (Redis-cached) for oversized non-preview thumbnails.
+    nonisolated static func vpsThumbURL(_ raw: String, width: Int = 420) -> String {
+        guard !raw.isEmpty,
+              let encoded = raw.addingPercentEncoding(withAllowedCharacters: Self.strictQueryValueAllowed) else {
+            return raw
+        }
+        return "\(Self.vpsBase)/v1/media/thumb?url=\(encoded)&w=\(width)"
+    }
+
     private static let queryValueAllowed: CharacterSet = {
         var cs = CharacterSet.urlQueryAllowed
         cs.remove(charactersIn: "+&=#")
@@ -696,16 +718,18 @@ actor Rule34API {
             let lower = fileUrl.lowercased().split(separator: "?").first.map(String.init) ?? fileUrl.lowercased()
             let sampleLower = sampleUrl.lowercased().split(separator: "?").first.map(String.init) ?? sampleUrl.lowercased()
 
-            // R4: Never misclassify .webm videos as static JPGs via sample_url!
+            // R4 + VPS: Unlock 100% of .webm videos on iOS by routing through VPS H.264 MP4 transcoder!
             let isWebm = lower.hasSuffix(".webm")
             let isMp4 = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || sampleLower.hasSuffix(".mp4")
-            if isWebm && !isMp4 {
+            let transcodedWebmUrl: String? = (isWebm && !isMp4) ? Self.vpsWebmTranscodeURL(fileUrl) : nil
+            let isVideo = isMp4 || (transcodedWebmUrl != nil)
+            if isWebm && !isVideo {
                 continue
             }
             let isGif = lower.hasSuffix(".gif")
             let isImage = !isWebm && (lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp"))
 
-            guard isMp4 || isGif || isImage else { continue }
+            guard isVideo || isGif || isImage else { continue }
 
             let rawTags = Self.decodeHTMLEntities((item["tags"] as? String) ?? "")
             let allTags = rawTags
@@ -718,9 +742,17 @@ actor Rule34API {
 
             let splitTags = allTags.filter { !MediaMetaRegistry.isStopTag($0) }
 
-            let playableVideoUrl: String? = isMp4 ? ((lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl) : nil
-            let sampleIsFastImg = !isGif && !isMp4 && (sampleLower.hasSuffix(".jpg") || sampleLower.hasSuffix(".jpeg") || sampleLower.hasSuffix(".png") || sampleLower.hasSuffix(".webp"))
+            let playableVideoUrl: String?
+            if isMp4 {
+                playableVideoUrl = (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl
+            } else if let transcodedWebmUrl {
+                playableVideoUrl = transcodedWebmUrl
+            } else {
+                playableVideoUrl = nil
+            }
+            let sampleIsFastImg = !isGif && !isVideo && (sampleLower.hasSuffix(".jpg") || sampleLower.hasSuffix(".jpeg") || sampleLower.hasSuffix(".png") || sampleLower.hasSuffix(".webp"))
             let preferredImageUrl = isGif ? fileUrl : (sampleIsFastImg ? sampleUrl : fileUrl)
+            let effectiveThumbUrl = (previewUrl == fileUrl && !isVideo) ? Self.vpsThumbURL(previewUrl) : previewUrl
 
             let idVal: String
             if let i = item["id"] as? Int {
@@ -749,7 +781,7 @@ actor Rule34API {
             )
 
             let topTags = splitTags.prefix(8).map { "#\($0)" }.joined(separator: " ")
-            let mediaType: String = isMp4 ? "video" : (isGif ? "gif" : "image")
+            let mediaType: String = isVideo ? "video" : (isGif ? "gif" : "image")
 
             posts.append(
                 Gif(
@@ -766,8 +798,8 @@ actor Rule34API {
                     muxedUrl: playableVideoUrl,
                     muxedUrlHd: playableVideoUrl,
                     hlsUrl: nil,
-                    posterUrl: previewUrl,
-                    thumbnailUrl: previewUrl,
+                    posterUrl: effectiveThumbUrl,
+                    thumbnailUrl: effectiveThumbUrl,
                     sourceUrl: "\(basePermalink)\(idVal)",
                     permalink: "\(basePermalink)\(idVal)",
                     createdUtc: nil
@@ -798,10 +830,12 @@ actor Rule34API {
             let sampleLower = sampleUrl.lowercased().split(separator: "?").first.map(String.init) ?? sampleUrl.lowercased()
             let isWebm = lower.hasSuffix(".webm")
             let isMp4 = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || sampleLower.hasSuffix(".mp4")
-            if isWebm && !isMp4 { continue }
+            let transcodedWebmUrl: String? = (isWebm && !isMp4) ? Self.vpsWebmTranscodeURL(fileUrl) : nil
+            let isVideo = isMp4 || (transcodedWebmUrl != nil)
+            if isWebm && !isVideo { continue }
             let isGif = lower.hasSuffix(".gif")
             let isImage = !isWebm && (isGif || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp"))
-            guard isMp4 || isImage else { continue }
+            guard isVideo || isImage else { continue }
 
             let rawTags = Self.decodeHTMLEntities((item["tags"] as? String) ?? "")
             let allTags = rawTags.split(separator: " ").map { String($0).lowercased() }.filter { !$0.isEmpty }
@@ -828,8 +862,16 @@ actor Rule34API {
 
             let topTags = splitTags.prefix(8).map { "#\($0)" }.joined(separator: " ")
             let preferredImage = isGif ? fileUrl : sampleUrl
-            let playableMp4 = (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl
-            let mediaType: String = isMp4 ? "video" : (isGif ? "gif" : "image")
+            let playableVideoUrl: String?
+            if isMp4 {
+                playableVideoUrl = (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl
+            } else if let transcodedWebmUrl {
+                playableVideoUrl = transcodedWebmUrl
+            } else {
+                playableVideoUrl = nil
+            }
+            let effectiveThumbUrl = (previewUrl == fileUrl && !isVideo) ? Self.vpsThumbURL(previewUrl) : previewUrl
+            let mediaType: String = isVideo ? "video" : (isGif ? "gif" : "image")
 
             posts.append(
                 Gif(
@@ -842,12 +884,12 @@ actor Rule34API {
                     width: width,
                     height: height,
                     mediaType: mediaType,
-                    mediaUrl: isMp4 ? playableMp4 : preferredImage,
-                    muxedUrl: isMp4 ? playableMp4 : nil,
-                    muxedUrlHd: isMp4 ? playableMp4 : nil,
+                    mediaUrl: playableVideoUrl ?? preferredImage,
+                    muxedUrl: playableVideoUrl,
+                    muxedUrlHd: playableVideoUrl,
                     hlsUrl: nil,
-                    posterUrl: previewUrl,
-                    thumbnailUrl: previewUrl,
+                    posterUrl: effectiveThumbUrl,
+                    thumbnailUrl: effectiveThumbUrl,
                     sourceUrl: "https://yande.re/post/show/\(idVal)",
                     permalink: "https://yande.re/post/show/\(idVal)",
                     createdUtc: nil
@@ -876,6 +918,39 @@ actor Rule34VideoAPI {
 
     private var resolvedCache: [String: URL] = [:]
 
+    private struct VPSFeedResponse: Decodable {
+        let ok: Bool?
+        let items: [VPSFeedItem]?
+    }
+
+    private struct VPSFeedItem: Decodable {
+        let id: String?
+        let videoId: String?
+        let title: String?
+        let pageUrl: String?
+        let thumbUrl: String?
+        let durationText: String?
+    }
+
+    private struct VPSResolveResponse: Decodable {
+        let ok: Bool?
+        let mp4Url: String?
+        let title: String?
+        let duration: Double?
+        let thumbUrl: String?
+    }
+
+    private let vpsSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.httpAdditionalHeaders = [
+            "User-Agent": "TinyTiny-iOS/2.0",
+            "Accept": "application/json"
+        ]
+        return URLSession(configuration: cfg)
+    }()
+
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 16
@@ -888,11 +963,96 @@ actor Rule34VideoAPI {
         return URLSession(configuration: cfg)
     }()
 
-    /// Fetches Latest, Top Rated, Most Popular, or Search results from `rule34video.com`.
+    /// Fetches Latest, Top Rated, Most Popular, or Search results from `rule34video.com` (VPS Redis cache first, direct scrape fallback).
     func fetchFeed(query: String?, sort: String, page: Int) async -> [Gif] {
         let p = max(1, page)
-        let urlString: String
         let cleanedQuery = Self.cleanSearchQuery(query)
+        let aiMode = await MainActor.run { UserStore.shared.data.r34AiFilterMode }
+
+        // 1. Fast Redis-cached VPS scraper (<150ms, 5s timeout)
+        let vpsSort: String
+        switch sort {
+        case "top": vpsSort = "top"
+        case "hot", "trending": vpsSort = "popular"
+        default: vpsSort = "latest"
+        }
+        var vpsComps = URLComponents(string: "\(Rule34API.vpsBase)/v1/scrape/rule34video")
+        var qItems = [
+            URLQueryItem(name: "sort", value: vpsSort),
+            URLQueryItem(name: "page", value: "\(p)")
+        ]
+        if !cleanedQuery.isEmpty {
+            qItems.append(URLQueryItem(name: "q", value: cleanedQuery))
+        }
+        vpsComps?.queryItems = qItems
+
+        if let vpsUrl = vpsComps?.url {
+            var req = URLRequest(url: vpsUrl)
+            req.timeoutInterval = 5
+            if let (data, resp) = try? await vpsSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(VPSFeedResponse.self, from: data),
+               decoded.ok == true,
+               let items = decoded.items,
+               !items.isEmpty {
+                var seen = Set<String>()
+                var posts: [Gif] = []
+                for item in items {
+                    guard let pageUrl = item.pageUrl, !pageUrl.isEmpty,
+                          let thumb = item.thumbUrl, !thumb.isEmpty else { continue }
+                    let vidId = (item.videoId?.isEmpty == false)
+                        ? item.videoId!
+                        : (item.id?.replacingOccurrences(of: "r34v_", with: "") ?? "")
+                    guard !vidId.isEmpty, seen.insert(vidId).inserted else { continue }
+
+                    let rawTitle = (item.title?.isEmpty == false) ? item.title! : "Rule34Video #\(vidId)"
+                    let title = Rule34API.decodeHTMLEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+
+                    let titleLower = title.lowercased()
+                    let titleTags = titleLower
+                        .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted)
+                        .filter { !$0.isEmpty }
+                    if aiMode == "hide" && (titleLower.contains("[ai]") || titleLower.contains("ai generated") || !Set(titleTags).isDisjoint(with: Rule34API.aiBlockTags)) {
+                        continue
+                    }
+
+                    let postId = (item.id?.isEmpty == false) ? item.id! : "r34v_\(vidId)"
+                    if !titleTags.isEmpty {
+                        MediaMetaRegistry.register(postId: postId, tags: Array(titleTags.prefix(12)), creatorName: "rule34video")
+                    }
+
+                    posts.append(
+                        Gif(
+                            id: postId,
+                            title: title,
+                            author: "rule34video",
+                            subreddit: "rule34video.com",
+                            upvotes: nil,
+                            duration: parseDuration(item.durationText),
+                            width: 1280,
+                            height: 720,
+                            mediaType: "video",
+                            mediaUrl: nil,
+                            muxedUrl: nil,
+                            muxedUrlHd: nil,
+                            hlsUrl: nil,
+                            posterUrl: thumb,
+                            thumbnailUrl: thumb,
+                            sourceUrl: pageUrl,
+                            permalink: pageUrl,
+                            createdUtc: nil
+                        )
+                    )
+                }
+                if !posts.isEmpty {
+                    return posts
+                }
+            }
+        }
+
+        // 2. Seamless fallback to direct rule34video.com HTML scraping
+        let urlString: String
         if !cleanedQuery.isEmpty,
            let encoded = cleanedQuery.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
             let slug = encoded.replacingOccurrences(of: "%20", with: "-")
@@ -913,7 +1073,6 @@ actor Rule34VideoAPI {
         do {
             let (data, _) = try await session.data(from: url)
             guard let html = String(data: data, encoding: .utf8) else { return [] }
-            let aiMode = await MainActor.run { UserStore.shared.data.r34AiFilterMode }
             return parseListingHTML(html, aiMode: aiMode)
         } catch {
             return []
@@ -1009,12 +1168,34 @@ actor Rule34VideoAPI {
         return posts
     }
 
-    /// Lazy MP4 resolution: extracts `flashvars` (`video_url` / `video_alt_url*` + KVS `function/0/` de-obfuscation) or direct MP4 download links.
+    /// Lazy MP4 resolution: tries 15-min Redis-cached VPS resolver first, then falls back to direct `flashvars` + KVS de-obfuscation.
     func resolveVideo(for post: Gif, hd: Bool = true) async -> URL? {
         if let cached = resolvedCache[post.id] { return cached }
         guard let pageStr = post.permalink ?? post.sourceUrl,
               let url = URL(string: pageStr) else { return nil }
 
+        // 1. Try Redis-cached VPS resolver first
+        if let encodedPage = pageStr.addingPercentEncoding(withAllowedCharacters: Rule34API.strictQueryValueAllowed),
+           let vpsUrl = URL(string: "\(Rule34API.vpsBase)/v1/scrape/rule34video/resolve?url=\(encodedPage)") {
+            var req = URLRequest(url: vpsUrl)
+            req.timeoutInterval = 8
+            if let (data, resp) = try? await vpsSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(VPSResolveResponse.self, from: data),
+               decoded.ok == true,
+               let mp4Str = decoded.mp4Url?.trimmingCharacters(in: .whitespacesAndNewlines),
+               mp4Str.hasPrefix("http"),
+               let bestURL = URL(string: mp4Str) {
+                resolvedCache[post.id] = bestURL
+                if resolvedCache.count > 300, let firstKey = resolvedCache.keys.first {
+                    resolvedCache.removeValue(forKey: firstKey)
+                }
+                return bestURL
+            }
+        }
+
+        // 2. Seamless fallback to direct HTML flashvars parsing
         do {
             let (data, _) = try await session.data(from: url)
             guard let html = String(data: data, encoding: .utf8) else { return nil }

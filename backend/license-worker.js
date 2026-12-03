@@ -3401,7 +3401,7 @@ export default {
           const vpsRes = await vpsFetch(env, "/vps/watchit/create", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, url: vpsTarget, title: rawTitle, referer }),
+            body: JSON.stringify({ id, url: vpsTarget, title: rawTitle, referer, quality: String(body.quality || "best") }),
           });
           if (vpsRes.ok) {
             const vData = await vpsRes.json();
@@ -3411,6 +3411,9 @@ export default {
                 title: vData.title || rawTitle,
                 filename: vData.filename || filename,
                 size: Number(vData.sizeBytes || 0),
+                width: Number(vData.width || 0),
+                height: Number(vData.height || 0),
+                duration: Number(vData.duration || 0),
                 contentType: "video/mp4",
                 createdAt: nowSec(),
               };
@@ -3420,6 +3423,9 @@ export default {
                 id,
                 storage: "vps",
                 sizeBytes: vpsMeta.size,
+                width: vpsMeta.width,
+                height: vpsMeta.height,
+                duration: vpsMeta.duration,
                 watchUrl: `${baseUrl}/w/${id}`,
                 downloadUrl: `${baseUrl}/w/${id}/download`,
               });
@@ -3846,6 +3852,57 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
+    if (request.method === "GET" && path === "/v1/media/remux-hls") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const target = url.searchParams.get("url") || "";
+      if (!target) return json({ ok: false, error: "missing_url" }, 400);
+      const ref = url.searchParams.get("referer") || "";
+      const upstream = await vpsFetch(env, `/vps/remux/hls?url=${encodeURIComponent(target)}${ref ? `&referer=${encodeURIComponent(ref)}` : ""}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    // AltStore / SideStore Auto-Update Source JSON + App Latest Metadata
+    if (request.method === "GET" && path === "/apps.json") {
+      const cfg = await getRemoteConfig(env);
+      const ver = cfg.minVersion || "1.7.2";
+      return json({
+        name: "TinyTiny Official",
+        identifier: "com.bella.tinytiny.source",
+        apps: [
+          {
+            name: "TinyTiny",
+            bundleIdentifier: "com.bella.tinytiny",
+            developerName: "TinyTiny",
+            localizedDescription: "Private multi-source media feed with algorithm studio, Watchit, and encrypted vault.",
+            iconURL: "https://raw.githubusercontent.com/aokifrlol-maker/TinyTiny/main/TinyTiny/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+            tintColor: "F43F73",
+            versions: [
+              {
+                version: ver,
+                date: new Date().toISOString().slice(0, 10),
+                localizedDescription: "Latest TinyTiny iOS release.",
+                downloadURL: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.ipa",
+                size: 3200000,
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    if (request.method === "GET" && path === "/v1/app/latest") {
+      const cfg = await getRemoteConfig(env);
+      return json({
+        ok: true,
+        minVersion: cfg.minVersion || null,
+        apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.apk",
+        ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/TinyTiny.ipa",
+        altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
+      });
+    }
+
     if (request.method === "GET" && path === "/v1/scrape/rule34video") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);
@@ -3951,6 +4008,8 @@ export default {
         const body = await request.json().catch(() => ({}));
         const targetUrl = String(body.url || "").trim();
         const title = String(body.title || "").trim().slice(0, 90);
+        const quality = String(body.quality || "best");
+        const ttlSec = Math.min(Math.max(Number(body.ttlSec) || 7 * DAY_SEC, 3600), 30 * DAY_SEC);
         if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) {
           return json({ ok: false, error: "Valid http(s) URL required" }, 400);
         }
@@ -3961,7 +4020,7 @@ export default {
         const vr = await vpsFetch(env, "/vps/watchit/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id, url: targetUrl, title }),
+          body: JSON.stringify({ id, url: targetUrl, title, quality, ttlSec }),
         });
         const vData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
         if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
@@ -3970,18 +4029,51 @@ export default {
           title: vData.title || title || `Video ${id}`,
           filename: vData.filename || `${id}.mp4`,
           size: Number(vData.sizeBytes || 0),
+          width: Number(vData.width || 0),
+          height: Number(vData.height || 0),
+          duration: Number(vData.duration || 0),
           contentType: "video/mp4",
           createdAt: nowSec(),
         };
-        await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: 7 * DAY_SEC });
+        await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: ttlSec });
         return json({
           ok: true,
           id,
           title: vpsMeta.title,
           sizeBytes: vpsMeta.size,
+          width: vpsMeta.width,
+          height: vpsMeta.height,
+          duration: vpsMeta.duration,
           watchUrl: `${baseUrl}/w/${id}`,
           downloadUrl: `${baseUrl}/w/${id}/download`,
         });
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/dashboard/sources") {
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "VPS not configured" }, 503);
+        const vr = await vpsFetch(env, "/vps/health/sources");
+        const data = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+        return json(data, vr.ok ? 200 : 502);
+      }
+
+      if (request.method === "GET" && path === "/v1/admin/dashboard/config") {
+        return json({ ok: true, config: await getRemoteConfig(env) });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/dashboard/config") {
+        const body = await request.json().catch(() => ({}));
+        const cur = await getRemoteConfig(env);
+        const next = {
+          announcement: body.announcement ? String(body.announcement).trim().slice(0, 240) : null,
+          announcementId: body.announcement ? `ann_${nowSec()}` : null,
+          minVersion: body.minVersion ? String(body.minVersion).trim().slice(0, 24) : null,
+          maintenance: body.maintenance ? String(body.maintenance).trim().slice(0, 240) : null,
+        };
+        if (next.announcement === cur.announcement && cur.announcementId) {
+          next.announcementId = cur.announcementId;
+        }
+        await env.LICENSES.put("config:app", JSON.stringify(next));
+        return json({ ok: true, config: next });
       }
 
       if (request.method === "POST" && path === "/v1/admin/dashboard/watchit-delete") {
@@ -4502,59 +4594,389 @@ async function syncWatchitFolder(env, baseUrl, notifyEvenIfEmpty = false) {
 }
 
 function renderWatchitHTML(id, meta) {
-  const safeName = sanitizeFilename(meta.filename || "video.mp4")
+  const rawTitle = String(meta.title || meta.filename || "TinyTiny Video").replace(/\.mp4$/i, "");
+  const safeTitle = rawTitle
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-  const sizeLabel = meta.size ? `${formatBytesHuman(meta.size)} · ` : "";
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  const safeFile = sanitizeFilename(meta.filename || `${rawTitle}.mp4`)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  const h = Number(meta.height || 0);
+  const resTag = h >= 2160 ? "4K UHD" : h >= 1440 ? "1440p QHD" : h >= 1080 ? "1080p HD" : h >= 720 ? "720p HD" : (h > 0 ? `${h}p` : "");
+  const dur = Number(meta.duration || 0);
+  const durTag = dur > 0 ? (dur >= 3600 ? `${Math.floor(dur / 3600)}:${String(Math.floor((dur % 3600) / 60)).padStart(2, "0")}:${String(dur % 60).padStart(2, "0")}` : `${Math.floor(dur / 60)}:${String(dur % 60).padStart(2, "0")}`) : "";
+  const sizeTag = meta.size ? formatBytesHuman(meta.size) : "";
+  const metaChips = [resTag, sizeTag, durTag].filter(Boolean);
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${safeName} · Watchit</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>${safeTitle} — Watchit</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: radial-gradient(circle at top, #220b15, #090609 65%); color: #fff; display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box; }
-  .wrap { width: 100%; max-width: 780px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); border-radius: 22px; padding: 20px; box-shadow: 0 24px 70px rgba(0,0,0,0.55); }
-  .title { font-size: 16px; font-weight: 700; word-break: break-word; }
-  .sub { font-size: 12px; color: #b5a9b0; margin: 4px 0 14px; }
-  video { width: 100%; max-height: 70vh; border-radius: 14px; background: #000; display: block; }
-  .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; padding: 12px 18px; border-radius: 999px; font-size: 14px; font-weight: 700; text-decoration: none; cursor: pointer; border: none; }
-  .btn-primary { background: linear-gradient(135deg, #ff3b7f, #d91b5c); color: #fff; }
-  .btn-ghost { background: rgba(255,255,255,0.09); color: #fff; border: 1px solid rgba(255,255,255,0.15); }
+  :root {
+    --bg-0: #000000;
+    --bg-1: #0A0A0A;
+    --bg-2: #111111;
+    --bg-3: #18181B;
+    --text-1: #F5F5F7;
+    --text-2: #A1A1A6;
+    --text-3: #6E6E73;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --accent: #F43F73;
+    --accent-hover: #FF5585;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: var(--bg-0);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+  }
+  .ambient {
+    position: fixed;
+    inset: 0 0 auto 0;
+    height: 440px;
+    pointer-events: none;
+    background: radial-gradient(65% 55% at 50% 0%, rgba(255, 255, 255, 0.045) 0%, rgba(244, 63, 115, 0.025) 45%, transparent 100%);
+    z-index: 0;
+  }
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: 54px;
+    background: rgba(0, 0, 0, 0.78);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .nav-inner {
+    max-width: 1160px;
+    margin: 0 auto;
+    height: 100%;
+    padding: 0 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 15px;
+    letter-spacing: -0.02em;
+    color: var(--text-1);
+    text-decoration: none;
+  }
+  .brand-mark {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--text-1);
+    color: var(--bg-0);
+    display: grid;
+    place-items: center;
+  }
+  .brand-sub { color: var(--text-3); font-weight: 500; }
+  .nav-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-2);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--hairline);
+    font-variant-numeric: tabular-nums;
+  }
+  .pill-res { color: var(--text-1); border-color: var(--hairline-strong); font-weight: 600; }
+  .stage-wrap {
+    position: relative;
+    z-index: 1;
+    max-width: 1160px;
+    margin: 0 auto;
+    padding: 32px 24px 64px;
+    transition: max-width 0.35s var(--ease);
+  }
+  .stage-wrap.theater { max-width: 1480px; }
+  .player-frame {
+    position: relative;
+    width: 100%;
+    background: #000;
+    border-radius: 16px;
+    overflow: hidden;
+    border: 1px solid var(--hairline);
+    box-shadow: 0 32px 80px rgba(0, 0, 0, 0.72);
+    animation: fadeUp 0.55s var(--ease) both;
+  }
+  video {
+    width: 100%;
+    max-height: 78vh;
+    display: block;
+    background: #000;
+    outline: none;
+  }
+  .info-bar {
+    margin-top: 28px;
+    padding-bottom: 24px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 24px;
+    flex-wrap: wrap;
+    animation: fadeUp 0.55s var(--ease) 0.08s both;
+  }
+  .video-title {
+    margin: 0 0 10px;
+    font-size: clamp(1.25rem, 2.5vw, 1.75rem);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    word-break: break-word;
+  }
+  .meta-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    color: var(--text-2);
+    font-size: 13px;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    height: 38px;
+    padding: 0 16px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    text-decoration: none;
+    cursor: pointer;
+    border: 1px solid transparent;
+    font-family: inherit;
+    transition: background 0.18s var(--ease), border-color 0.18s var(--ease), color 0.18s var(--ease), transform 0.14s var(--ease);
+    white-space: nowrap;
+  }
+  .btn:active { transform: scale(0.98); }
+  .btn-primary { background: var(--text-1); color: var(--bg-0); font-weight: 600; }
+  .btn-primary:hover { background: #FFFFFF; }
+  .btn-ghost { background: var(--bg-2); color: var(--text-2); border-color: var(--hairline); }
+  .btn-ghost:hover { background: var(--bg-3); color: var(--text-1); border-color: var(--hairline-strong); }
+  .btn-sm { height: 32px; padding: 0 12px; font-size: 12px; border-radius: 7px; }
+  .controls-strip {
+    margin-top: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    color: var(--text-3);
+    font-size: 12.5px;
+    animation: fadeUp 0.55s var(--ease) 0.14s both;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--bg-2);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.16s var(--ease), color 0.16s var(--ease);
+  }
+  .seg button:hover { color: var(--text-1); }
+  .seg button.active { background: var(--bg-3); color: var(--text-1); box-shadow: inset 0 0 0 1px var(--hairline-strong); }
+  .toast {
+    position: fixed;
+    right: 24px;
+    bottom: 24px;
+    z-index: 60;
+    background: var(--bg-3);
+    color: var(--text-1);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 12px;
+    padding: 11px 16px;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.24s var(--ease), transform 0.24s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  @keyframes fadeUp { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: translateY(0); } }
+  @media (max-width: 720px) {
+    .nav-inner, .stage-wrap { padding-left: 16px; padding-right: 16px; }
+    .stage-wrap { padding-top: 18px; }
+    .player-frame { border-radius: 12px; }
+    .nav-meta .pill-hide-sm { display: none; }
+    .actions { width: 100%; }
+    .actions .btn { flex: 1; }
+  }
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="title">${safeName}</div>
-    <div class="sub">${sizeLabel}Watchit Stream</div>
-    <video id="player" controls playsinline preload="metadata" ${meta.isHls ? "" : `src="/w/${id}/video"`}></video>
-    <div class="actions">
-      <a class="btn btn-primary" href="/w/${id}/download" download="${safeName}">Download Video</a>
-      <button id="copyBtn" class="btn btn-ghost" type="button">Copy Direct Download URL</button>
+  <div class="ambient" aria-hidden="true"></div>
+
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.5h10M8 4.5v7.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </span>
+        <span>TinyTiny</span>
+        <span class="brand-sub">/ Watchit</span>
+      </div>
+      <div class="nav-meta">
+        ${resTag ? `<span class="pill pill-res">${resTag}</span>` : ""}
+        ${sizeTag ? `<span class="pill pill-hide-sm">${sizeTag}</span>` : ""}
+        <button id="shareTopBtn" class="btn btn-ghost btn-sm" type="button">Copy Link</button>
+      </div>
     </div>
-  </div>
+  </header>
+
+  <main class="stage-wrap" id="stageWrap">
+    <div class="player-frame">
+      <video id="player" controls playsinline preload="metadata" ${meta.isHls ? "" : `src="/w/${id}/video"`}></video>
+    </div>
+
+    <div class="info-bar">
+      <div style="flex:1;min-width:240px">
+        <h1 class="video-title">${safeTitle}</h1>
+        <div class="meta-row">
+          ${metaChips.map((c, i) => (i === 0 && resTag ? `<span class="pill pill-res">${c}</span>` : `<span>${c}</span>`)).join("<span>·</span>")}
+          ${metaChips.length ? "<span>·</span>" : ""}
+          <span>Direct Stream</span>
+        </div>
+      </div>
+
+      <div class="actions">
+        <a class="btn btn-primary" href="/w/${id}/download" download="${safeFile}">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          Download MP4
+        </a>
+        <button id="copyDlBtn" class="btn btn-ghost" type="button">Copy Direct URL</button>
+        <button id="pipBtn" class="btn btn-ghost" type="button">PiP</button>
+        <button id="theaterBtn" class="btn btn-ghost" type="button">Theater</button>
+      </div>
+    </div>
+
+    <div class="controls-strip">
+      <span>Playback Speed</span>
+      <div class="seg" id="speedSeg">
+        <button type="button" data-rate="0.75">0.75×</button>
+        <button type="button" data-rate="1" class="active">1×</button>
+        <button type="button" data-rate="1.25">1.25×</button>
+        <button type="button" data-rate="1.5">1.5×</button>
+        <button type="button" data-rate="2">2×</button>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
   ${meta.isHls ? `<script src="https://cdn.jsdelivr.net/npm/hls.js@1"></script>` : ""}
   <script>
-    const copyBtn = document.getElementById("copyBtn");
-    copyBtn.onclick = async () => {
-      await navigator.clipboard.writeText(location.origin + "/w/${id}/download");
-      copyBtn.textContent = "Copied!";
-      setTimeout(() => (copyBtn.textContent = "Copy Direct Download URL"), 1800);
-    };
+    const player = document.getElementById("player");
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+    async function copyStr(text, label) {
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          showToast(label);
+          return;
+        }
+      } catch {}
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      showToast(label);
+    }
+    document.getElementById("shareTopBtn").addEventListener("click", () => copyStr(location.href, "Watch link copied"));
+    document.getElementById("copyDlBtn").addEventListener("click", () => copyStr(location.origin + "/w/${id}/download", "Direct download URL copied"));
+    document.getElementById("theaterBtn").addEventListener("click", (e) => {
+      const w = document.getElementById("stageWrap");
+      w.classList.toggle("theater");
+      e.currentTarget.textContent = w.classList.contains("theater") ? "Standard" : "Theater";
+    });
+    document.getElementById("pipBtn").addEventListener("click", async () => {
+      try {
+        if (document.pictureInPictureElement) await document.exitPictureInPicture();
+        else if (player.requestPictureInPicture) await player.requestPictureInPicture();
+        else showToast("PiP not supported in this browser");
+      } catch { showToast("Start playback first for PiP"); }
+    });
+    document.getElementById("speedSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-rate]");
+      if (!btn) return;
+      player.playbackRate = Number(btn.dataset.rate) || 1;
+      document.querySelectorAll("#speedSeg button").forEach((b) => b.classList.toggle("active", b === btn));
+      showToast("Speed " + btn.textContent);
+    });
     ${meta.isHls ? `
-    const v = document.getElementById("player");
     const src = "/w/${id}/video";
-    if (v.canPlayType("application/vnd.apple.mpegurl")) {
-      v.src = src;
+    if (player.canPlayType("application/vnd.apple.mpegurl")) {
+      player.src = src;
     } else if (window.Hls && Hls.isSupported()) {
       const hls = new Hls();
       hls.loadSource(src);
-      hls.attachMedia(v);
+      hls.attachMedia(player);
     } else {
-      v.src = src;
+      player.src = src;
     }` : ""}
   </script>
 </body>
@@ -5401,10 +5823,20 @@ function renderAdminDashboardHTML() {
         </div>
 
         <div class="composer">
-          <div class="composer-label">Ingest Video on VPS</div>
+          <div class="composer-label">Ingest Video on VPS (Lossless Original Quality)</div>
           <div class="composer-row">
             <input id="wiUrl" class="field" placeholder="https://... (Pornhub, Eporner, Rule34Video, Reddit, X, or direct MP4)" style="flex:2;min-width:240px">
-            <input id="wiTitle" class="field" placeholder="Custom title (optional)" style="flex:1;min-width:160px">
+            <input id="wiTitle" class="field" placeholder="Custom title (optional)" style="flex:1;min-width:140px">
+            <div class="segmented" id="wiQualSeg" role="group" aria-label="Quality">
+              <button type="button" class="seg-btn active" data-qual="best">Best / 4K</button>
+              <button type="button" class="seg-btn" data-qual="1080p">1080p</button>
+              <button type="button" class="seg-btn" data-qual="720p">720p</button>
+            </div>
+            <div class="segmented" id="wiTtlSeg" role="group" aria-label="Expiry">
+              <button type="button" class="seg-btn" data-ttl="86400">24h</button>
+              <button type="button" class="seg-btn active" data-ttl="604800">7d</button>
+              <button type="button" class="seg-btn" data-ttl="2592000">30d</button>
+            </div>
             <button type="button" class="btn btn-accent" id="wiBtn">Create Link</button>
           </div>
           <div id="wiOut" class="hidden"></div>
@@ -5447,8 +5879,39 @@ function renderAdminDashboardHTML() {
       </div>
     </section>
 
+    <!-- Source Health & Remote Config Section -->
+    <section id="config" class="band">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Sources &amp; Remote Config</h2>
+            <p class="section-desc">Live upstream source health, in-app announcements, maintenance mode, and AltStore/SideStore distribution.</p>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="sourcesRefreshBtn">Check Sources</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="copyAltstoreBtn">Copy AltStore Source URL</button>
+          </div>
+        </div>
+
+        <div class="row-actions" id="sourcesGrid" style="justify-content:flex-start;margin-bottom:24px">
+          <span class="tag">Checking sources...</span>
+        </div>
+
+        <div class="composer">
+          <div class="composer-label">Live Remote Config (Pushes Instantly to iOS &amp; Android)</div>
+          <div class="composer-row">
+            <input id="cfgAnn" class="field" placeholder="In-app announcement banner (leave blank to clear)" style="flex:2;min-width:220px">
+            <input id="cfgMinVer" class="field field-mono" placeholder="Min version (e.g. 1.7.1)" style="width:180px">
+            <input id="cfgMaint" class="field" placeholder="Maintenance lock message (leave blank = off)" style="flex:1;min-width:200px">
+            <button type="button" class="btn btn-primary" id="cfgSaveBtn">Save Config</button>
+          </div>
+          <div id="cfgOut" class="hidden"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- Diagnostics Section -->
-    <section id="diagnostics" class="band">
+    <section id="diagnostics" class="band band-alt">
       <div class="container reveal">
         <div class="section-head">
           <div>
@@ -5474,6 +5937,8 @@ function renderAdminDashboardHTML() {
 <script>
 const SKEY = "tt_admin_key";
 let selectedDur = "30d";
+let selectedWiQual = "best";
+let selectedWiTtl = 604800;
 let keyFilter = "all";
 let cachedKeys = [];
 let currentAdminKey = "";
@@ -5583,6 +6048,7 @@ async function login() {
   try {
     await loadOverview(false);
     loadSeedr(false);
+    loadSourcesAndConfig();
   } catch (e) {
     sessionStorage.removeItem(SKEY);
     errEl.textContent = e.message;
@@ -5755,9 +6221,11 @@ function renderWatchit(items) {
       const safeWatch = esc(w.watchUrl);
       const safeDl = esc(w.downloadUrl);
       const mb = ((w.size || 0) / 1048576).toFixed(1) + " MB";
+      const h = Number(w.height || 0);
+      const qBadge = h >= 2160 ? "4K" : h >= 1440 ? "1440p" : h >= 1080 ? "1080p" : h >= 720 ? "720p" : (h > 0 ? (h + "p") : "");
       return (
         '<tr>' +
-          '<td><div style="font-weight:500">' + esc(w.title || w.filename || w.id) + '</div><div class="sub-line"><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">Open Stream</a><span>·</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeDl + '">Direct Download</a></div></td>' +
+          '<td><div style="font-weight:500">' + esc(w.title || w.filename || w.id) + (qBadge ? ' <span class="tag tag-accent" style="margin-left:6px">' + qBadge + '</span>' : '') + '</div><div class="sub-line"><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">Open Stream</a><span>·</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeDl + '">Direct Download</a></div></td>' +
           '<td><span class="tag tag-ok">' + esc((w.mode || "vps").toUpperCase()) + '</span></td>' +
           '<td style="font-variant-numeric:tabular-nums;color:var(--text-2)">' + mb + '</td>' +
           '<td><div class="row-actions">' +
@@ -5984,7 +6452,9 @@ async function createWatchit() {
       method: "POST",
       body: JSON.stringify({
         url: urlVal,
-        title: document.getElementById("wiTitle").value.trim()
+        title: document.getElementById("wiTitle").value.trim(),
+        quality: selectedWiQual,
+        ttlSec: selectedWiTtl
       })
     });
     document.getElementById("wiUrl").value = "";
@@ -5992,8 +6462,9 @@ async function createWatchit() {
     const safeWatch = esc(d.watchUrl);
     const safeDl = esc(d.downloadUrl);
     const mb = ((d.sizeBytes || 0) / 1048576).toFixed(1) + " MB";
+    const qLabel = d.height ? (d.height >= 2160 ? "4K · " : (d.height + "p · ")) : "";
     out.className = "result-banner";
-    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><div class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button><button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button></div>';
+    out.innerHTML = '<div><span class="tag tag-ok" style="margin-right:10px">' + qLabel + mb + '</span><a class="link-inline" target="_blank" rel="noopener" href="' + safeWatch + '">' + safeWatch + '</a></div><div class="row-actions"><button type="button" class="btn btn-primary btn-sm" data-copy="' + safeWatch + '" data-copy-label="Watch URL copied">Copy Watch</button><button type="button" class="btn btn-ghost btn-sm" data-copy="' + safeDl + '" data-copy-label="Download URL copied">Copy DL</button></div>';
     showToast("Watchit link ready");
     loadOverview(false);
   } catch (e) {
@@ -6064,6 +6535,56 @@ document.getElementById("devPlus").addEventListener("click", () => {
   inp.value = String(Math.min(10, (Number(inp.value) || 1) + 1));
 });
 
+async function loadSourcesAndConfig() {
+  try {
+    const [srcRes, cfgRes] = await Promise.all([
+      api("/v1/admin/dashboard/sources").catch(() => null),
+      api("/v1/admin/dashboard/config").catch(() => null)
+    ]);
+    if (srcRes && Array.isArray(srcRes.sources)) {
+      document.getElementById("sourcesGrid").innerHTML = srcRes.sources.map((s) =>
+        '<span class="tag ' + (s.ok ? 'tag-ok' : 'tag-danger') + '">' + esc(s.name) + ' · ' + (s.ok ? (s.ms + 'ms') : 'Down') + '</span>'
+      ).join("");
+    }
+    if (cfgRes && cfgRes.config) {
+      document.getElementById("cfgAnn").value = cfgRes.config.announcement || "";
+      document.getElementById("cfgMinVer").value = cfgRes.config.minVersion || "";
+      document.getElementById("cfgMaint").value = cfgRes.config.maintenance || "";
+    }
+  } catch {}
+}
+
+async function saveRemoteConfig() {
+  const btn = document.getElementById("cfgSaveBtn");
+  const out = document.getElementById("cfgOut");
+  btn.disabled = true;
+  btn.textContent = "Saving...";
+  try {
+    await api("/v1/admin/dashboard/config", {
+      method: "POST",
+      body: JSON.stringify({
+        announcement: document.getElementById("cfgAnn").value.trim(),
+        minVersion: document.getElementById("cfgMinVer").value.trim(),
+        maintenance: document.getElementById("cfgMaint").value.trim()
+      })
+    });
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--ok)">Remote config saved and pushed live.</span>';
+    showToast("Remote config updated");
+  } catch (e) {
+    out.className = "result-banner";
+    out.innerHTML = '<span style="color:var(--danger)">' + esc(e.message) + '</span>';
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save Config";
+  }
+}
+
+document.getElementById("sourcesRefreshBtn").addEventListener("click", () => { loadSourcesAndConfig(); showToast("Checking sources..."); });
+document.getElementById("copyAltstoreBtn").addEventListener("click", () => copyText(location.origin + "/apps.json", "AltStore Source URL copied"));
+document.getElementById("cfgSaveBtn").addEventListener("click", () => saveRemoteConfig());
+
 // Unified Event Delegation for segmented controls & all dynamic table buttons
 document.addEventListener("click", (e) => {
   const btn = e.target.closest("button");
@@ -6072,6 +6593,18 @@ document.addEventListener("click", (e) => {
   if (btn.dataset.dur) {
     selectedDur = btn.dataset.dur;
     document.querySelectorAll("#durSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.dur === selectedDur));
+    return;
+  }
+
+  if (btn.dataset.qual) {
+    selectedWiQual = btn.dataset.qual;
+    document.querySelectorAll("#wiQualSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.qual === selectedWiQual));
+    return;
+  }
+
+  if (btn.dataset.ttl) {
+    selectedWiTtl = Number(btn.dataset.ttl) || 604800;
+    document.querySelectorAll("#wiTtlSeg .seg-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.ttl) === selectedWiTtl));
     return;
   }
 
@@ -6144,7 +6677,7 @@ window.addEventListener("scroll", () => {
 }, { passive: true });
 
 if (adminKey()) {
-  loadOverview(false).then(() => loadSeedr(false)).catch(() => logout());
+  loadOverview(false).then(() => { loadSeedr(false); loadSourcesAndConfig(); }).catch(() => logout());
 }
 </script>
 </body>
