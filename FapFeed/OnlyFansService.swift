@@ -702,8 +702,8 @@ actor OnlyFansAPI {
                     ignoreGenderFilter: true
                 )
                 let nextOffset = o + resp.posts.count
-                let total = resp.total ?? 0
-                if !resp.posts.isEmpty && nextOffset < total {
+                let hasMoreInStage = !resp.posts.isEmpty && (resp.total.map { nextOffset < $0 } ?? (resp.posts.count >= 20))
+                if hasMoreInStage {
                     return GoonedFeedResponse(
                         posts: gifs,
                         after: encodeCursor(["stage": "posts", "o": nextOffset])
@@ -733,8 +733,8 @@ actor OnlyFansAPI {
                     ignoreGenderFilter: true
                 )
                 let nextOffset = o + resp.dms.count
-                let total = resp.total ?? 0
-                if !resp.dms.isEmpty && nextOffset < total {
+                let hasMoreInStage = !resp.dms.isEmpty && (resp.total.map { nextOffset < $0 } ?? (resp.dms.count >= 20))
+                if hasMoreInStage {
                     return GoonedFeedResponse(
                         posts: gifs,
                         after: encodeCursor(["stage": "dms", "o": nextOffset])

@@ -193,9 +193,9 @@ object AndroidVisualTasteAnalyzer {
             val s = cosineSim(candidate, n)
             if (s > bestNeg) bestNeg = s
         }
-        // A5: Softened visual similarity penalty (no aggressive -42.0 hard-drop at 0.93 that false-positives on skin tones)
-        if (bestNeg >= 0.96 && bestNeg > bestPos + 0.03) return -8.0
-        return (bestPos * 8.0) - (bestNeg * 10.0)
+        // Strong Visual AI weights + hard drop when clearly matching a disliked visual prototype
+        if (bestNeg >= 0.90 && bestNeg > bestPos + 0.05) return -48.0
+        return (bestPos * 22.0) - (bestNeg * 32.0)
     }
 }
 
@@ -210,7 +210,7 @@ class SmartTasteEngine private constructor() {
         )
 
         val protectedBroadTags = setOf(
-            "amateur", "ass", "big_ass", "big_tits", "boobs", "tits", "pussy", "cock", "dick",
+            "amateur", "ass", "big_ass", "big_tits", "boobs", "tits", "pussy",
             "blowjob", "anal", "creampie", "cumshot", "squirt", "hardcore", "pov", "solo",
             "masturbation", "toys", "lingerie", "stockings", "petite", "curvy", "thick", "pawg",
             "milf", "asian", "latina", "ebony", "redhead", "blonde", "brunette", "goth", "cosplay",
@@ -223,7 +223,16 @@ class SmartTasteEngine private constructor() {
         )
 
         val mascMaleOnlyTags = setOf(
-            "gay", "yaoi", "bara", "male_only", "males_only", "men", "muscle_men", "bear", "twink"
+            "gay", "men", "m4m", "bara", "yaoi", "trans_man", "gaymen", "gaytwt", "gayporn",
+            "twink", "bear", "dilf", "jock", "male_only", "males_only", "muscle_men"
+        )
+
+        val dickFocusTags = setOf(
+            "cock", "dick", "penis", "bbc", "bwc", "big_cock", "bigcock", "bigdick"
+        )
+
+        private val strongFemaleIndicators = setOf(
+            "pussy", "boobs", "tits", "girl", "woman", "female", "lesbian", "femboy", "trans_woman", "futanari"
         )
 
         val femboyOrTransRescueTags = setOf(
@@ -231,6 +240,21 @@ class SmartTasteEngine private constructor() {
             "ladyboy", "shemale", "trans", "transgender", "transwoman", "trans_woman",
             "transgirl", "mtf", "tgirl", "futa", "futanari"
         )
+
+        fun isSoloMaleOrDickFocused(post: Gif, tags: List<String>): Boolean {
+            val tagSet = tags.map { it.lowercase() }.toSet()
+            if (tagSet.any { it in femboyOrTransRescueTags }) return false
+            val hay = "${post.title ?: ""} ${post.author ?: ""} ${post.subreddit ?: ""}".lowercase()
+            val hasMasc = tagSet.any { it in mascMaleOnlyTags } ||
+                mascMaleOnlyTags.any { mt -> wordBoundaryRegex(mt.replace("_", " ")).containsMatchIn(hay) }
+            if (hasMasc) return true
+            val hasDickFocus = tagSet.any { it in dickFocusTags } ||
+                dickFocusTags.any { dt -> wordBoundaryRegex(dt.replace("_", " ")).containsMatchIn(hay) }
+            if (!hasDickFocus) return false
+            val hasStrongFemale = tagSet.any { it in strongFemaleIndicators } ||
+                strongFemaleIndicators.any { fi -> wordBoundaryRegex(fi.replace("_", " ")).containsMatchIn(hay) }
+            return !hasStrongFemale
+        }
 
         // 18-niche orientation & archetype rules matching iOS
         private val extraOrientationAndNicheRules: List<Pair<String, List<String>>> = listOf(
@@ -641,7 +665,9 @@ class SmartTasteEngine private constructor() {
             }
         }
         val tags = extractDirectTagsOnly(post, categories)
+        val blockedSet = UserStore.shared.data.value.algorithm.blockedTags.map { PornTagCatalog.normalize(it) }.toSet()
         for (t in tags) {
+            if (suppressedTagSet.contains(t) || t in blockedSet || (s.tagPenalties[t] ?: 0.0) <= -3.0) continue
             sessionContextTags[t] = minOf(15.0, (sessionContextTags[t] ?: 0.0) + intensity * 0.65)
             sessionContextUpdatedAtMs[t] = nowMs
         }
@@ -725,6 +751,15 @@ class SmartTasteEngine private constructor() {
         if (g != null && hiddenOFGenderSet.contains(g)) {
             if (!((g == "man" || g == "nonbinary") && hasRescue)) return true
         }
+        val s = state.value
+        val maleOrDickSuppressed = suppressedTagSet.contains("gay") ||
+            suppressedTagSet.contains("men") ||
+            suppressedTagSet.contains("cock") ||
+            suppressedTagSet.contains("dick") ||
+            (s.tagPenalties["gay"] ?: 0.0) <= -4.0 ||
+            (s.tagPenalties["cock"] ?: 0.0) <= -4.0 ||
+            hiddenOFGenderSet.contains("man")
+        if (maleOrDickSuppressed && isSoloMaleOrDickFocused(post, tags)) return true
         if (tags.any { t -> suppressedTagSet.contains(t) && !(t in mascMaleOnlyTags && hasRescue) }) return true
         return false
     }
@@ -771,6 +806,7 @@ class SmartTasteEngine private constructor() {
         val nextCounts = s.tagDislikeCounts.toMutableMap()
         val nextSuppressedTags = s.suppressedTags.toMutableList()
         var autoSuppressed: String? = null
+        val tagsToPurgeFromLearned = mutableSetOf<String>()
 
         for (t in tags) {
             val k = t.lowercase()
@@ -786,6 +822,9 @@ class SmartTasteEngine private constructor() {
                 nextSuppressedTags.add(k)
                 if (autoSuppressed == null) autoSuppressed = k
             }
+            if (isImmediate || k in mascMaleOnlyTags || k in dickFocusTags) {
+                tagsToPurgeFromLearned.add(k)
+            }
         }
         captureVisualPrototype(post, isPositive = false)
 
@@ -794,6 +833,43 @@ class SmartTasteEngine private constructor() {
         val nextHiddenGenders = s.hiddenOFGenders.toMutableList()
         val g = MediaMetaRegistry.creatorGender(post.id, post.author)?.lowercase()
         val hasRescue = tags.any { it in femboyOrTransRescueTags }
+
+        // If disliked post has cock/dick/penis/gay/men/m4m/twink/bbc/bwc (without femboy/trans rescue),
+        // penalize cock/dick/gay/men, auto-suppress after 2 dislikes, and hide "man" OF gender.
+        val hay = "${post.title ?: ""} ${post.author ?: ""} ${post.subreddit ?: ""}".lowercase()
+        val maleDickTriggers = setOf(
+            "cock", "dick", "penis", "gay", "men", "m4m", "twink", "bbc", "bwc", "big_cock",
+            "bara", "yaoi", "bear", "dilf", "jock", "gaymen", "gaytwt", "gayporn"
+        )
+        val hasMaleOrDickSignal = !hasRescue && (
+            g == "man" ||
+                tags.any { it in maleDickTriggers } ||
+                maleDickTriggers.any { trig -> wordBoundaryRegex(trig.replace("_", " ")).containsMatchIn(hay) }
+            )
+        if (hasMaleOrDickSignal) {
+            val coreMaleDick = listOf("cock", "dick", "gay", "men")
+            var hitAutoSuppressThreshold = false
+            for (mt in coreMaleDick) {
+                if (isUserLikedOrPinnedTag(mt)) continue
+                nextPenalties[mt] = maxOf(-45.0, (nextPenalties[mt] ?: 0.0) - 9.0)
+                val c = if (mt in tags) (nextCounts[mt] ?: 1) else ((nextCounts[mt] ?: 0) + 1)
+                nextCounts[mt] = c
+                tagsToPurgeFromLearned.add(mt)
+                if (c >= 2) {
+                    hitAutoSuppressThreshold = true
+                    if (suppressedTagSet.add(mt)) {
+                        nextSuppressedTags.add(mt)
+                        if (autoSuppressed == null) autoSuppressed = mt
+                    }
+                }
+            }
+            tagsToPurgeFromLearned.addAll(listOf("yaoi", "bara", "m4m", "twink", "bbc", "bwc", "penis"))
+            if (hitAutoSuppressThreshold && !isUserLikedOrPinnedTag("gay") && hiddenOFGenderSet.add("man")) {
+                nextHiddenGenders.add("man")
+                newlyHiddenGenders.add("man")
+            }
+        }
+
         if (g != null) {
             val shouldHide = when (g) {
                 "man" -> !hasRescue && !isUserLikedOrPinnedTag("gay")
@@ -820,6 +896,9 @@ class SmartTasteEngine private constructor() {
             suppressedTags = nextSuppressedTags,
             hiddenOFGenders = nextHiddenGenders
         )
+        if (tagsToPurgeFromLearned.isNotEmpty()) {
+            UserStore.shared.purgeDislikedTagsFromLearned(tagsToPurgeFromLearned)
+        }
         if (newlyHiddenGenders.isNotEmpty()) mirrorHiddenGendersToPrefs()
         scheduleSave()
         LicenseManager.scheduleCloudSync()

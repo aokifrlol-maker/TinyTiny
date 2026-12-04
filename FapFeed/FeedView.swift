@@ -955,6 +955,9 @@ struct FeedView: View {
                                 }
                             },
                             onDislike: {
+                                handleDislike(gif)
+                            },
+                            onTuneFeed: {
                                 notInterestedTarget = gif
                             },
                             onMoreLikeThis: {
@@ -1003,7 +1006,7 @@ struct FeedView: View {
                         Text(Self.blockedCategoryLabel(for: tag))
                             .font(.system(size: 13, weight: .semibold))
                     } else {
-                        Text("Not interested · Showing less like this")
+                        Text("Not interested · Tuning feed down")
                             .font(.system(size: 13, weight: .semibold))
                         if let tag = toast.tag {
                             Button {
@@ -1496,6 +1499,7 @@ struct GoonedReelCell: View {
     var onSelectOFCreator: (String, String) -> Void
     var onClipFinished: () -> Void
     var onDislike: () -> Void = {}
+    var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
     var onPauseStateChanged: (Bool) -> Void = { _ in }
     var onShare: () -> Void = {}
@@ -2261,19 +2265,22 @@ struct GoonedReelCell: View {
             }
             .buttonStyle(ScalePressButtonStyle())
 
-            // Heart Circle + Upvote Count
+            // Heart Circle + Upvote Count (Tap = Like, Hold ~1.5s = Tune Feed)
             VStack(spacing: 2) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    store.toggleLike(gif)
-                } label: {
-                    Image(systemName: "heart.fill")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(liked ? Theme.accent : .white)
-                        .frame(width: 40, height: 40)
-                        .liquidGlassCircle(tinted: tinted)
-                }
-                .buttonStyle(ScalePressButtonStyle())
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(liked ? Theme.accent : .white)
+                    .frame(width: 40, height: 40)
+                    .liquidGlassCircle(tinted: tinted)
+                    .contentShape(Circle())
+                    .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        store.toggleLike(gif)
+                    }
+                    .onLongPressGesture(minimumDuration: 1.5) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        onTuneFeed()
+                    }
 
                 Text(shortCount((gif.upvotes ?? 0) + (liked ? 1 : 0)))
                     .font(.system(size: 10, weight: .semibold))
@@ -2835,7 +2842,7 @@ struct GranularNotInterestedSheet: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("Tune Your Feed")
+                        Text("Tune Feed")
                             .font(.title3.bold())
                         Spacer()
                         Button { dismiss() } label: {
@@ -3225,6 +3232,7 @@ struct PostMoreSheet: View {
     var onSelectRule34Tag: (String) -> Void
     var onSelectOFCreator: (String, String) -> Void
     var onDislike: () -> Void = {}
+    var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
     var onPauseStateChanged: (Bool) -> Void = { _ in }
     var onShare: () -> Void = {}

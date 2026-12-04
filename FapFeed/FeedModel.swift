@@ -264,7 +264,7 @@ final class FeedModel: ObservableObject {
             }()
             Task { @MainActor [weak self] in
                 let rawCached = await Self.loadDiskCacheAsync(for: key)
-                guard let self, self.items.isEmpty else { return }
+                guard let self, self.items.isEmpty, !self.isLoading else { return }
                 let cached = rawCached.filter { keepSeen || !UserStore.shared.isSeen($0) }
                 guard !cached.isEmpty else { return }
                 self.items = cached
@@ -609,7 +609,7 @@ final class FeedModel: ObservableObject {
                     return false
                 }
             }()
-            let maxAttempts = isProfileOrSaved ? 3 : (isSearchOrSubreddit ? 5 : ((source.isXFeed || source.isIGFeed) ? 3 : (source == .following ? 2 : 4)))
+            let maxAttempts = isProfileOrSaved ? 5 : (isSearchOrSubreddit ? 5 : ((source.isXFeed || source.isIGFeed) ? 3 : (source == .following ? 2 : 4)))
 
             while totalAddedThisCall < 8 && attempts < maxAttempts && hasMore {
                 if Task.isCancelled { return }
@@ -633,7 +633,8 @@ final class FeedModel: ObservableObject {
 
                 let playablePosts = resp.posts.filter { post in
                     guard post.hasPlayableMedia else { return false }
-                    if !isProfileOrSaved && SmartTasteEngine.shared.isDisliked(post) { return false }
+                    if isProfileOrSaved { return true }
+                    if SmartTasteEngine.shared.isDisliked(post) { return false }
                     if isDiscoverySource && store.isBlockedByAlgorithm(post) { return false }
                     return AdultContentClassifier.isEligible(post, source: source, categories: store.categories, store: store)
                 }
@@ -666,7 +667,7 @@ final class FeedModel: ObservableObject {
                 for post in playablePosts {
                     guard ids.insert(post.id).inserted else { continue }
                     guard mediaKeys.insert(post.canonicalDedupeKey).inserted else { continue }
-                    if let sim = post.contentSimilarityKey, !seenSimKeys.insert(sim).inserted { continue }
+                    if !isProfileOrSaved, let sim = post.contentSimilarityKey, !seenSimKeys.insert(sim).inserted { continue }
                     if !isProfileOrSaved && store.isSeen(post) {
                         fallbackSeen.append(post)
                     } else {
@@ -694,8 +695,14 @@ final class FeedModel: ObservableObject {
                     Self.saveDiskCache(isProfileOrSaved ? Array(items.prefix(30)) : Array(items.suffix(18)), for: cursorKey)
                 } else {
                     emptyPageStreak += 1
-                    if !isInfiniteSource && emptyPageStreak >= 3 {
-                        hasMore = false
+                    if !isInfiniteSource {
+                        if isProfileOrSaved {
+                            if (resp.after == nil || resp.after?.isEmpty == true) || emptyPageStreak >= 5 {
+                                hasMore = false
+                            }
+                        } else if emptyPageStreak >= 3 {
+                            hasMore = false
+                        }
                     }
                     if isInfiniteSource {
                         if case .forYou = source {
@@ -791,6 +798,7 @@ final class FeedModel: ObservableObject {
 
             let needsMoreSoon = (items.count < 16 && emptyPageStreak == 0)
                 || (isInfiniteSource && lastAppearedIndex >= max(0, items.count - 6) && emptyPageStreak < 5)
+                || (isProfileOrSaved && lastAppearedIndex >= max(0, items.count - 12) && emptyPageStreak < 3)
             if !Task.isCancelled && canLoadMore && needsMoreSoon {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 280_000_000)

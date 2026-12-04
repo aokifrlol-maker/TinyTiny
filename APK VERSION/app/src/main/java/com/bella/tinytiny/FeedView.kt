@@ -21,8 +21,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.VerticalPager
@@ -205,6 +207,34 @@ fun FeedView(
         }
     }
 
+    fun handleDislike(targetGif: Gif, pageIdx: Int) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        val outcome = UserStore.shared.dislike(targetGif)
+        model.removeDisliked(targetGif, purgeUpcomingOF = outcome.newlyHiddenGenders.isNotEmpty())
+        if (outcome.newlyHiddenGenders.isNotEmpty()) {
+            showToast("Blocked ${outcome.newlyHiddenGenders.joinToString(", ")} from feeds")
+        } else if (outcome.autoSuppressedTag != null) {
+            showToast("Hidden #${outcome.autoSuppressedTag} from discovery")
+        } else {
+            showToast("Not interested · Tuning feed down", outcome.primaryTag)
+        }
+        if (targetGif.isOnlyFansPost) {
+            scope.launch {
+                val creator = OnlyFansAPI.lookupCreator(targetGif.onlyFansCreatorId, targetGif.author)
+                if (creator != null) {
+                    val hidden = SmartTasteEngine.shared.applyCreatorDislikeResolution(creator)
+                    if (hidden.isNotEmpty()) {
+                        model.purgeSuppressedItems(afterCurrentID = targetGif.id, purgeUpcomingOF = true)
+                        showToast("Blocked ${hidden.joinToString(", ")} from feeds")
+                    }
+                }
+            }
+        }
+        if (model.items.value.size - pageIdx < 10 && model.canLoadMore) {
+            scope.launch { model.loadMore() }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         VerticalPager(
             state = pagerState,
@@ -252,7 +282,9 @@ fun FeedView(
                         showToast("More like this · Tuning upcoming feed")
                     },
                     onDislike = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        handleDislike(gif, pageIdx)
+                    },
+                    onOpenTuneFeed = {
                         dislikeSheetTarget = gif to pageIdx
                     },
                     onShare = {
@@ -342,30 +374,7 @@ fun FeedView(
             },
             onFullDislike = {
                 dislikeSheetTarget = null
-                val outcome = UserStore.shared.dislike(targetGif)
-                model.removeDisliked(targetGif, purgeUpcomingOF = outcome.newlyHiddenGenders.isNotEmpty())
-                if (outcome.newlyHiddenGenders.isNotEmpty()) {
-                    showToast("Blocked ${outcome.newlyHiddenGenders.joinToString(", ")} from feeds")
-                } else if (outcome.autoSuppressedTag != null) {
-                    showToast("Hidden #${outcome.autoSuppressedTag} from discovery")
-                } else {
-                    showToast("Not interested · Showing less like this", outcome.primaryTag)
-                }
-                if (targetGif.isOnlyFansPost) {
-                    scope.launch {
-                        val creator = OnlyFansAPI.lookupCreator(targetGif.onlyFansCreatorId, targetGif.author)
-                        if (creator != null) {
-                            val hidden = SmartTasteEngine.shared.applyCreatorDislikeResolution(creator)
-                            if (hidden.isNotEmpty()) {
-                                model.purgeSuppressedItems(afterCurrentID = targetGif.id, purgeUpcomingOF = true)
-                                showToast("Blocked ${hidden.joinToString(", ")} from feeds")
-                            }
-                        }
-                    }
-                }
-                if (model.items.value.size - pageIdx < 10 && model.canLoadMore) {
-                    scope.launch { model.loadMore() }
-                }
+                handleDislike(targetGif, pageIdx)
             },
             onJustSkip = {
                 dislikeSheetTarget = null
@@ -399,6 +408,7 @@ fun GoonedReelCell(
     onSelectOFCreator: (String, String) -> Unit,
     onMoreLikeThis: () -> Unit = {},
     onDislike: () -> Unit,
+    onOpenTuneFeed: () -> Unit = {},
     onShare: () -> Unit,
     onAutoScrollNext: () -> Unit = {}
 ) {
@@ -1247,14 +1257,36 @@ fun GoonedReelCell(
 
                         val liked = UserStore.shared.isLiked(gif)
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            IconButton(
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    UserStore.shared.toggleLike(gif)
-                                },
-                                modifier = Modifier.size(38.dp).liquidGlassCircle(tinted)
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .liquidGlassCircle(tinted)
+                                    .pointerInput(gif.id) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                awaitFirstDown(requireUnconsumed = false)
+                                                val result = withTimeoutOrNull(1500L) {
+                                                    val up = waitForUpOrCancellation()
+                                                    if (up != null) 1 else 0
+                                                }
+                                                when (result) {
+                                                    null -> {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                        onOpenTuneFeed()
+                                                        waitForUpOrCancellation()
+                                                    }
+                                                    1 -> {
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        UserStore.shared.toggleLike(gif)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                             ) {
-                                Icon(Icons.Default.Favorite, contentDescription = "Like", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(19.dp))
+                                Icon(Icons.Default.Favorite, contentDescription = "Like (hold to tune feed)", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(19.dp))
                             }
                             val baseUp = gif.upvotes ?: 0
                             val displayUp = baseUp + if (liked) 1 else 0
@@ -1391,11 +1423,36 @@ fun GoonedReelCell(
                             Icon(if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(17.dp))
                         }
                         val liked = UserStore.shared.isLiked(gif)
-                        IconButton(
-                            onClick = { UserStore.shared.toggleLike(gif) },
-                            modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .liquidGlassCircle(tinted)
+                                .pointerInput(gif.id) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            awaitFirstDown(requireUnconsumed = false)
+                                            val result = withTimeoutOrNull(1500L) {
+                                                val up = waitForUpOrCancellation()
+                                                if (up != null) 1 else 0
+                                            }
+                                            when (result) {
+                                                null -> {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onOpenTuneFeed()
+                                                    waitForUpOrCancellation()
+                                                }
+                                                1 -> {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    UserStore.shared.toggleLike(gif)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                         ) {
-                            Icon(Icons.Default.Favorite, contentDescription = "Like", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(17.dp))
+                            Icon(Icons.Default.Favorite, contentDescription = "Like (hold to tune feed)", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(17.dp))
                         }
                         IconButton(
                             onClick = { UserStore.shared.updateSettings { it.copy(muted = !it.muted) } },
@@ -2156,7 +2213,7 @@ fun GranularFeedbackSheet(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Tune This Clip", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text("Tune Feed", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White) }
                 }
 

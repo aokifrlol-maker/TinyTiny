@@ -542,8 +542,13 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     private var capturedSearchURL: String?
     private var capturedSearchHeaders: [String: String] = [:]
     private var capturedGraphQLOps: [String: (url: String, headers: [String: String])] = [:]
+    private var routeCursors: [String: String] = [:]
     private var directDisabledOps = Set<String>()
     private var rateLimitedUntil: Date?
+
+    func capturedCursor(for routeKey: String) -> String? {
+        routeCursors[routeKey]
+    }
 
     var hasCapturedSearch: Bool { capturedSearchURL != nil }
     var isRateLimited: Bool { (rateLimitedUntil ?? .distantPast) > Date() }
@@ -924,7 +929,8 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
            let op = body["op"] as? String,
            let url = body["url"] as? String {
             let hdrs = (body["headers"] as? [String: String]) ?? [:]
-            capturedGraphQLOps[op] = (url: url, headers: hdrs)
+            let opKey = (op == "UserMedia" && !activeRouteKey.isEmpty) ? "UserMedia:\(activeRouteKey)" : op
+            capturedGraphQLOps[opKey] = (url: url, headers: hdrs)
             if op == "SearchTimeline" {
                 capturedSearchURL = url
                 capturedSearchHeaders = hdrs
@@ -977,6 +983,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let sn = needScreenName ? XTweetParser.parseScreenName(from: data) : nil
+            let extractedCursor = XTweetParser.extractBottomCursor(from: data)
             let tweets = XTweetParser.parseTweets(from: data, routeKey: routeAtCapture)
             let filteredPre = tweets.filter { post in
                 if !allowSeen && !blockedSnapshot.isEmpty {
@@ -996,6 +1003,9 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                if let extractedCursor, !extractedCursor.isEmpty {
+                    self.routeCursors[routeAtCapture] = "cursor:\(extractedCursor)"
+                }
                 if let sn, !sn.isEmpty, UserStore.shared.data.xSession.screenName.isEmpty {
                     UserStore.shared.data.xSession.screenName = sn
                 }
@@ -1270,7 +1280,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         scheduleBackgroundPump(for: routeKey, wv: wv)
         pageCounter += 1
-        if isProfileRoute && posts.isEmpty && dryPayloadCount >= 2 {
+        if isProfileRoute && posts.isEmpty && dryPayloadCount >= 6 {
             return GoonedFeedResponse(posts: [], after: nil)
         }
         return GoonedFeedResponse(posts: posts, after: "xpage_\(pageCounter)")
@@ -1428,11 +1438,13 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         let store = UserStore.shared
         let allowSeen = Self.routeAllowsSeen(routeKey)
         let filtered = parsed.filter {
-            (allowSeen || !store.isSeen($0))
-            && !store.isBlockedByAlgorithm($0)
+            (allowSeen || (!store.isSeen($0) && !store.isBlockedByAlgorithm($0)))
             && insertSeen($0.canonicalDedupeKey, route: routeKey)
         }
         let nextCursor = XTweetParser.extractBottomCursor(from: data).map { "cursor:\($0)" }
+        if let nextCursor {
+            routeCursors[routeKey] = nextCursor
+        }
         return filtered.isEmpty ? nil : GoonedFeedResponse(posts: filtered, after: nextCursor)
     }
 
@@ -1666,9 +1678,22 @@ enum XAPI {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "@", with: "")
             .replacingOccurrences(of: "x:", with: "")
+        let routeKey = "x_user_\(clean.lowercased())"
+        if let after {
+            let effectiveCursor = after.hasPrefix("cursor:") ? after : XWebEngine.shared.capturedCursor(for: routeKey)
+            if let effectiveCursor,
+               let direct = await XWebEngine.shared.fetchGraphQLDirect(
+                   op: "UserMedia:\(routeKey)",
+                   routeKey: routeKey,
+                   count: 40,
+                   cursor: effectiveCursor
+               ) {
+                return direct
+            }
+        }
         let url = URL(string: "https://x.com/\(clean)/media") ?? URL(string: "https://x.com/home")!
         return await XWebEngine.shared.fetchFeed(
-            routeKey: "x_user_\(clean.lowercased())",
+            routeKey: routeKey,
             targetURL: url,
             isRefresh: after == nil
         )

@@ -507,8 +507,10 @@ object OnlyFansAPI {
                         strictCreatorId = creatorId,
                         ignoreGenderFilter = true
                     )
-                    if (gifs.isNotEmpty()) {
-                        GoonedFeedResponse(gifs, "posts:${offset + 40}")
+                    if (resp.posts.isNotEmpty()) {
+                        val nextOffset = offset + resp.posts.size
+                        val hasMorePosts = resp.total?.let { nextOffset < it } ?: (resp.posts.size >= 20)
+                        GoonedFeedResponse(gifs, if (hasMorePosts) "posts:$nextOffset" else "dms:0")
                     } else {
                         fetchCreatorPosts(creatorId, cleanHandle, sort, "dms:0")
                     }
@@ -528,8 +530,10 @@ object OnlyFansAPI {
                         strictCreatorId = creatorId,
                         ignoreGenderFilter = true
                     )
-                    if (gifs.isNotEmpty()) {
-                        GoonedFeedResponse(gifs, "dms:${offset + 40}")
+                    if (rows.isNotEmpty()) {
+                        val nextOffset = offset + rows.size
+                        val hasMoreDms = resp.total?.let { nextOffset < it } ?: (rows.size >= 20)
+                        GoonedFeedResponse(gifs, if (hasMoreDms) "dms:$nextOffset" else null)
                     } else {
                         // Strictly stop after this creator's own posts & DMs — never leak similar/trending creators
                         GoonedFeedResponse(emptyList(), null)

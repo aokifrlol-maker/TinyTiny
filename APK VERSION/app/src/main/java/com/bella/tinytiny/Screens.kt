@@ -1561,6 +1561,7 @@ fun CreatorProfileGridView(
     val activeSort by model.sort.collectAsState()
     val items by model.items.collectAsState()
     val isLoading by model.isLoading.collectAsState()
+    val canLoadMore by model.canLoadMoreFlow.collectAsState()
 
     val isR34 = activeSrc is FeedSource.Rule34
     val r34Src = activeSrc as? FeedSource.Rule34
@@ -1570,7 +1571,20 @@ fun CreatorProfileGridView(
     var gridCols by remember { mutableIntStateOf(if (isR34) 2 else 3) }
 
     LaunchedEffect(source) {
-        if (model.items.value.isEmpty()) model.loadMore()
+        if (externalModel == null) {
+            model.refresh()
+        } else if (model.items.value.isEmpty()) {
+            model.loadMore()
+        }
+    }
+
+    LaunchedEffect(gridState, items.size, isLoading, canLoadMore) {
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
+            .collect { lastVisible ->
+                if (lastVisible != null && items.isNotEmpty() && lastVisible >= items.size - 9 && !isLoading && canLoadMore) {
+                    model.loadMore()
+                }
+            }
     }
 
     LaunchedEffect(r34Input, isR34) {
@@ -1873,14 +1887,14 @@ fun CreatorProfileGridView(
                             modifier = Modifier
                                 .aspectRatio(tileAspect)
                                 .clip(RoundedCornerShape(if (isR34) 8.dp else 2.dp))
-                                .clickable { onSelectPost(gif, items, model.currentCursor, model.canLoadMore) }
+                                .clickable { onSelectPost(gif, items, model.currentCursor, canLoadMore) }
                         ) {
                             GridThumb(gif, showUpvotes = true)
                             LaunchedEffect(gif.id) { model.onItemAppear(gif) }
                         }
                     }
                     // Bottom pagination spinner + manual "Load More" button
-                    if (model.canLoadMore) {
+                    if (canLoadMore) {
                         item(span = { GridItemSpan(gridCols) }) {
                             Box(
                                 modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),

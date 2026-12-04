@@ -423,6 +423,22 @@ final class UserStore: ObservableObject {
         markSeen(post)
         let outcome = SmartTasteEngine.shared.recordDislike(post, categories: categories)
         recordAlgorithmSignal(for: post, weight: -8.0)
+        // Immediately purge any disliked offending tags & newly suppressed tags from learned tagWeights
+        let rawTags = SmartTasteEngine.extractExtendedTags(from: post, categories: categories).map { $0.lowercased() }
+        let offendingSet = SmartTasteEngine.mascMaleOnlyTags.union(SmartTasteEngine.dickFocusTags)
+        var next = data
+        var mutated = false
+        for t in rawTags where offendingSet.contains(t) || SmartTasteEngine.immediateArchetypeTags.contains(t) {
+            if next.algorithm.tagWeights.removeValue(forKey: t) != nil { mutated = true }
+        }
+        if let autoTag = outcome.autoSuppressedTag?.lowercased(),
+           next.algorithm.tagWeights.removeValue(forKey: autoTag) != nil {
+            mutated = true
+        }
+        if mutated {
+            data = next
+        }
+        sanitizeLearnedProfile()
         return outcome
     }
 
@@ -483,7 +499,7 @@ final class UserStore: ObservableObject {
             data.liked.insert(g, at: 0)
             data.removedLikedIDs.removeValue(forKey: g.id)
             localAddedTimestamps["like:\(g.id)"] = now
-            recordAlgorithmSignal(for: g, weight: 5.0)
+            recordAlgorithmSignal(for: g, weight: 5.0, isExplicit: true)
         }
         LicenseManager.shared.scheduleCloudSync()
     }
@@ -498,7 +514,7 @@ final class UserStore: ObservableObject {
             data.downloaded[i] = g
         } else {
             data.downloaded.insert(g, at: 0)
-            recordAlgorithmSignal(for: g, weight: 6.5)
+            recordAlgorithmSignal(for: g, weight: 6.5, isExplicit: true)
         }
         data.removedDownloadedIDs.removeValue(forKey: g.id)
         localAddedTimestamps["dl:\(g.id)"] = now
@@ -823,13 +839,23 @@ final class UserStore: ObservableObject {
 
     // MARK: - Porn-Specific Preference Learning & Content Filtering
 
-    private func sanitizeLearnedProfile() {
+    func sanitizeLearnedProfile() {
+        let blockedLower = Set(data.algorithm.blockedTags.map { $0.lowercased() })
+        let suppressedLower = Set(SmartTasteEngine.shared.state.suppressedTags.map { $0.lowercased() })
+        let penalties = SmartTasteEngine.shared.state.tagPenalties
         var normalizedTags: [String: Double] = [:]
         for (rawKey, weight) in data.algorithm.tagWeights {
             let clean = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "#", with: "")
             guard abs(weight) > 0.2, !clean.isEmpty, !MediaMetaRegistry.isStopTag(clean) else { continue }
             let canonical = PornTagCatalog.normalize(clean, categories: categories) ?? clean
-            guard !MediaMetaRegistry.isStopTag(canonical) else { continue }
+            let lowerCanon = canonical.lowercased()
+            guard !MediaMetaRegistry.isStopTag(lowerCanon),
+                  !blockedLower.contains(lowerCanon),
+                  !blockedLower.contains(clean),
+                  !suppressedLower.contains(lowerCanon),
+                  !suppressedLower.contains(clean),
+                  (penalties[lowerCanon] ?? 0) > -3.0,
+                  (penalties[clean] ?? 0) > -3.0 else { continue }
             normalizedTags[canonical] = min(max((normalizedTags[canonical] ?? 0) + weight, -12), 45)
         }
         data.algorithm.tagWeights = normalizedTags
@@ -863,7 +889,7 @@ final class UserStore: ObservableObject {
         data = next
     }
 
-    func recordAlgorithmSignal(for post: Gif, weight: Double) {
+    func recordAlgorithmSignal(for post: Gif, weight: Double, isExplicit: Bool = false) {
         guard data.settings.algorithmEnabled else { return }
         // U3: Incognito mode pauses all taste learning!
         guard !SmartTasteEngine.shared.isIncognito else { return }
@@ -887,11 +913,27 @@ final class UserStore: ObservableObject {
             next.algorithm.creatorWeights[author] = min(max(cur + weight * 1.15, -12), 45)
         }
 
+        let suppressedLower = Set(SmartTasteEngine.shared.state.suppressedTags.map { $0.lowercased() })
+        let blockedLower = Set(next.algorithm.blockedTags.map { $0.lowercased() })
+        let tagPenalties = SmartTasteEngine.shared.state.tagPenalties
+
         let recognized = SmartTasteEngine.extractExtendedTags(from: post, categories: categories)
         for tag in recognized where !MediaMetaRegistry.isStopTag(tag) {
+            let lowerTag = tag.lowercased()
             let cur = next.algorithm.tagWeights[tag] ?? 0
-            if weight < 0 {
-                let isPinned = next.algorithm.boostedTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+            let isPinned = next.algorithm.boostedTags.contains { $0.caseInsensitiveCompare(lowerTag) == .orderedSame }
+            if weight > 0 {
+                // Never add positive weight to suppressed, blocked, or strongly penalized tags
+                if suppressedLower.contains(lowerTag)
+                    || blockedLower.contains(lowerTag)
+                    || (tagPenalties[lowerTag] ?? 0) <= -3.0 {
+                    continue
+                }
+                // Never add positive weight to mascMaleOnlyTags from passive dwell/loop signals unless explicitly liked/pinned
+                if !isExplicit && !isPinned && SmartTasteEngine.mascMaleOnlyTags.contains(lowerTag) {
+                    continue
+                }
+            } else if weight < 0 {
                 if isPinned || cur >= 6.0 {
                     continue
                 }
@@ -989,7 +1031,7 @@ final class UserStore: ObservableObject {
 
     /// A1: Additional explicit high-intent signals
     func recordShareSignal(for post: Gif) {
-        recordAlgorithmSignal(for: post, weight: 5.5)
+        recordAlgorithmSignal(for: post, weight: 5.5, isExplicit: true)
     }
 
     func recordProfileVisitSignal(for post: Gif) {
@@ -1002,7 +1044,7 @@ final class UserStore: ObservableObject {
 
     /// U1: "More like this" explicit boost
     func recordMoreLikeThisSignal(for post: Gif) {
-        recordAlgorithmSignal(for: post, weight: 6.5)
+        recordAlgorithmSignal(for: post, weight: 6.5, isExplicit: true)
     }
 
     func recordSearchSignal(_ rawQuery: String) {
@@ -1070,10 +1112,12 @@ final class UserStore: ObservableObject {
                 }
             }
         }
+        var totalTagContribution = min(totalClusterBonus, 7.0)
         if !recognizedTags.isEmpty {
-            score += tagSum / sqrt(Double(max(1, recognizedTags.count)))
+            totalTagContribution += tagSum / sqrt(Double(max(1, recognizedTags.count)))
         }
-        score += min(totalClusterBonus, 7.0)
+        // Cap total tagWeights contribution to [-22.0, +22.0] so spammy multi-tag lists never overpower Visual AI or Creator signals
+        score += min(max(totalTagContribution, -22.0), 22.0)
 
         // A2: Lower pinned-tag spike from +48.0 to +18.0 (capped at 28.0 per post)
         var pinnedBonus = 0.0
@@ -1702,14 +1746,12 @@ enum AdultContentClassifier {
         routeKey: String
     ) -> Bool {
         if hasGraphicViolenceOnly { return false }
+        // User-curated bookmarks/likes or direct creator profiles show all non-violent media
+        if routeKey.hasPrefix("x_user_") || routeKey == "x_bookmarks" || routeKey.hasPrefix("x_likes_") {
+            return true
+        }
         let combined = "\(text) \(author) \(authorBio)"
         if containsSFWBlockedTerm(combined) { return false }
-
-        // User-curated bookmarks/likes or direct creator feeds still undergo SFW blocklist check,
-        // while discovery timelines (x_foryou, x_following, x_search) enforce strict adult verification.
-        if routeKey == "x_bookmarks" || routeKey.hasPrefix("x_likes_") || routeKey.hasPrefix("x_user_") {
-            return hasAdultWarning || possiblySensitive || hasExplicitAdultIndicators(combined)
-        }
         return hasAdultWarning || possiblySensitive || hasExplicitAdultIndicators(combined)
     }
 

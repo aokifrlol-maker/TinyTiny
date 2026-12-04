@@ -514,7 +514,19 @@ class XWebLane(private val laneName: String) {
 
     private val scrollAdvanceJS = """
         (function(){
+          function clickInterstitials(){
+            try {
+              const btns = document.querySelectorAll('button, [role="button"]');
+              for(let i=0;i<btns.length;i++){
+                const txt = (btns[i].innerText || '').trim().toLowerCase();
+                if(txt === 'yes, view profile' || txt === 'view profile' || txt === 'show' || txt === 'show more'){
+                  btns[i].click();
+                }
+              }
+            } catch(e){}
+          }
           function nudge(){
+            clickInterstitials();
             const dy = Math.max(900, window.innerHeight * 2.4);
             window.scrollBy(0, dy);
             window.dispatchEvent(new Event('scroll'));
@@ -533,6 +545,12 @@ class XWebLane(private val laneName: String) {
         })();
     """.trimIndent()
 
+    private fun opStorageKey(opName: String, routeKey: String): String =
+        if (opName == "UserMedia" || opName == "SearchTimeline") "$opName:$routeKey" else opName
+
+    private fun bypassAlgorithmFilter(routeKey: String): Boolean =
+        routeKey.startsWith("x_user_") || routeKey == "x_bookmarks" || routeKey.startsWith("x_likes_")
+
     inner class Bridge {
         @JavascriptInterface
         fun onGraphQLOp(opName: String, url: String, headersJson: String) {
@@ -544,7 +562,8 @@ class XWebLane(private val laneName: String) {
                     val k = keys.next()
                     map[k] = obj.optString(k)
                 }
-                capturedOps[opName] = CapturedGraphQLOp(opName, url, map)
+                val storageKey = opStorageKey(opName, activeRouteKey)
+                capturedOps[storageKey] = CapturedGraphQLOp(opName, url, map)
             } catch (_: Throwable) {}
         }
 
@@ -579,8 +598,9 @@ class XWebLane(private val laneName: String) {
 
                 val seenSet = seenIdsByRoute.getOrPut(key) { ConcurrentHashMap.newKeySet() }
                 val store = UserStore.shared
+                val bypass = bypassAlgorithmFilter(key)
                 val fresh = tweets.filter { t ->
-                    !store.isBlockedByAlgorithm(t) && seenSet.add(t.canonicalDedupeKey)
+                    (bypass || !store.isBlockedByAlgorithm(t)) && seenSet.add(t.canonicalDedupeKey)
                 }
                 if (fresh.isNotEmpty()) {
                     dryPayloadCount[key] = 0
@@ -714,8 +734,9 @@ class XWebLane(private val laneName: String) {
 
     // Direct GraphQL cursor replay — true instant infinite scroll matching iOS!
     suspend fun fetchGraphQLDirect(opName: String, routeKey: String, cursor: String?): GoonedFeedResponse? = withContext(Dispatchers.IO) {
-        if (isRateLimitedNow || opName in directDisabledOps) return@withContext null
-        val op = capturedOps[opName] ?: return@withContext null
+        val storageKey = opStorageKey(opName, routeKey)
+        if (isRateLimitedNow || storageKey in directDisabledOps) return@withContext null
+        val op = capturedOps[storageKey] ?: return@withContext null
         val parsed = op.url.toHttpUrlOrNull() ?: return@withContext null
         val rawVars = parsed.queryParameter("variables") ?: return@withContext null
         try {
@@ -747,7 +768,7 @@ class XWebLane(private val laneName: String) {
                     return@withContext null
                 }
                 if (resp.code == 400 || resp.code == 404 || resp.code == 422) {
-                    directDisabledOps.add(opName)
+                    directDisabledOps.add(storageKey)
                     return@withContext null
                 }
                 if (!resp.isSuccessful) return@withContext null
@@ -760,7 +781,8 @@ class XWebLane(private val laneName: String) {
                 val nextCursor = XTweetParser.extractBottomCursor(body)
                 if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
                 val seenSet = seenIdsByRoute.getOrPut(routeKey) { ConcurrentHashMap.newKeySet() }
-                val fresh = tweets.filter { !UserStore.shared.isBlockedByAlgorithm(it) && seenSet.add(it.canonicalDedupeKey) }
+                val bypass = bypassAlgorithmFilter(routeKey)
+                val fresh = tweets.filter { (bypass || !UserStore.shared.isBlockedByAlgorithm(it)) && seenSet.add(it.canonicalDedupeKey) }
                 GoonedFeedResponse(posts = fresh, after = nextCursor)
             }
         } catch (_: Throwable) {
@@ -770,6 +792,13 @@ class XWebLane(private val laneName: String) {
 
     suspend fun fetchRoute(routeKey: String, targetUrl: String, after: String? = null, directOpName: String? = null): GoonedFeedResponse {
         if (isRateLimitedNow) return GoonedFeedResponse()
+
+        if (after == null) {
+            seenIdsByRoute.remove(routeKey)
+            routeCursors.remove(routeKey)
+            routeBuffers.remove(routeKey)
+            dryPayloadCount.remove(routeKey)
+        }
 
         // 1. Try direct GraphQL cursor replay first when paginating!
         val effectiveCursor = after?.takeIf { !it.startsWith("xpage_") } ?: routeCursors[routeKey]
@@ -797,7 +826,7 @@ class XWebLane(private val laneName: String) {
                 wv.evaluateJavascript(hookJs, null)
                 val currentUrl = wv.url ?: ""
                 val isSameBase = currentUrl.startsWith(targetUrl.substringBefore('?'))
-                if (!isSameBase) {
+                if (!isSameBase || after == null) {
                     wv.loadUrl(targetUrl)
                 } else if (routeKey == "x_foryou" || routeKey == "x_following") {
                     val tabLabel = if (routeKey == "x_following") "Following" else "For you"

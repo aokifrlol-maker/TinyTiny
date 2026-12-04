@@ -3795,23 +3795,31 @@ struct CreatorProfileGridView: View {
                                 .onAppear { model.onItemAppear(gif) }
                             }
                         }
-                        .padding(.bottom, 110)
 
-                        if model.isLoading {
-                            ProgressView()
-                                .tint(Theme.accent)
-                                .padding(.vertical, 16)
-                        } else if model.canLoadMore {
-                            Button("Load More") {
+                        Group {
+                            if model.isLoading {
+                                ProgressView()
+                                    .tint(Theme.accent)
+                                    .padding(.vertical, 16)
+                            } else if model.canLoadMore {
+                                Button("Load More") {
+                                    Task { await model.loadMore() }
+                                }
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 9)
+                                .liquidGlassCapsule(tinted: store.data.settings.tintedGlass)
+                                .padding(.vertical, 14)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .onAppear {
+                            if model.canLoadMore && !model.isLoading {
                                 Task { await model.loadMore() }
                             }
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 9)
-                            .liquidGlassCapsule(tinted: store.data.settings.tintedGlass)
-                            .padding(.vertical, 14)
                         }
+                        .padding(.bottom, 110)
                     }
                 }
             }

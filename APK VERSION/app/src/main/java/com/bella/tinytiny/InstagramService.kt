@@ -328,7 +328,8 @@ object InstagramWebEngine {
                 val reels = InstagramParser.parseReels(body, routeKey = key)
                 InstagramParser.extractNextCursor(body)?.let { routeCursors[key] = it }
                 val seenSet = seenIdsByRoute.getOrPut(key) { ConcurrentHashMap.newKeySet() }
-                val fresh = reels.filter { !UserStore.shared.isBlockedByAlgorithm(it) && seenSet.add(it.canonicalDedupeKey) }
+                val bypass = key.startsWith("ig_user_") || key == "ig_saved"
+                val fresh = reels.filter { (bypass || !UserStore.shared.isBlockedByAlgorithm(it)) && seenSet.add(it.canonicalDedupeKey) }
                 if (fresh.isNotEmpty()) {
                     val list = routeBuffers.getOrPut(key) { mutableListOf() }
                     synchronized(list) { list.addAll(fresh) }
@@ -452,6 +453,11 @@ object InstagramWebEngine {
     }
 
     suspend fun fetchRoute(routeKey: String, targetUrl: String, after: String? = null, apiTriggerJS: String? = null): GoonedFeedResponse {
+        if (after == null) {
+            seenIdsByRoute.remove(routeKey)
+            routeCursors.remove(routeKey)
+            routeBuffers.remove(routeKey)
+        }
         val preDrained = drainBuffer(routeKey, 20)
         if (preDrained.size >= 6) {
             return GoonedFeedResponse(posts = preDrained, after = routeCursors[routeKey] ?: "igpage_${++pageCounter}")
@@ -463,7 +469,7 @@ object InstagramWebEngine {
             withContext(Dispatchers.Main) {
                 wv.evaluateJavascript(HOOK_JS, null)
                 val cur = wv.url ?: ""
-                val needsLoad = cur.isEmpty() || cur == "about:blank" ||
+                val needsLoad = after == null || cur.isEmpty() || cur == "about:blank" ||
                     (targetUrl.contains("variant=following") && !cur.contains("variant=following")) ||
                     (!targetUrl.contains("variant=following") && !cur.startsWith(targetUrl.substringBefore('?')))
                 if (needsLoad) {

@@ -10,6 +10,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -201,7 +203,14 @@ class FeedModel(
     private var mixXCursor: String? = null
     private var mixIGCursor: String? = null
     private var mixLongCursor: String? = null
-    private var hasMore = initialSource !is FeedSource.CustomList
+    private val _canLoadMore = MutableStateFlow(initialSource !is FeedSource.CustomList)
+    val canLoadMoreFlow: StateFlow<Boolean> = _canLoadMore.asStateFlow()
+
+    private var hasMore: Boolean = initialSource !is FeedSource.CustomList
+        set(value) {
+            field = value
+            _canLoadMore.value = source.value !is FeedSource.CustomList && value
+        }
     private var emptyPageStreak = 0
     private var lastAppearedIndex = 0
     private var followingRoundRobin = 0
@@ -239,7 +248,7 @@ class FeedModel(
                     val fy = SmartTasteEngine.shared.state.value.sourceSettings
                     val filtered = cached.filter {
                         (keepSeen || !UserStore.shared.isSeen(it)) &&
-                            !UserStore.shared.isBlockedByAlgorithm(it) &&
+                            (keepSeen || !UserStore.shared.isBlockedByAlgorithm(it)) &&
                             (initialSource !is FeedSource.ForYou || isAllowedByForYouSources(it, fy))
                     }
                     if (filtered.isNotEmpty()) {
@@ -472,7 +481,7 @@ class FeedModel(
         val curSort = sort.value
         val gen = loadGen
         val profileOrSearch = isProfileOrSearch(src)
-        val maxAttempts = if (profileOrSearch || src is FeedSource.Following) 2 else 3
+        val maxAttempts = if (profileOrSearch) 4 else if (src is FeedSource.Following) 2 else 3
 
         try {
             var added = 0
@@ -496,7 +505,7 @@ class FeedModel(
                 val (ranked, seenBatch) = withContext(Dispatchers.Default) {
                     val playable = resp.posts.filter { post ->
                         post.hasPlayableMedia &&
-                            !SmartTasteEngine.shared.isDisliked(post) &&
+                            (profileOrSearch || !SmartTasteEngine.shared.isDisliked(post)) &&
                             !(src.isDiscoverySource && UserStore.shared.isBlockedByAlgorithm(post)) &&
                             (profileOrSearch || UserStore.shared.isEligibleAdultPost(post, src))
                     }
@@ -506,7 +515,7 @@ class FeedModel(
                         if (!ids.add(post.id)) continue
                         if (!mediaKeys.add(post.canonicalDedupeKey)) continue
                         val sim = post.contentSimilarityKey
-                        if (sim != null && !seenSimKeys.add(sim)) continue
+                        if (!profileOrSearch && sim != null && !seenSimKeys.add(sim)) continue
                         if (!profileOrSearch && UserStore.shared.isSeen(post)) {
                             seenLocal.add(post)
                         } else {
@@ -538,7 +547,7 @@ class FeedModel(
                     items.value = items.value + ranked
                     added += ranked.size
                     saveDiskCache(items.value.takeLast(18), cursorKey(src, curSort))
-                    if (src.isXFeed || src.isIGFeed) break
+                    if ((src.isXFeed || src.isIGFeed) && (!profileOrSearch || added >= 8)) break
                 } else {
                     emptyPageStreak++
                     // Infinite cursor rotation & dry-streak fallbacks

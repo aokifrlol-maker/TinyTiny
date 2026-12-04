@@ -605,8 +605,7 @@ final class InstagramWebEngine: NSObject, ObservableObject, WKScriptMessageHandl
                 guard !reels.isEmpty else { return }
                 let store = UserStore.shared
                 let fresh = reels.filter { post in
-                    guard allowSeen || !store.isSeen(post),
-                          !store.isBlockedByAlgorithm(post) else { return false }
+                    guard allowSeen || (!store.isSeen(post) && !store.isBlockedByAlgorithm(post)) else { return false }
                     if routeAtCapture == "ig_following" {
                         let author = post.author ?? ""
                         let viewerFollows = MediaMetaRegistry.isFollowedByViewer(postId: post.id, author: author)
@@ -695,7 +694,7 @@ final class InstagramWebEngine: NSObject, ObservableObject, WKScriptMessageHandl
         let wv = await ensureWebView()
         var didLoadNewURL = false
         let dryStreak = dryPayloadCountByRoute[routeKey] ?? 0
-        let forceNavigate = (isRefresh || activeRouteKey != routeKey || dryStreak >= 2)
+        let forceNavigate = (isRefresh || activeRouteKey != routeKey || (!routeKey.hasPrefix("ig_user_") && dryStreak >= 2))
 
         if forceNavigate {
             pumpTask?.cancel()
@@ -1367,7 +1366,7 @@ enum InstagramAPI {
         return await InstagramWebEngine.shared.fetchFeed(
             routeKey: "ig_user_\(clean.lowercased())",
             targetURL: url,
-            apiTriggerJS: triggerProfileJS,
+            apiTriggerJS: after == nil ? triggerProfileJS : nil,
             isRefresh: after == nil
         )
     }

@@ -245,10 +245,10 @@ actor VisualTasteAnalyzer {
         }
         // Strong hashtag-proof visual penalty when candidate closely matches a disliked clip's visual look
         let score: Double
-        if bestNegSim >= 0.62 && bestNegSim > bestPosSim + 0.08 {
-            score = -42.0
+        if bestNegSim >= 0.56 && bestNegSim > bestPosSim + 0.06 {
+            score = -60.0
         } else {
-            score = (bestPosSim * 13.0) - (bestNegSim * 19.5)
+            score = (bestPosSim * 26.0) - (bestNegSim * 36.0)
         }
         postScoreCache[postId] = score
         if postScoreCache.count > 1500, let k = postScoreCache.keys.first {
@@ -306,7 +306,7 @@ final class SmartTasteEngine: ObservableObject {
     /// Broad anatomical / generic descriptors that can shift ranking weight slightly
     /// but must NEVER be auto-blocked by pressing Dislike on a video.
     static let protectedBroadTags: Set<String> = [
-        "ass", "boobs", "tits", "pussy", "cock", "dick", "cum", "cumshot", "sex",
+        "ass", "boobs", "tits", "pussy", "cum", "cumshot", "sex",
         "nude", "naked", "girl", "woman", "female", "babe", "hot", "sexy", "cute",
         "amateur", "homemade", "solo", "pov", "masturbation", "orgasm", "riding",
         "doggystyle", "missionary", "cowgirl", "blowjob", "handjob", "creampie",
@@ -322,7 +322,17 @@ final class SmartTasteEngine: ObservableObject {
     ]
 
     static let mascMaleOnlyTags: Set<String> = [
-        "gay", "men", "m4m", "bara", "yaoi", "trans_man", "gaymen", "gaytwt", "gayporn"
+        "gay", "men", "m4m", "bara", "yaoi", "trans_man", "gaymen", "gaytwt", "gayporn",
+        "twink", "bear", "dilf", "jock"
+    ]
+
+    static let dickFocusTags: Set<String> = [
+        "cock", "dick", "penis", "bbc", "bwc"
+    ]
+
+    static let strongFemaleIndicatorTags: Set<String> = [
+        "pussy", "boobs", "tits", "girl", "woman", "female", "lesbian",
+        "femboy", "trans_woman", "futanari"
     ]
 
     static let femboyOrTransRescueTags: Set<String> = [
@@ -684,6 +694,35 @@ final class SmartTasteEngine: ObservableObject {
         return false
     }
 
+    /// Detects solo-male or dick-focused posts (including spam-tagged posts like dick videos tagged `#milf`)
+    /// that lack strong female/femboy/trans indicators.
+    func isSoloMaleOrDickFocused(post: Gif, tags: Set<String>) -> Bool {
+        if !tags.isDisjoint(with: Self.strongFemaleIndicatorTags)
+            || !tags.isDisjoint(with: Self.femboyOrTransRescueTags) {
+            return false
+        }
+        if !tags.isDisjoint(with: Self.mascMaleOnlyTags)
+            || !tags.isDisjoint(with: Self.dickFocusTags) {
+            return true
+        }
+        let blob = "\(post.title ?? "") \(post.subreddit ?? "") \(post.author ?? "")"
+            .lowercased()
+            .replacingOccurrences(of: "#", with: " ")
+        let words = Set(
+            blob.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted)
+                .filter { !$0.isEmpty }
+        )
+        if !words.isDisjoint(with: Self.strongFemaleIndicatorTags)
+            || !words.isDisjoint(with: Self.femboyOrTransRescueTags) {
+            return false
+        }
+        if !words.isDisjoint(with: Self.mascMaleOnlyTags)
+            || !words.isDisjoint(with: Self.dickFocusTags) {
+            return true
+        }
+        return false
+    }
+
     func isSuppressedInDiscovery(_ post: Gif, categories: [GoonedCategory]) -> Bool {
         if isDisliked(post) { return true }
         // Hard-drop visually disliked clips even if they spam your favorite #tags!
@@ -698,6 +737,18 @@ final class SmartTasteEngine: ObservableObject {
 
         let tags = Set(Self.extractExtendedTags(from: post, categories: categories).map { $0.lowercased() })
         let hasFemboyOrTransRescue = !tags.isDisjoint(with: Self.femboyOrTransRescueTags)
+
+        // Solo-Male / Dick-Focus Guard against spam tags (e.g., dick video spam-tagged #milf)
+        let userSuppressedMaleOrDick = suppressedTagSet.contains("gay")
+            || suppressedTagSet.contains("men")
+            || suppressedTagSet.contains("cock")
+            || suppressedTagSet.contains("dick")
+            || (state.tagPenalties["gay"] ?? 0) <= -4.0
+            || (state.tagPenalties["cock"] ?? 0) <= -4.0
+            || hiddenOFGenderSet.contains("man")
+        if userSuppressedMaleOrDick && isSoloMaleOrDickFocused(post: post, tags: tags) {
+            return true
+        }
 
         // Check creator gender on OnlyFans / cum.st, WITH Femboy/Trans cross-protection:
         // If `man` is hidden because the user disliked Masc Gay (M/M), do NOT suppress a post
@@ -783,12 +834,51 @@ final class SmartTasteEngine: ObservableObject {
 
         // 2. Contrastive Dislike Learning:
         //    Separate tags into (a) unliked/divergent tags vs (b) tags the user already loves.
+        let rawTagSet = Set(rawTags)
+        let blobLower = "\(post.title ?? "") \(post.subreddit ?? "") \(post.author ?? "")"
+            .lowercased()
+            .replacingOccurrences(of: "#", with: " ")
+        let blobWords = Set(
+            blobLower.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted)
+                .filter { !$0.isEmpty }
+        )
+        let hasMaleOrDickTrigger = !rawTagSet.isDisjoint(with: Self.mascMaleOnlyTags)
+            || !rawTagSet.isDisjoint(with: Self.dickFocusTags)
+            || !blobWords.isDisjoint(with: Self.mascMaleOnlyTags)
+            || !blobWords.isDisjoint(with: Self.dickFocusTags)
+        let isFemboyOrTransPost = !rawTagSet.isDisjoint(with: Self.femboyOrTransRescueTags)
+
+        var offendingTagsToPurge = Set<String>()
+
+        if hasMaleOrDickTrigger && !isFemboyOrTransPost {
+            for target in ["cock", "dick", "gay", "men"] {
+                if !isUserLikedOrPinnedTag(target) {
+                    let curPen = state.tagPenalties[target] ?? 0
+                    state.tagPenalties[target] = max(-45.0, curPen - 14.0)
+                    let nextCount = (state.tagDislikeCounts[target] ?? 0) + 1
+                    state.tagDislikeCounts[target] = nextCount
+                    if nextCount >= 2 && suppressedTagSet.insert(target).inserted {
+                        state.suppressedTags.append(target)
+                        if newlySuppressed == nil { newlySuppressed = target }
+                    }
+                    offendingTagsToPurge.insert(target)
+                }
+            }
+            for extra in ["yaoi", "bara"] {
+                offendingTagsToPurge.insert(extra)
+            }
+            if !hiddenOFGenderSet.contains("man") {
+                hideOFGender("man")
+                newlyHiddenGenders.append("man")
+            }
+        }
+
         for tag in rawTags {
             // Never penalize or auto-block a tag/archetype the user has already liked/pinned!
             if isUserLikedOrPinnedTag(tag) {
                 continue
             }
-            // Broad anatomy words (`ass`, `boobs`, `pussy`) get a tiny nudge (-2.5) and NEVER auto-block
+            // Broad anatomy words (`ass`, `boobs`, `pussy`) get a tiny nudge (-2.0) and NEVER auto-block
             if Self.protectedBroadTags.contains(tag) {
                 let curPen = state.tagPenalties[tag] ?? 0
                 state.tagPenalties[tag] = max(-8.0, curPen - 2.0)
@@ -796,20 +886,24 @@ final class SmartTasteEngine: ObservableObject {
             }
 
             let isImmediateArchetype = Self.immediateArchetypeTags.contains(tag)
+            let isDickTag = Self.dickFocusTags.contains(tag)
             let curPen = state.tagPenalties[tag] ?? 0
             // Non-archetype regular hashtags get a gentle nudge so mis-tagged X posts don't ruin good #tags;
             // creator suppression + visual negative fingerprint handle the heavy lifting!
-            state.tagPenalties[tag] = max(-45.0, curPen - (isImmediateArchetype ? 18.0 : 4.5))
+            state.tagPenalties[tag] = max(-45.0, curPen - (isImmediateArchetype ? 18.0 : (isDickTag ? 14.0 : 4.5)))
 
             let nextCount = (state.tagDislikeCounts[tag] ?? 0) + 1
             state.tagDislikeCounts[tag] = nextCount
 
-            let suppressThreshold = isImmediateArchetype ? 1 : 3
+            let suppressThreshold = isImmediateArchetype ? 1 : (isDickTag ? 2 : 3)
             if nextCount >= suppressThreshold && suppressedTagSet.insert(tag).inserted {
                 state.suppressedTags.append(tag)
                 if newlySuppressed == nil { newlySuppressed = tag }
             } else if isImmediateArchetype && newlySuppressed == nil {
                 newlySuppressed = tag
+            }
+            if isImmediateArchetype || isDickTag || suppressedTagSet.contains(tag) {
+                offendingTagsToPurge.insert(tag)
             }
 
             // Only hide `man` / `trans_man` on OnlyFans if the disliked tag is Masc Male-on-Male (`gay`, `men`, `yaoi`, `bara`)
@@ -818,6 +912,12 @@ final class SmartTasteEngine: ObservableObject {
                     hideOFGender(g)
                     newlyHiddenGenders.append(g)
                 }
+            }
+        }
+
+        if !offendingTagsToPurge.isEmpty {
+            for t in offendingTagsToPurge {
+                UserStore.shared.data.algorithm.tagWeights.removeValue(forKey: t)
             }
         }
 
@@ -980,6 +1080,7 @@ final class SmartTasteEngine: ObservableObject {
             state.suppressedTags.append(lower)
         }
         state.tagPenalties[lower] = -45.0
+        UserStore.shared.data.algorithm.tagWeights.removeValue(forKey: lower)
         return lower
     }
 
