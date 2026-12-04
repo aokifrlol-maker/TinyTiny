@@ -529,13 +529,14 @@ class XWebLane(private val laneName: String) {
             clickInterstitials();
             const dy = Math.max(900, window.innerHeight * 2.4);
             window.scrollBy(0, dy);
+            window.scrollTo(0, document.documentElement.scrollHeight || document.body.scrollHeight || 0);
             window.dispatchEvent(new Event('scroll'));
             window.dispatchEvent(new WheelEvent('wheel', { deltaY: dy, bubbles: true }));
             const scrollers = document.querySelectorAll('div, main, section');
             for(let i=0;i<scrollers.length;i++){
               const el = scrollers[i];
               if(el.scrollHeight > el.clientHeight + 200){
-                el.scrollTop += dy;
+                el.scrollTop = Math.max(el.scrollTop + dy, el.scrollHeight);
                 el.dispatchEvent(new Event('scroll'));
               }
             }
@@ -757,7 +758,11 @@ class XWebLane(private val laneName: String) {
                 .header("Cookie", cookies)
                 .header("Referer", "https://x.com/home")
             for ((k, v) in op.headers) {
-                if (!k.equals("cookie", ignoreCase = true) && !k.equals("content-length", ignoreCase = true)) {
+                if (!k.equals("cookie", ignoreCase = true) &&
+                    !k.equals("content-length", ignoreCase = true) &&
+                    !k.equals("x-client-transaction-id", ignoreCase = true) &&
+                    !k.equals("x-xp-forwarded-for", ignoreCase = true)
+                ) {
                     rb.header(k, v)
                 }
             }
@@ -790,6 +795,53 @@ class XWebLane(private val laneName: String) {
         }
     }
 
+    suspend fun fetchUserMediaViaVPS(username: String, routeKey: String, after: String? = null): GoonedFeedResponse? = withContext(Dispatchers.IO) {
+        val x = UserStore.shared.data.value.xSession
+        if (!x.isConnected || XWebEngine.isRateLimitedNow) return@withContext null
+        val clean = username.trim().replace(Regex("(?i)^x:"), "").replace("@", "")
+        if (clean.isEmpty()) return@withContext null
+
+        if (after == null) {
+            seenIdsByRoute.remove(routeKey)
+            routeCursors.remove(routeKey)
+        }
+        val rawCursor = after?.takeIf { !it.startsWith("xpage_") } ?: if (after != null) routeCursors[routeKey] else null
+
+        try {
+            val payload = JSONObject().apply {
+                put("username", clean)
+                put("cursor", rawCursor ?: JSONObject.NULL)
+                put("authToken", x.authToken)
+                put("ct0", x.ct0)
+                put("count", 40)
+            }
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/x-user")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429) {
+                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    return@withContext null
+                }
+                if (resp.code != 200) return@withContext null
+                val body = resp.body?.string() ?: return@withContext null
+                if (body.contains("\"code\":88")) {
+                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    return@withContext null
+                }
+                val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
+                val nextCursor = XTweetParser.extractBottomCursor(body)
+                if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
+                val seenSet = seenIdsByRoute.getOrPut(routeKey) { ConcurrentHashMap.newKeySet() }
+                val fresh = tweets.filter { seenSet.add(it.canonicalDedupeKey) }
+                if (fresh.isNotEmpty()) GoonedFeedResponse(posts = fresh, after = nextCursor) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun fetchRoute(routeKey: String, targetUrl: String, after: String? = null, directOpName: String? = null): GoonedFeedResponse {
         if (isRateLimitedNow) return GoonedFeedResponse()
 
@@ -798,6 +850,8 @@ class XWebLane(private val laneName: String) {
             routeCursors.remove(routeKey)
             routeBuffers.remove(routeKey)
             dryPayloadCount.remove(routeKey)
+            directDisabledOps.remove(opStorageKey("UserMedia", routeKey))
+            if (directOpName != null) directDisabledOps.remove(opStorageKey(directOpName, routeKey))
         }
 
         // 1. Try direct GraphQL cursor replay first when paginating!
@@ -976,7 +1030,6 @@ object XWebEngine {
 
     suspend fun warmUp() {
         home.warmUp("https://x.com/home")
-        shared.warmUp("https://x.com/explore")
     }
 
     suspend fun followUser(screenName: String, follow: Boolean): Boolean = shared.followUser(screenName, follow)
@@ -1081,7 +1134,10 @@ object XAPI {
 
     suspend fun userTweets(handle: String, after: String? = null): GoonedFeedResponse {
         val clean = handle.trim().replace(Regex("(?i)^x:"), "").replace("@", "")
-        return XWebEngine.shared.fetchRoute("x_user_${clean.lowercase()}", "https://x.com/$clean/media", after, directOpName = "UserMedia")
+        val routeKey = "x_user_${clean.lowercase()}"
+        val vpsResp = XWebEngine.shared.fetchUserMediaViaVPS(clean, routeKey, after)
+        if (vpsResp != null && vpsResp.posts.isNotEmpty()) return vpsResp
+        return XWebEngine.shared.fetchRoute(routeKey, "https://x.com/$clean/media", after, directOpName = "UserMedia")
     }
 }
 

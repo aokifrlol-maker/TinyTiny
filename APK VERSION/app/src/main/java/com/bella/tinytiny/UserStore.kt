@@ -214,10 +214,10 @@ class UserStore private constructor() {
         }
     }
 
-    private fun scheduleSave() {
+    private fun scheduleSave(passive: Boolean = false) {
         saveJob?.cancel()
         saveJob = scope.launch {
-            delay(500)
+            delay(if (passive) 5000L else 500L)
             saveNow()
         }
     }
@@ -295,7 +295,7 @@ class UserStore private constructor() {
         val nextMap = cur.savedCursors.toMutableMap()
         if (!cursor.isNullOrEmpty()) nextMap[key] = cursor else nextMap.remove(key)
         data.value = cur.copy(savedCursors = nextMap)
-        scheduleSave()
+        scheduleSave(passive = true)
     }
 
     fun isLiked(gif: Gif): Boolean = data.value.liked.any { it.id == gif.id }
@@ -680,7 +680,7 @@ class UserStore private constructor() {
             nextRecent.add(0, RecentFeedEntry(kind, name, displayTitle, 1, now))
         }
         data.value = cur.copy(swipedTotal = cur.swipedTotal + 1, recentFeeds = nextRecent.take(8))
-        scheduleSave()
+        scheduleSave(passive = true)
     }
 
     // A3: Exponential 14-day wall-clock half-life decay for AlgorithmProfile weights
@@ -749,7 +749,7 @@ class UserStore private constructor() {
         if (weight > 0) {
             SmartTasteEngine.shared.recordPositiveEngagement(post, weight, cats)
         }
-        scheduleSave()
+        scheduleSave(passive = isPassive)
     }
 
     // A1: Duration-normalized engagement (short clips <= 6s watched to completion positive; long > 60s need >= 15s or >= 15%)

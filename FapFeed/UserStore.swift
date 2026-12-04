@@ -159,11 +159,15 @@ final class UserStore: ObservableObject {
                 data.removedFollows.removeValue(forKey: "session:reddit")
                 localAddedTimestamps["session:reddit"] = now
             }
-            scheduleSave()
+            let passive = nextSaveIsPassive
+            nextSaveIsPassive = false
+            scheduleSave(passive: passive)
         }
     }
     @Published var categories: [GoonedCategory] = GoonedCategory.defaultCategories
     private var saveTask: Task<Void, Never>?
+    private var nextSaveIsPassive = false
+    private var pendingSaveUrgent = false
     private var suppressSaveDueToDecryptError = false
     private static let saveQueue = DispatchQueue(label: "tinytiny.userstore.save", qos: .utility)
 
@@ -220,11 +224,18 @@ final class UserStore: ObservableObject {
         }
     }
 
-    private func scheduleSave() {
+    private func scheduleSave(passive: Bool = false) {
+        if passive && saveTask != nil && pendingSaveUrgent {
+            return
+        }
         saveTask?.cancel()
+        pendingSaveUrgent = !passive
+        let delayNs: UInt64 = passive ? 5_000_000_000 : 500_000_000
         saveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: delayNs)
             guard !Task.isCancelled else { return }
+            self?.pendingSaveUrgent = false
+            self?.saveTask = nil
             self?.saveNow()
         }
     }
@@ -246,6 +257,7 @@ final class UserStore: ObservableObject {
 
     func saveNow() {
         guard !suppressSaveDueToDecryptError else { return }
+        pendingSaveUrgent = false
         var snapshot = data
         snapshot.seenIDs = _seenIDs
         snapshot.savedCursors = _savedCursors
@@ -268,7 +280,7 @@ final class UserStore: ObservableObject {
             for old in _seenIDs.prefix(overflow) { seenSet.remove(old) }
             _seenIDs.removeFirst(overflow)
         }
-        if addedAny { scheduleSave() }
+        if addedAny { scheduleSave(passive: true) }
     }
 
     struct WipeOptions {
@@ -415,7 +427,7 @@ final class UserStore: ObservableObject {
             for r in removed { seenSet.remove(r) }
             _seenIDs.removeFirst(overflow)
         }
-        scheduleSave()
+        scheduleSave(passive: true)
     }
 
     @discardableResult
@@ -462,7 +474,7 @@ final class UserStore: ObservableObject {
         } else {
             _savedCursors.removeValue(forKey: key)
         }
-        scheduleSave()
+        scheduleSave(passive: true)
     }
 
     func clearSeenHistory() {
@@ -834,6 +846,7 @@ final class UserStore: ObservableObject {
         if next.recentFeeds.count > 8 {
             next.recentFeeds = Array(next.recentFeeds.prefix(8))
         }
+        nextSaveIsPassive = true
         data = next
     }
 
@@ -952,6 +965,7 @@ final class UserStore: ObservableObject {
         let target: Double = post.isImage ? (weight > 0 ? 0.0 : 1.0) : (weight > 0 ? 1.0 : 0.0)
         let alpha = weight > 0 ? 0.06 : 0.02
         next.algorithm.videoPreference = min(max(next.algorithm.videoPreference + (target - next.algorithm.videoPreference) * alpha, 0.1), 0.95)
+        nextSaveIsPassive = !isExplicit
         data = next
         if weight > 0 {
             SmartTasteEngine.shared.recordPositiveEngagement(for: post, intensity: weight, categories: categories)
@@ -1447,6 +1461,7 @@ final class UserStore: ObservableObject {
         // Cancel the debounced save scheduled by `data = fresh` so the file isn't recreated
         saveTask?.cancel()
         saveTask = nil
+        pendingSaveUrgent = false
         let url = Self.fileURL
         Self.saveQueue.async {
             try? FileManager.default.removeItem(at: url)

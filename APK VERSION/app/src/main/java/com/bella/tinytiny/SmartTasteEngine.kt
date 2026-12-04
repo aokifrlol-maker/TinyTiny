@@ -348,7 +348,10 @@ class SmartTasteEngine private constructor() {
                 Regex("(?<![a-z0-9_])${Regex.escape(t)}(?![a-z0-9_])", RegexOption.IGNORE_CASE)
             }
 
+        private val extendedTagsCache = ConcurrentHashMap<String, List<String>>()
+
         fun extractExtendedTags(post: Gif, categories: List<GoonedCategory>): List<String> {
+            extendedTagsCache[post.id]?.let { return it }
             val direct = extractDirectTagsOnly(post, categories).toMutableList()
             val seen = direct.toMutableSet()
             val cKey = creatorClusterKey(post)
@@ -360,6 +363,8 @@ class SmartTasteEngine private constructor() {
                     }
                 }
             }
+            if (extendedTagsCache.size > 500) extendedTagsCache.clear()
+            extendedTagsCache[post.id] = direct
             return direct
         }
     }

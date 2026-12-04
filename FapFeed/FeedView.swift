@@ -130,21 +130,25 @@ final class MediaImageLoader {
         cache.totalCostLimit = 80 * 1024 * 1024
     }
 
-    private func cacheKey(for url: URL, maxPixelSize: CGFloat?) -> String {
+    private func cacheKey(for url: URL, maxPixelSize: CGFloat?, staticOnly: Bool = false) -> String {
+        var key = url.absoluteString
         if let maxPixelSize {
-            return "\(url.absoluteString)#w\(Int(maxPixelSize))"
+            key += "#w\(Int(maxPixelSize))"
         }
-        return url.absoluteString
+        if staticOnly {
+            key += "#static"
+        }
+        return key
     }
 
     /// R4: Decodes both static images (with optional downsampling) AND multi-frame animated GIF/WebP images via CGImageSource.
-    nonisolated private static func decodeImage(from data: Data, maxPixelSize: CGFloat?) -> UIImage? {
+    nonisolated private static func decodeImage(from data: Data, maxPixelSize: CGFloat?, staticOnly: Bool = false) -> UIImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
             return UIImage(data: data)
         }
         let frameCount = CGImageSourceGetCount(src)
         // Multi-frame animated GIF / WebP decoding when rendering full media (not grid thumbnails)
-        if frameCount > 1 && maxPixelSize == nil {
+        if !staticOnly && frameCount > 1 && maxPixelSize == nil {
             let maxFrames = min(frameCount, 120)
             let strideStep = max(1, frameCount / maxFrames)
             var frames: [UIImage] = []
@@ -192,6 +196,10 @@ final class MediaImageLoader {
                 return UIImage(cgImage: cg)
             }
         }
+        if staticOnly && frameCount > 1,
+           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            return UIImage(cgImage: cg)
+        }
         return UIImage(data: data)
     }
 
@@ -202,17 +210,17 @@ final class MediaImageLoader {
         return fallback
     }
 
-    func cached(_ url: URL, maxPixelSize: CGFloat? = nil) -> UIImage? {
-        cache.object(forKey: cacheKey(for: url, maxPixelSize: maxPixelSize) as NSString)
+    func cached(_ url: URL, maxPixelSize: CGFloat? = nil, staticOnly: Bool = false) -> UIImage? {
+        cache.object(forKey: cacheKey(for: url, maxPixelSize: maxPixelSize, staticOnly: staticOnly) as NSString)
     }
 
-    func load(_ url: URL, maxPixelSize: CGFloat? = nil) async -> UIImage? {
-        let key = cacheKey(for: url, maxPixelSize: maxPixelSize)
+    func load(_ url: URL, maxPixelSize: CGFloat? = nil, staticOnly: Bool = false) async -> UIImage? {
+        let key = cacheKey(for: url, maxPixelSize: maxPixelSize, staticOnly: staticOnly)
         if url.isFileURL {
             if let img = cache.object(forKey: key as NSString) { return img }
             let loaded: UIImage? = await Task.detached(priority: .utility) {
                 guard let data = try? Data(contentsOf: url),
-                      let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+                      let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize, staticOnly: staticOnly) else { return nil }
                 return await rawImg.byPreparingForDisplay() ?? rawImg
             }.value
             if let loaded {
@@ -232,7 +240,7 @@ final class MediaImageLoader {
                 }
                 if let (data, resp) = try? await session.data(for: req),
                    (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-                   let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize) {
+                   let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
                     // Preserve multi-frame animated UIImages (byPreparingForDisplay strips animation frames!)
                     let img: UIImage
                     if (rawImg.images?.count ?? 0) > 1 {
@@ -293,6 +301,7 @@ struct RemoteImageView: View {
     var showSpinnerOnLoad: Bool = true
     var allowTallScroll: Bool = false
     var maxPixelSize: CGFloat? = nil
+    var staticOnly: Bool = false
     var onFailed: (() -> Void)? = nil
 
     @State private var image: UIImage?
@@ -371,14 +380,14 @@ struct RemoteImageView: View {
                 return
             }
             for candidate in candidates {
-                if let cached = MediaImageLoader.shared.cached(candidate, maxPixelSize: maxPixelSize) {
+                if let cached = MediaImageLoader.shared.cached(candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
                     image = cached
                     didFail = false
                     return
                 }
             }
             for candidate in candidates {
-                if let loaded = await MediaImageLoader.shared.load(candidate, maxPixelSize: maxPixelSize) {
+                if let loaded = await MediaImageLoader.shared.load(candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
                     image = loaded
                     didFail = false
                     return

@@ -1233,6 +1233,9 @@ final class SmartTasteEngine: ObservableObject {
         saveTask = nil
         sessionContextTags.removeAll()
         visualScoreMirror.removeAll()
+        Self.extendedTagsLock.lock()
+        Self.extendedTagsCache.removeAll()
+        Self.extendedTagsLock.unlock()
         rebuildSets()
         let url = Self.fileURL
         Self.saveQueue.async {
@@ -1352,9 +1355,27 @@ final class SmartTasteEngine: ObservableObject {
         return extractTagsInternal(from: post, categories: categories, includeCreatorClusterFallback: false)
     }
 
+    private static let extendedTagsLock = NSLock()
+    private static var extendedTagsCache: [String: [String]] = [:]
+
     /// Extracts all explicit + semantic + creator-cluster inherited tags for a post.
     nonisolated static func extractExtendedTags(from post: Gif, categories: [GoonedCategory]) -> [String] {
-        return extractTagsInternal(from: post, categories: categories, includeCreatorClusterFallback: true)
+        extendedTagsLock.lock()
+        if let cached = extendedTagsCache[post.id] {
+            extendedTagsLock.unlock()
+            return cached
+        }
+        extendedTagsLock.unlock()
+
+        let computed = extractTagsInternal(from: post, categories: categories, includeCreatorClusterFallback: true)
+
+        extendedTagsLock.lock()
+        if extendedTagsCache.count > 500 {
+            extendedTagsCache.removeAll(keepingCapacity: true)
+        }
+        extendedTagsCache[post.id] = computed
+        extendedTagsLock.unlock()
+        return computed
     }
 
     nonisolated private static func extractTagsInternal(

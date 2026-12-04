@@ -3942,6 +3942,19 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
+    if (request.method === "POST" && path === "/v1/feed/x-user") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/x/user-media", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
     if (request.method === "GET" && path === "/v1/scrape/rule34video") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);

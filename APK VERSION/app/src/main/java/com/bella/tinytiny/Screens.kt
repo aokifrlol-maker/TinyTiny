@@ -1171,9 +1171,14 @@ fun GridThumb(gif: Gif, showUpvotes: Boolean = false) {
         }
         if (activeUrl != null && !exhausted) {
             val req = remember(activeUrl, useReferer) {
-                ImageRequest.Builder(ctx).data(activeUrl).crossfade(true).apply {
-                    for ((k, v) in MediaHeaders.headers(activeUrl, includeReferer = useReferer)) addHeader(k, v)
-                }.build()
+                ImageRequest.Builder(ctx)
+                    .data(activeUrl)
+                    .size(360, 480)
+                    .precision(coil.size.Precision.INEXACT)
+                    .crossfade(true)
+                    .apply {
+                        for ((k, v) in MediaHeaders.headers(activeUrl, includeReferer = useReferer)) addHeader(k, v)
+                    }.build()
             }
             AsyncImage(
                 model = req,
@@ -1890,7 +1895,6 @@ fun CreatorProfileGridView(
                                 .clickable { onSelectPost(gif, items, model.currentCursor, canLoadMore) }
                         ) {
                             GridThumb(gif, showUpvotes = true)
-                            LaunchedEffect(gif.id) { model.onItemAppear(gif) }
                         }
                     }
                     // Bottom pagination spinner + manual "Load More" button

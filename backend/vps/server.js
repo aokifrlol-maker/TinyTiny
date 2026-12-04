@@ -1082,6 +1082,168 @@ app.get("/vps/health/sources", async (_req, res) => {
   }
 });
 
+// 8. RAM-Only Zero-Log X @User Media GraphQL Accelerator
+const X_BEARER = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
+const X_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const X_USER_FEATURES = {
+  hidden_profile_subscriptions_enabled: true,
+  rweb_tipjar_consumption_enabled: true,
+  responsive_web_graphql_exclude_directive_enabled: true,
+  verified_phone_label_enabled: false,
+  subscriptions_verification_info_is_identity_verified_enabled: true,
+  subscriptions_verification_info_verified_since_enabled: true,
+  highlights_tweets_tab_tweet_count: 20,
+  responsive_web_twitter_article_notes_tab_enabled: true,
+  subscriptions_feature_can_gift_premium: true,
+  creator_subscriptions_tweet_preview_api_enabled: true,
+  responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+  responsive_web_graphql_timeline_navigation_enabled: true,
+};
+const X_MEDIA_FEATURES = {
+  rweb_video_screen_enabled: false,
+  profile_label_improvements_pcf_label_in_post_enabled: true,
+  rweb_tipjar_consumption_enabled: true,
+  verified_phone_label_enabled: false,
+  creator_subscriptions_tweet_preview_api_enabled: true,
+  responsive_web_graphql_timeline_navigation_enabled: true,
+  responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+  premium_content_api_read_enabled: false,
+  communities_web_enable_tweet_community_results_fetch: true,
+  c9s_tweet_anatomy_moderator_badge_enabled: true,
+  responsive_web_grok_analyze_button_fetch_trends_enabled: false,
+  responsive_web_grok_analyze_post_followups_enabled: true,
+  responsive_web_jetfuel_frame: false,
+  responsive_web_grok_share_attachment_enabled: true,
+  articles_preview_enabled: true,
+  responsive_web_edit_tweet_api_enabled: true,
+  graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+  view_counts_everywhere_api_enabled: true,
+  longform_notetweets_consumption_enabled: true,
+  responsive_web_twitter_article_tweet_consumption_enabled: true,
+  tweet_awards_web_tipping_enabled: false,
+  responsive_web_grok_show_grok_translated_post: false,
+  responsive_web_grok_analysis_button_from_backend: false,
+  creator_subscriptions_quote_tweet_preview_enabled: false,
+  freedom_of_speech_not_reach_fetch_enabled: true,
+  standardized_nudges_misinfo: true,
+  tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+  longform_notetweets_rich_text_read_enabled: true,
+  longform_notetweets_inline_media_enabled: true,
+  responsive_web_grok_image_annotation_enabled: true,
+  responsive_web_enhance_cards_enabled: false,
+  responsive_web_graphql_exclude_directive_enabled: true,
+};
+
+let xGqlOpsCache = { ts: 0, UserByScreenName: "xc8f1g7BYqr6VTzTbvNlGw", UserMedia: "vW2C3k8L7sR1w7s1vP8v4A" };
+
+async function resolveXGqlOps(cookieHeader, force = false) {
+  if (!force && Date.now() - xGqlOpsCache.ts < 6 * 3600 * 1000 && xGqlOpsCache.ts > 0) {
+    return xGqlOpsCache;
+  }
+  try {
+    const r = await fetch("https://x.com/home", {
+      headers: { "User-Agent": X_UA, Cookie: cookieHeader },
+      redirect: "follow",
+    });
+    const html = await r.text();
+    const scripts = [...html.matchAll(/https:\/\/abs\.twimg\.com\/responsive-web\/client-web[^"']*main\.[^"']+\.js/g)].map((m) => m[0]);
+    if (scripts[0]) {
+      const js = await (await fetch(scripts[0], { headers: { "User-Agent": X_UA } })).text();
+      const ubs = js.match(/queryId:"([^"]+)",operationName:"UserByScreenName"/);
+      const um = js.match(/queryId:"([^"]+)",operationName:"UserMedia"/);
+      if (ubs?.[1]) xGqlOpsCache.UserByScreenName = ubs[1];
+      if (um?.[1]) xGqlOpsCache.UserMedia = um[1];
+      xGqlOpsCache.ts = Date.now();
+    }
+  } catch {}
+  return xGqlOpsCache;
+}
+
+app.post("/vps/x/user-media", async (req, res) => {
+  const username = String(req.body?.username || "").replace(/^@/, "").trim();
+  const cursor = String(req.body?.cursor || "").replace(/^cursor:/, "").trim();
+  const authToken = String(req.body?.authToken || "").trim();
+  const ct0 = String(req.body?.ct0 || "").trim();
+  const count = Math.min(Math.max(Number(req.body?.count) || 40, 10), 60);
+
+  if (!username || !authToken || !ct0) {
+    return res.status(400).json({ ok: false, error: "missing_params" });
+  }
+
+  const cookieHeader = `auth_token=${authToken}; ct0=${ct0}`;
+  const xHeaders = {
+    "User-Agent": X_UA,
+    Authorization: X_BEARER,
+    "x-csrf-token": ct0,
+    "x-twitter-auth-type": "OAuth2Session",
+    "x-twitter-active-user": "yes",
+    "x-twitter-client-language": "en",
+    Cookie: cookieHeader,
+    Referer: `https://x.com/${encodeURIComponent(username)}/media`,
+  };
+
+  try {
+    let ops = await resolveXGqlOps(cookieHeader, false);
+    const uidCacheKey = `xuid:${username.toLowerCase()}`;
+    let userId = await redis.get(uidCacheKey).catch(() => null);
+
+    if (!userId) {
+      const fetchUid = async (opId) => {
+        const qs = new URLSearchParams({
+          variables: JSON.stringify({ screen_name: username, withSafetyModeUserFields: true }),
+          features: JSON.stringify(X_USER_FEATURES),
+          fieldToggles: JSON.stringify({ withAuxiliaryUserLabels: false }),
+        });
+        return fetch(`https://x.com/i/api/graphql/${opId}/UserByScreenName?${qs.toString()}`, { headers: xHeaders });
+      };
+      let ur = await fetchUid(ops.UserByScreenName);
+      if (ur.status === 404 || ur.status === 400) {
+        ops = await resolveXGqlOps(cookieHeader, true);
+        ur = await fetchUid(ops.UserByScreenName);
+      }
+      if (ur.status === 429) return res.status(429).json({ ok: false, error: "rate_limited" });
+      if (!ur.ok) return res.status(ur.status).json({ ok: false, error: `x_user_lookup_${ur.status}` });
+      const uJson = await ur.json();
+      userId = uJson?.data?.user?.result?.rest_id || null;
+      if (!userId) return res.status(404).json({ ok: false, error: "user_not_found" });
+      await redis.set(uidCacheKey, String(userId), "EX", 1800).catch(() => {});
+    }
+
+    const fetchMedia = async (opId) => {
+      const vars = {
+        userId: String(userId),
+        count,
+        includePromotedContent: false,
+        withClientEventToken: false,
+        withBirdwatchNotes: false,
+        withVoice: true,
+        withV2Timeline: true,
+      };
+      if (cursor) vars.cursor = cursor;
+      const qs = new URLSearchParams({
+        variables: JSON.stringify(vars),
+        features: JSON.stringify(X_MEDIA_FEATURES),
+        fieldToggles: JSON.stringify({ withArticlePlainText: false }),
+      });
+      return fetch(`https://x.com/i/api/graphql/${opId}/UserMedia?${qs.toString()}`, { headers: xHeaders });
+    };
+
+    let mr = await fetchMedia(ops.UserMedia);
+    if (mr.status === 404 || mr.status === 400) {
+      ops = await resolveXGqlOps(cookieHeader, true);
+      mr = await fetchMedia(ops.UserMedia);
+    }
+    if (mr.status === 429) return res.status(429).json({ ok: false, error: "rate_limited" });
+    if (!mr.ok) return res.status(mr.status).json({ ok: false, error: `x_media_${mr.status}` });
+
+    const rawText = await mr.text();
+    res.setHeader("Content-Type", "application/json");
+    res.send(rawText);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});
 await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
 

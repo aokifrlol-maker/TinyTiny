@@ -585,21 +585,7 @@ fun GoonedMainShell() {
         }
     }
 
-    // Staggered cold-launch prewarming matching iOS
-    LaunchedEffect(Unit) {
-        delay(700)
-        if (r34Model.items.value.isEmpty()) scope.launch { r34Model.loadMore() }
-        delay(400)
-        if (ofForYouModel.items.value.isEmpty()) scope.launch { ofForYouModel.loadMore() }
-        delay(400)
-        if (userData.xSession.isConnected) {
-            scope.launch { XWebEngine.warmUp(); if (xForYouModel.items.value.isEmpty()) xForYouModel.loadMore() }
-        }
-        delay(400)
-        if (userData.igSession.isConnected) {
-            scope.launch { InstagramWebEngine.warmUp(); if (igReelsModel.items.value.isEmpty()) igReelsModel.loadMore() }
-        }
-    }
+    // Feeds and headless WebViews load lazily on tab selection to keep cold-launch fast and jank-free.
 
     val isXGroup = activeChannel in setOf(HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES)
     val isRedditGroup = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)

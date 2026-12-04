@@ -889,7 +889,6 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         guard UserStore.shared.data.xSession.isConnected else { return }
         if self === Self.shared {
             await Self.home.warmUp()
-            await warmUpSearchLane()
             return
         }
         let wv = await ensureWebView()
@@ -1106,25 +1105,35 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
                     btns[i].click();
                 }
             }
-            window.scrollBy(0, 2600);
-            if (document.scrollingElement) {
-                document.scrollingElement.scrollTop = Math.min(
-                    document.scrollingElement.scrollHeight,
-                    document.scrollingElement.scrollTop + 2600
-                );
-            }
-            const els = document.querySelectorAll('div, main, section');
-            for (let i = 0; i < els.length; i++) {
-                const el = els[i];
-                if (el.scrollHeight > el.clientHeight + 120) {
-                    const st = getComputedStyle(el);
-                    if (st.overflowY === 'auto' || st.overflowY === 'scroll') {
-                        el.scrollTop += 2200;
+            function nudgeBottom() {
+                try {
+                    const maxH = Math.max(
+                        document.documentElement ? document.documentElement.scrollHeight : 0,
+                        document.body ? document.body.scrollHeight : 0
+                    );
+                    window.scrollBy(0, 2600);
+                    if (maxH > 0) {
+                        window.scrollTo(0, maxH);
                     }
-                }
+                    if (document.scrollingElement) {
+                        document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+                    }
+                    const els = document.querySelectorAll('div, main, section');
+                    for (let i = 0; i < els.length; i++) {
+                        const el = els[i];
+                        if (el.scrollHeight > el.clientHeight + 120) {
+                            const st = getComputedStyle(el);
+                            if (st.overflowY === 'auto' || st.overflowY === 'scroll') {
+                                el.scrollTop = el.scrollHeight;
+                            }
+                        }
+                    }
+                    window.dispatchEvent(new Event('scroll'));
+                    window.dispatchEvent(new WheelEvent('wheel', { deltaY: 900, bubbles: true }));
+                } catch (e) {}
             }
-            window.dispatchEvent(new Event('scroll'));
-            window.dispatchEvent(new WheelEvent('wheel', { deltaY: 900, bubbles: true }));
+            nudgeBottom();
+            setTimeout(nudgeBottom, 250);
         } catch (e) {}
     })();
     """
@@ -1186,6 +1195,16 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         if isRefresh {
             seenIdsByRoute[routeKey] = []
+            if routeKey.hasPrefix("x_user_") {
+                let staleTokens = waiters
+                    .filter { $0.routeKey.hasPrefix("x_user_") && $0.routeKey != routeKey }
+                    .map(\.token)
+                for token in staleTokens {
+                    resolveWaiter(token: token)
+                }
+                routeCursors.removeValue(forKey: routeKey)
+                directDisabledOps.remove("UserMedia:\(routeKey)")
+            }
         }
 
         if !isRefresh, let existing = routeBuffers[routeKey], !existing.isEmpty {
@@ -1230,7 +1249,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             if let homeTabLabel, onHomeAlready, lastLoadedTab != homeTabLabel {
                 lastLoadedTab = homeTabLabel
                 _ = try? await wv.evaluateJavaScript(Self.selectHomeTabJS(homeTabLabel))
-            } else if homeTabLabel == nil, await softNavigate(wv, to: targetURL) {
+            } else if homeTabLabel == nil, !routeKey.hasPrefix("x_user_"), await softNavigate(wv, to: targetURL) {
                 lastLoadedTab = ""
                 usedSoftNav = true
             } else {
@@ -1407,15 +1426,19 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             }
         }
         guard let targetURL = comps.url?.absoluteString else { return nil }
+        let cleanHeaders = template.headers.filter { key, _ in
+            let lower = key.lowercased()
+            return lower != "x-client-transaction-id" && lower != "x-xp-forwarded-for"
+        }
         let js = """
-        const res = await fetch(url, { headers: headers, credentials: 'include' });
+        const res = await fetch(url, { headers: cleanHeaders, credentials: 'include' });
         if (res.status === 429) return '__RATE_LIMIT__';
         if (!res.ok) return '__ERR__';
         return await res.text();
         """
         guard let rawText = try? await wv.callAsyncJavaScript(
             js,
-            arguments: ["url": targetURL, "headers": template.headers],
+            arguments: ["url": targetURL, "cleanHeaders": cleanHeaders],
             in: nil,
             contentWorld: .page
         ) as? String else {
@@ -1446,6 +1469,83 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             routeCursors[routeKey] = nextCursor
         }
         return filtered.isEmpty ? nil : GoonedFeedResponse(posts: filtered, after: nextCursor)
+    }
+
+    /// Fast VPS-accelerated X `@user` media fetch (~300ms, zero WebView overhead).
+    func fetchUserMediaViaVPS(username: String, routeKey: String, after: String?) async -> GoonedFeedResponse? {
+        let session = UserStore.shared.data.xSession
+        guard session.isConnected, !isRateLimited else { return nil }
+
+        let clean = username
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .replacingOccurrences(of: "x:", with: "")
+        guard !clean.isEmpty else { return nil }
+
+        let rawCursor: String?
+        if let after {
+            if after.hasPrefix("cursor:") {
+                let stripped = String(after.dropFirst(7))
+                rawCursor = stripped.isEmpty ? nil : stripped
+            } else if let captured = routeCursors[routeKey], captured.hasPrefix("cursor:") {
+                let stripped = String(captured.dropFirst(7))
+                rawCursor = stripped.isEmpty ? nil : stripped
+            } else {
+                return nil
+            }
+        } else {
+            seenIdsByRoute[routeKey] = []
+            routeCursors.removeValue(forKey: routeKey)
+            rawCursor = nil
+        }
+
+        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/x-user") else { return nil }
+        var payload: [String: Any] = [
+            "username": clean,
+            "authToken": session.authToken,
+            "ct0": session.ct0,
+            "count": 40
+        ]
+        if let rawCursor {
+            payload["cursor"] = rawCursor
+        }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("FapFeed/1.7.5", forHTTPHeaderField: "User-Agent")
+        req.httpBody = bodyData
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return nil
+        }
+        if http.statusCode == 429 {
+            rateLimitedUntil = Date().addingTimeInterval(45)
+            return nil
+        }
+        guard http.statusCode == 200 else { return nil }
+
+        let parsed = await Task.detached(priority: .userInitiated) {
+            (
+                tweets: XTweetParser.parseTweets(from: data, routeKey: routeKey),
+                cursor: XTweetParser.extractBottomCursor(from: data)
+            )
+        }.value
+
+        let fresh = parsed.tweets.filter { post in
+            insertSeen(post.canonicalDedupeKey, route: routeKey)
+        }
+        let nextCursor = parsed.cursor.flatMap { $0.isEmpty ? nil : $0 }
+        if let nextCursor {
+            routeCursors[routeKey] = "cursor:\(nextCursor)"
+        }
+        if !fresh.isEmpty || (after != nil && nextCursor != nil) {
+            return GoonedFeedResponse(posts: fresh, after: nextCursor.map { "cursor:\($0)" })
+        }
+        return nil
     }
 
     /// Follows or unfollows an account directly on the user's real X account using authenticated CSRF headers.
@@ -1679,6 +1779,10 @@ enum XAPI {
             .replacingOccurrences(of: "@", with: "")
             .replacingOccurrences(of: "x:", with: "")
         let routeKey = "x_user_\(clean.lowercased())"
+        if let vps = await XWebEngine.shared.fetchUserMediaViaVPS(username: clean, routeKey: routeKey, after: after),
+           (!vps.posts.isEmpty || (after != nil && vps.after != nil)) {
+            return vps
+        }
         if let after {
             let effectiveCursor = after.hasPrefix("cursor:") ? after : XWebEngine.shared.capturedCursor(for: routeKey)
             if let effectiveCursor,

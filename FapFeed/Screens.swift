@@ -1731,7 +1731,8 @@ struct GridThumb: View {
                     fallbackURLs: gif.posterFallbackURLs,
                     fill: true,
                     showSpinnerOnLoad: false,
-                    maxPixelSize: 420
+                    maxPixelSize: 420,
+                    staticOnly: true
                 )
             )
             .clipped()
@@ -3554,7 +3555,6 @@ struct CreatorProfileGridView: View {
     var onSelectPost: (_ post: Gif, _ loadedItems: [Gif], _ cursor: String?, _ hasMore: Bool) -> Void
 
     @EnvironmentObject private var store: UserStore
-    @ObservedObject private var offline = OfflineManager.shared
     @StateObject private var model: FeedModel
     @State private var tagFilterText = ""
     @State private var activeRemoteFilter = ""
@@ -3647,7 +3647,6 @@ struct CreatorProfileGridView: View {
     var body: some View {
         ZStack {
             Color.clear.liquidGlassBackground(tinted: store.data.settings.tintedGlass)
-                .task { await LicenseManager.shared.checkAndPullIfRemoteChanged() }
 
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
@@ -3789,7 +3788,7 @@ struct CreatorProfileGridView: View {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     onSelectPost(gif, displayedItems, model.currentCursor, model.canLoadMore)
                                 } label: {
-                                    GridThumb(gif: gif, isOfflineBadge: offline.isDownloaded(gif))
+                                    GridThumb(gif: gif, isOfflineBadge: OfflineManager.shared.isDownloaded(gif))
                                 }
                                 .buttonStyle(.plain)
                                 .onAppear { model.onItemAppear(gif) }
