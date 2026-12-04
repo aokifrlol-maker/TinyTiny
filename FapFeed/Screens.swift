@@ -2330,6 +2330,20 @@ struct GoonedSettingsModal: View {
         .liquidGlassCard(cornerRadius: 20, tinted: store.data.settings.tintedGlass)
     }
 
+    private var pixivConnectionSubtitle: String {
+        let px = store.data.pixivSession
+        if px.isConnected {
+            if !px.phpSessId.isEmpty && !px.fanboxSessId.isEmpty {
+                return "Pixiv R-18 & FANBOX connected"
+            } else if !px.phpSessId.isEmpty {
+                return "Pixiv R-18 connected"
+            } else {
+                return "FANBOX connected"
+            }
+        }
+        return "Sign in for R-18 Pixiv, Ugoira & FANBOX"
+    }
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.45)
@@ -2366,6 +2380,7 @@ struct GoonedSettingsModal: View {
                             title: "Connected Accounts",
                             summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.igSession.isConnected ? "IG On" : "IG Off") · \(store.data.pixivSession.isConnected ? "Pixiv On" : "Pixiv Off")"
                         ) {
+                            Group {
                             // X.com
                             HStack(spacing: 12) {
                                 ZStack {
@@ -2511,7 +2526,9 @@ struct GoonedSettingsModal: View {
                             }
 
                             Divider().overlay(Color.white.opacity(0.14))
+                            }
 
+                            Group {
                             // Pixiv & Pixiv FANBOX
                             HStack(spacing: 12) {
                                 ZStack {
@@ -2523,20 +2540,7 @@ struct GoonedSettingsModal: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Pixiv & FANBOX")
                                         .font(.system(size: 15, weight: .bold))
-                                    let px = store.data.pixivSession
-                                    let pxStatus: String = {
-                                        if px.isConnected {
-                                            if !px.phpSessId.isEmpty && !px.fanboxSessId.isEmpty {
-                                                return "Pixiv R-18 & FANBOX connected"
-                                            } else if !px.phpSessId.isEmpty {
-                                                return "Pixiv R-18 connected"
-                                            } else {
-                                                return "FANBOX connected"
-                                            }
-                                        }
-                                        return "Sign in for R-18 Pixiv, Ugoira & FANBOX"
-                                    }()
-                                    Text(pxStatus)
+                                    Text(pixivConnectionSubtitle)
                                         .font(.system(size: 12))
                                         .foregroundStyle(.white.opacity(0.68))
                                 }
@@ -2590,6 +2594,7 @@ struct GoonedSettingsModal: View {
                                         .padding(.vertical, 8)
                                         .liquidGlassCapsule()
                                 }
+                            }
                             }
                         }
 
