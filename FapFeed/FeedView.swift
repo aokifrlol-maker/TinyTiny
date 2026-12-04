@@ -344,7 +344,7 @@ struct RemoteImageView: View {
                                     .resizable()
                                     .aspectRatio(contentMode: .fit)
                                     .frame(width: targetW, height: targetH)
-                                    .frame(width: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                                    .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .center)
                             }
                             .frame(width: geo.size.width, height: geo.size.height)
                         } else {
