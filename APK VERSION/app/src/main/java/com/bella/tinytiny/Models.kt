@@ -652,21 +652,50 @@ object MediaHeaders {
 object MediaRoutingPrefs {
     @Volatile var privacyMediaProxy: Boolean = false
     @Volatile var dataSaverStream: Boolean = false
+    @Volatile var autoDataSaverOnCellular: Boolean = false
 
     fun syncFrom(settings: AppSettings) {
         privacyMediaProxy = settings.privacyMediaProxy
         dataSaverStream = settings.dataSaverStream
+        autoDataSaverOnCellular = settings.autoDataSaverOnCellular
+    }
+
+    fun isOnCellular(): Boolean {
+        return try {
+            val cm = FapFeedApplication.instance.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager ?: return false
+            val active = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(active) ?: return false
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun routeVideoUrl(url: String): String {
         if (url.startsWith("file://") || url.startsWith("/") || url.startsWith(LicenseManager.DEFAULT_SERVER_URL)) {
             return url
         }
-        if (dataSaverStream && url.lowercase().contains(".mp4")) {
+        val useDataSaver = dataSaverStream || (autoDataSaverOnCellular && isOnCellular())
+        if (useDataSaver && url.lowercase().contains(".mp4")) {
             return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/faststart?quality=720&url=${URLEncoder.encode(url, "UTF-8")}"
         }
         if (privacyMediaProxy) {
             return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy?url=${URLEncoder.encode(url, "UTF-8")}"
+        }
+        return url
+    }
+
+    fun routeImageUrl(url: String): String {
+        if (!privacyMediaProxy) return url
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return url
+        if (trimmed.startsWith("file://") || trimmed.startsWith("/") || trimmed.startsWith(LicenseManager.DEFAULT_SERVER_URL)) {
+            return url
+        }
+        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy?url=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
         return url
     }

@@ -152,16 +152,73 @@ export async function extractCoverThumb(rawUrl, ramDir, execFileAsync, pruneRamC
   return outWebp;
 }
 
+const WORKER_PROXY_PREFIX = "https://tinytiny-license.aokifrlol.workers.dev/v1/media/proxy?url=";
+
+function smartMediaHeaders(rawUrl, explicitRef, inferReferer) {
+  let ref = String(explicitRef || "").trim();
+  let origin = "";
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (!ref) {
+      if (host.includes("twimg.com") || host.includes("x.com")) {
+        ref = "https://x.com/";
+        origin = "https://x.com";
+      } else if (host.includes("cdninstagram.com") || host.includes("fbcdn.net") || host.includes("instagram.com")) {
+        ref = "https://www.instagram.com/";
+        origin = "https://www.instagram.com";
+      } else if (host.includes("redd.it") || host.includes("redditmedia.com") || host.includes("reddit.com")) {
+        ref = "https://www.reddit.com/";
+      } else if (host.includes("redgifs.com")) {
+        ref = "https://www.redgifs.com/";
+        origin = "https://www.redgifs.com";
+      } else if (host.includes("rule34.xxx") || host.includes("r34.xxx")) {
+        ref = "https://rule34.xxx/";
+      } else if (host.includes("rule34video.com")) {
+        ref = "https://rule34video.com/";
+      } else if (host.includes("eporner.com")) {
+        ref = "https://www.eporner.com/";
+      } else {
+        ref = inferReferer(rawUrl) || "";
+      }
+    }
+  } catch {}
+  const hdrs = {
+    "User-Agent": DEFAULT_UA,
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+  };
+  if (ref) hdrs.Referer = ref;
+  if (origin) hdrs.Origin = origin;
+  return hdrs;
+}
+
+function rewriteHlsPlaylist(playlistText, baseUrl) {
+  const resolveAbs = (u) => {
+    try {
+      return new URL(u, baseUrl).toString();
+    } catch {
+      return u;
+    }
+  };
+  const wrapProxy = (u) => `${WORKER_PROXY_PREFIX}${encodeURIComponent(resolveAbs(u))}`;
+  return playlistText
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${wrapProxy(uri)}"`);
+      }
+      return wrapProxy(trimmed);
+    })
+    .join("\n");
+}
+
 export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer) {
   if (!isSafePublicUrl(rawUrl)) {
     return res.status(400).json({ ok: false, error: "invalid_url" });
   }
-  const ref = String(req.query.referer || inferReferer(rawUrl) || "").trim();
-  const fwdHeaders = {
-    "User-Agent": DEFAULT_UA,
-    Accept: "*/*",
-  };
-  if (ref) fwdHeaders.Referer = ref;
+  const fwdHeaders = smartMediaHeaders(rawUrl, req.query.referer, inferReferer);
   if (req.headers.range) fwdHeaders.Range = req.headers.range;
 
   const ctrl = new AbortController();
@@ -176,6 +233,19 @@ export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferR
       return res.status(upstream.status).json({ ok: false, error: `proxy_${upstream.status}` });
     }
     const ct = upstream.headers.get("content-type") || "application/octet-stream";
+    const isHls =
+      ct.toLowerCase().includes("mpegurl") ||
+      rawUrl.toLowerCase().split("?")[0].endsWith(".m3u8");
+
+    if (isHls) {
+      const text = await upstream.text();
+      const rewritten = rewriteHlsPlaylist(text, upstream.url || rawUrl);
+      res.status(200);
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-cache");
+      return res.send(rewritten);
+    }
+
     const cl = upstream.headers.get("content-length");
     const cr = upstream.headers.get("content-range");
     const ar = upstream.headers.get("accept-ranges");

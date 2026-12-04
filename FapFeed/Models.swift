@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 enum Config {
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
@@ -13,8 +14,23 @@ final class MediaRoutingPrefs: @unchecked Sendable {
     static let shared = MediaRoutingPrefs()
 
     private let lock = NSLock()
+    private let pathMonitor = NWPathMonitor()
+    private let monitorQueue = DispatchQueue(label: "tinytiny.media.netmonitor", qos: .utility)
     private var _privacyMediaProxy: Bool = false
     private var _dataSaverStream: Bool = false
+    private var _autoDataSaverOnCellular: Bool = false
+    private var _isOnCellular: Bool = false
+
+    private init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let cellular = path.usesInterfaceType(.cellular)
+            self.lock.lock()
+            self._isOnCellular = cellular
+            self.lock.unlock()
+        }
+        pathMonitor.start(queue: monitorQueue)
+    }
 
     var privacyMediaProxy: Bool {
         lock.lock()
@@ -28,10 +44,23 @@ final class MediaRoutingPrefs: @unchecked Sendable {
         return _dataSaverStream
     }
 
-    func update(privacyMediaProxy: Bool, dataSaverStream: Bool) {
+    var autoDataSaverOnCellular: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _autoDataSaverOnCellular
+    }
+
+    var isOnCellular: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isOnCellular
+    }
+
+    func update(privacyMediaProxy: Bool, dataSaverStream: Bool, autoDataSaverOnCellular: Bool = false) {
         lock.lock()
         _privacyMediaProxy = privacyMediaProxy
         _dataSaverStream = dataSaverStream
+        _autoDataSaverOnCellular = autoDataSaverOnCellular
         lock.unlock()
     }
 
@@ -43,7 +72,7 @@ final class MediaRoutingPrefs: @unchecked Sendable {
         guard raw.hasPrefix("http://") || raw.hasPrefix("https://") else { return url }
 
         let prefs = shared
-        let useDataSaver = prefs.dataSaverStream
+        let useDataSaver = prefs.dataSaverStream || (prefs.autoDataSaverOnCellular && prefs.isOnCellular)
         let usePrivacyProxy = prefs.privacyMediaProxy
         guard useDataSaver || usePrivacyProxy else { return url }
 
@@ -58,6 +87,20 @@ final class MediaRoutingPrefs: @unchecked Sendable {
             return URL(string: "\(base)/v1/media/proxy?url=\(encoded)") ?? url
         }
         return url
+    }
+
+    static func routeImageURL(_ url: URL) -> URL {
+        if url.isFileURL { return url }
+        let raw = url.absoluteString
+        let base = LicenseManager.defaultServerURL
+        if raw.hasPrefix(base) { return url }
+        guard raw.hasPrefix("http://") || raw.hasPrefix("https://") else { return url }
+        guard shared.privacyMediaProxy else { return url }
+
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else { return url }
+        return URL(string: "\(base)/v1/media/proxy?url=\(encoded)") ?? url
     }
 }
 

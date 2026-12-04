@@ -426,4 +426,88 @@ final class OfflineManager: ObservableObject {
         }
         return String(format: "%.1f MB", mb)
     }
+
+    // MARK: - Phase 10: Encrypted Cloud Vault Backup & Status
+
+    func fetchCloudVaultCount() async -> Int? {
+        let key = LicenseManager.shared.status.licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty,
+              let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/vault/list") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue(key, forHTTPHeaderField: "X-License-Key")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let items = obj["items"] as? [[String: Any]] else {
+            return nil
+        }
+        return items.count
+    }
+
+    func backupVaultToCloud() async -> (uploaded: Int, failed: Int) {
+        let key = LicenseManager.shared.status.licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty,
+              let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/vault/upload") else {
+            return (0, 0)
+        }
+        let downloaded = UserStore.shared.data.downloaded
+        var uploaded = 0
+        var failed = 0
+
+        for gif in downloaded {
+            guard let localURL = localMediaURL(for: gif) else { continue }
+            let ext = localURL.pathExtension.lowercased()
+            guard ext == "mp4" || ext == "mov" || ext == "m4v" else { continue }
+
+            let fileData: Data? = await Task.detached(priority: .utility) {
+                try? Data(contentsOf: localURL, options: [.mappedIfSafe])
+            }.value
+            guard let fileData, !fileData.isEmpty else {
+                failed += 1
+                continue
+            }
+
+            let vaultId = Self.safeFileStem(for: gif.id)
+            let rawTitle = (gif.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? gif.title!
+                : (gif.author ?? "Saved Video")
+            let cleanTitle = String(
+                rawTitle
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .prefix(120)
+            )
+
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 120
+            req.setValue(key, forHTTPHeaderField: "X-License-Key")
+            req.setValue(vaultId, forHTTPHeaderField: "X-Vault-Id")
+            req.setValue(cleanTitle, forHTTPHeaderField: "X-Vault-Title")
+            req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+
+            do {
+                let (respData, resp) = try await session.upload(for: req, from: fileData)
+                if let http = resp as? HTTPURLResponse,
+                   (200..<300).contains(http.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   (obj["ok"] as? Bool) == true {
+                    uploaded += 1
+                } else {
+                    failed += 1
+                }
+            } catch {
+                failed += 1
+            }
+        }
+        return (uploaded, failed)
+    }
 }

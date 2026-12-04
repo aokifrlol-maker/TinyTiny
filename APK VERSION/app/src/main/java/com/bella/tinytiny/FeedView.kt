@@ -502,7 +502,12 @@ fun GoonedReelCell(
     }
 
     val rawActiveVideoUrl = currentAlbumItem?.takeIf { it.isVideo }?.url ?: resolvedUrls.getOrNull(urlIndex)
-    val activeVideoUrl = remember(rawActiveVideoUrl, userData.settings.privacyMediaProxy, userData.settings.dataSaverStream) {
+    val activeVideoUrl = remember(
+        rawActiveVideoUrl,
+        userData.settings.privacyMediaProxy,
+        userData.settings.dataSaverStream,
+        userData.settings.autoDataSaverOnCellular
+    ) {
         rawActiveVideoUrl?.let { MediaRoutingPrefs.routeVideoUrl(it) }
     }
 
@@ -780,9 +785,12 @@ fun GoonedReelCell(
                 if (!item.isVideo) {
                     TallOrNormalImage(urls = listOfNotNull(item.url, item.posterUrl), fill = effectiveFill)
                 } else if (exoPlayer != null && idx == albumIndex) {
+                    val albumPoster = remember(item.posterUrl, gif.posterURL, userData.settings.privacyMediaProxy) {
+                        (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                    }
                     Box(Modifier.fillMaxSize()) {
                         AsyncImage(
-                            model = item.posterUrl ?: gif.posterURL,
+                            model = albumPoster,
                             contentDescription = null,
                             contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
@@ -794,8 +802,11 @@ fun GoonedReelCell(
                         )
                     }
                 } else {
+                    val albumPoster = remember(item.posterUrl, gif.posterURL, userData.settings.privacyMediaProxy) {
+                        (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                    }
                     AsyncImage(
-                        model = item.posterUrl ?: gif.posterURL,
+                        model = albumPoster,
                         contentDescription = null,
                         contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
@@ -849,9 +860,12 @@ fun GoonedReelCell(
             )
         } else {
             // Keep poster visible behind TextureView until onRenderedFirstFrame (ZERO black flash!)
+            val routedPoster = remember(gif.posterURL, userData.settings.privacyMediaProxy) {
+                gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
+            }
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 AsyncImage(
-                    model = gif.posterURL,
+                    model = routedPoster,
                     contentDescription = null,
                     contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
@@ -999,7 +1013,10 @@ fun GoonedReelCell(
                         if (bmp != null) {
                             Image(bitmap = bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         } else {
-                            AsyncImage(model = gif.posterURL, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                            val scrubPoster = remember(gif.posterURL, userData.settings.privacyMediaProxy) {
+                                gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                            }
+                            AsyncImage(model = scrubPoster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                         }
                     }
                     val delta = (scrubTargetSec - scrubStartSec).toInt()
@@ -1632,10 +1649,12 @@ private fun ExoTextureSurface(player: ExoPlayer, fill: Boolean, visible: Boolean
 @Composable
 private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Double? = null) {
     val ctx = LocalContext.current
+    val privacyProxy = UserStore.shared.data.collectAsState().value.settings.privacyMediaProxy
     var idx by remember(urls) { mutableIntStateOf(0) }
     var failed by remember(urls) { mutableStateOf(false) }
     var retryNonce by remember(urls) { mutableIntStateOf(0) }
-    val activeUrl = urls.getOrNull(idx)
+    val rawUrl = urls.getOrNull(idx)
+    val activeUrl = remember(rawUrl, privacyProxy) { rawUrl?.let { MediaRoutingPrefs.routeImageUrl(it) } }
     val isTall = knownAspect != null && knownAspect > 0.0 && (1.0 / knownAspect) > 2.2
 
     if (failed || activeUrl == null) {

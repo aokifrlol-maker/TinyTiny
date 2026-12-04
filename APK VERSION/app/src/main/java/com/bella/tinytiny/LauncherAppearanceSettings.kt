@@ -11,6 +11,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -20,11 +24,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 private enum class LauncherAppearance(
     val alias: String,
@@ -72,28 +80,55 @@ private enum class LauncherAppearance(
 fun LauncherAppearanceSettings() {
     val context = LocalContext.current
     var selected by remember {
-        mutableStateOf(LauncherAppearance.entries.filter { it.isEnabled(context) }.singleOrNull())
+        mutableStateOf(
+            LauncherAppearance.entries.firstOrNull { it.isEnabled(context) } ?: LauncherAppearance.FapFeed
+        )
     }
     var failed by remember { mutableStateOf(false) }
 
     for (appearance in LauncherAppearance.entries) {
+        val isSelected = selected == appearance
         TextButton(
             modifier = Modifier.fillMaxWidth(),
             onClick = {
-                failed = runCatching { appearance.apply(context) }.isFailure
-                selected = LauncherAppearance.entries.filter { it.isEnabled(context) }.singleOrNull()
+                val res = runCatching { appearance.apply(context) }
+                failed = res.isFailure
+                if (res.isSuccess) {
+                    selected = LauncherAppearance.entries.firstOrNull { it.isEnabled(context) } ?: appearance
+                }
             },
-            enabled = selected != appearance
+            enabled = !isSelected
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Image(painterResource(appearance.icon), contentDescription = null, modifier = Modifier.size(30.dp))
+                Image(
+                    painter = painterResource(appearance.icon),
+                    contentDescription = stringResource(appearance.label),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                )
                 Spacer(Modifier.width(10.dp))
-                Text(stringResource(appearance.label), color = Color.White, modifier = Modifier.weight(1f))
-                if (selected == appearance) Text("Selected", color = Theme.textSecondary)
+                Text(
+                    stringResource(appearance.label),
+                    color = Color.White,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.weight(1f)
+                )
+                if (isSelected) {
+                    Icon(
+                        imageVector = Icons.Default.CheckCircle,
+                        contentDescription = "Selected",
+                        tint = Theme.accentBright,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text("Selected", color = Theme.accentBright, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
 
-    Text("Changes the launcher name and icon. Your launcher may take a moment to refresh.", color = Theme.textSecondary)
-    if (failed) Text("Could not apply the launcher appearance. Try again.", color = Color(0xFFFF6B6B))
+    Text("Changes the launcher name and icon. Your launcher may take a moment to refresh.", color = Theme.textSecondary, fontSize = 12.sp)
+    if (failed) Text("Could not apply the launcher appearance. Try again.", color = Color(0xFFFF6B6B), fontSize = 12.sp)
 }

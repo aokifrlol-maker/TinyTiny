@@ -63,7 +63,9 @@ data class AppSettings(
     var tintedGlass: Boolean = false,
     var algorithmEnabled: Boolean = true,
     val privacyMediaProxy: Boolean = false,
-    val dataSaverStream: Boolean = false
+    val dataSaverStream: Boolean = false,
+    val autoDataSaverOnCellular: Boolean = false,
+    val visualAIStrictness: Int = 1 // 0=Off, 1=Balanced, 2=Strict
 )
 
 @Serializable

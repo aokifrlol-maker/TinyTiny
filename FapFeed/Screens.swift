@@ -2199,6 +2199,11 @@ struct GoonedSettingsModal: View {
     @State private var confirmErase = false
     @State private var showAlgorithmEditor = false
     @State private var syncStatusMessage: String? = nil
+    @State private var proxyTestStatus: String? = nil
+    @State private var isTestingProxy = false
+    @State private var cloudVaultCount: Int? = nil
+    @State private var isBackingUpVault = false
+    @State private var cloudVaultStatus: String? = nil
     @State private var expandedSection: SettingsSection? = .accounts
 
     enum SettingsSection: String, Hashable {
@@ -2206,6 +2211,32 @@ struct GoonedSettingsModal: View {
     }
 
     private let delays = [3, 6, 10, 15]
+
+    private func runProxyTest() async {
+        isTestingProxy = true
+        defer { isTestingProxy = false }
+        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/proxy-test") else {
+            proxyTestStatus = "Invalid proxy URL"
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true else {
+                proxyTestStatus = "Proxy unreachable"
+                return
+            }
+            let ip = (obj["maskedIp"] as? String) ?? (obj["ip"] as? String) ?? "unknown"
+            let viaWarp = (obj["viaWarp"] as? Bool) ?? false
+            proxyTestStatus = viaWarp ? "Masked IP: \(ip) · WARP" : "Masked IP: \(ip)"
+        } catch {
+            proxyTestStatus = "Error: \(error.localizedDescription)"
+        }
+    }
 
     private func settingsDropdown<Content: View>(
         _ section: SettingsSection,
@@ -2575,6 +2606,19 @@ struct GoonedSettingsModal: View {
                                 .pickerStyle(.segmented)
                                 .frame(maxWidth: 210)
                             }
+
+                            HStack {
+                                Text("Visual AI Filter")
+                                    .font(.system(size: 14, weight: .semibold))
+                                Spacer()
+                                Picker("Visual AI Filter", selection: $store.data.settings.visualAIStrictness) {
+                                    Text("Off").tag(0)
+                                    Text("Balanced").tag(1)
+                                    Text("Strict").tag(2)
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 210)
+                            }
                         }
 
                         // 3. PLAYBACK & VIDEO DROPDOWN
@@ -2671,6 +2715,20 @@ struct GoonedSettingsModal: View {
                                     .labelsHidden()
                                     .tint(Theme.accent)
                             }
+
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Auto Data-Saver on Cellular")
+                                        .font(.system(size: 15, weight: .bold))
+                                    Text("Automatically switch to 720p streams when off Wi-Fi.")
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                Toggle("", isOn: $store.data.settings.autoDataSaverOnCellular)
+                                    .labelsHidden()
+                                    .tint(Theme.accent)
+                            }
                         }
 
                         // 4. APPEARANCE DROPDOWN
@@ -2690,7 +2748,7 @@ struct GoonedSettingsModal: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("Privacy Media Proxy (Mask IP)")
                                         .font(.system(size: 16, weight: .bold))
-                                    Text("Relay remote video streams through the VPS to hide your IP.")
+                                    Text("Relay remote videos & images through the VPS to hide your IP.")
                                         .font(.system(size: 13))
                                         .foregroundStyle(.white.opacity(0.68))
                                 }
@@ -2698,6 +2756,38 @@ struct GoonedSettingsModal: View {
                                 Toggle("", isOn: $store.data.settings.privacyMediaProxy)
                                     .labelsHidden()
                                     .tint(Theme.accent)
+                            }
+
+                            HStack(spacing: 10) {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    Task { await runProxyTest() }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isTestingProxy {
+                                            ProgressView()
+                                                .controlSize(.mini)
+                                                .tint(.white)
+                                        } else {
+                                            Image(systemName: "network.badge.shield.half.filled")
+                                                .font(.system(size: 12, weight: .bold))
+                                        }
+                                        Text(isTestingProxy ? "Testing..." : "Test Proxy")
+                                            .font(.caption.bold())
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .liquidGlassCapsule()
+                                }
+                                .disabled(isTestingProxy)
+
+                                if let proxyTestStatus {
+                                    Text(proxyTestStatus)
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(Theme.accentBright)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
                             }
                         }
 
@@ -2768,6 +2858,63 @@ struct GoonedSettingsModal: View {
                                             .liquidGlassCapsule()
                                     }
                                 }
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.14))
+
+                            // Phase 10: Encrypted Cloud Vault Backup & Status
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Encrypted Cloud Vault")
+                                            .font(.system(size: 15, weight: .bold))
+                                        Text(cloudVaultCount.map { "\($0) encrypted in cloud" } ?? "AES-256 cloud backup for offline videos")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                    }
+                                    Spacer()
+                                    Button {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        Task {
+                                            isBackingUpVault = true
+                                            cloudVaultStatus = "Encrypting & uploading..."
+                                            let res = await offline.backupVaultToCloud()
+                                            if let count = await offline.fetchCloudVaultCount() {
+                                                cloudVaultCount = count
+                                            }
+                                            if res.uploaded == 0 && res.failed == 0 {
+                                                cloudVaultStatus = "No local MP4 videos to back up"
+                                            } else if res.failed == 0 {
+                                                cloudVaultStatus = "Backed up \(res.uploaded) video\(res.uploaded == 1 ? "" : "s")"
+                                            } else {
+                                                cloudVaultStatus = "Uploaded \(res.uploaded) · \(res.failed) failed"
+                                            }
+                                            isBackingUpVault = false
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            if isBackingUpVault {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(.white)
+                                            }
+                                            Text(isBackingUpVault ? "Backing Up..." : "Back Up to Cloud")
+                                                .font(.caption.bold())
+                                        }
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .liquidGlassCapsule(active: true)
+                                    }
+                                    .disabled(isBackingUpVault || license.status.licenseKey.isEmpty)
+                                }
+                                if let cloudVaultStatus {
+                                    Text(cloudVaultStatus)
+                                        .font(.caption)
+                                        .foregroundStyle(Theme.accentBright)
+                                }
+                            }
+                            .task {
+                                cloudVaultCount = await offline.fetchCloudVaultCount()
                             }
 
                             Divider().overlay(Color.white.opacity(0.14))

@@ -13,7 +13,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 
@@ -332,5 +335,88 @@ object OfflineManager {
                 else -> String.format("%.1f MB", mb)
             }
         }
+    }
+
+    suspend fun fetchCloudVaultCount(): Int? = withContext(Dispatchers.IO) {
+        val licKey = LicenseManager.status.value.licenseKey.trim()
+        if (licKey.isEmpty()) return@withContext null
+        try {
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/vault/list")
+                .header("X-License-Key", licKey)
+                .get()
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val raw = resp.body?.string() ?: return@withContext null
+                val json = JSONObject(raw)
+                if (!json.optBoolean("ok", false)) return@withContext null
+                json.optJSONArray("items")?.length() ?: 0
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun backupVaultToCloud(): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val licKey = LicenseManager.status.value.licenseKey.trim()
+        if (licKey.isEmpty()) return@withContext (0 to 0)
+
+        val localMp4s = vaultDir.listFiles()?.filter { f ->
+            f.isFile && f.length() > 0L && f.extension.equals("mp4", ignoreCase = true)
+        } ?: emptyList()
+        if (localMp4s.isEmpty()) return@withContext (0 to 0)
+
+        // Fetch existing cloud vault IDs so we don't waste bandwidth re-uploading already synced items
+        val existingIds = mutableSetOf<String>()
+        try {
+            val listReq = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/vault/list")
+                .header("X-License-Key", licKey)
+                .get()
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(listReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val arr = JSONObject(resp.body?.string() ?: "{}").optJSONArray("items")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.optString("id")?.takeIf { it.isNotEmpty() }?.let { existingIds.add(it) }
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        val downloadedByStem = UserStore.shared.data.value.downloaded.associateBy { safeFileStem(it.id) }
+        var synced = 0
+        for (file in localMp4s) {
+            val stem = file.nameWithoutExtension
+            val vaultId = stem.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifEmpty { "v_${file.length()}" }
+            if (vaultId in existingIds) {
+                synced++
+                continue
+            }
+            val meta = downloadedByStem[stem]
+            val rawTitle = meta?.title?.takeIf { it.isNotBlank() }
+                ?: meta?.author?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: stem
+            val safeTitle = rawTitle.replace(Regex("[^\\x20-\\x7E]"), " ").trim().take(120).ifEmpty { "Saved Video" }
+            try {
+                val req = Request.Builder()
+                    .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/vault/upload")
+                    .header("X-License-Key", licKey)
+                    .header("X-Vault-Id", vaultId)
+                    .header("X-Vault-Title", safeTitle)
+                    .post(file.asRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val ok = runCatching { JSONObject(resp.body?.string() ?: "{}").optBoolean("ok", false) }.getOrDefault(false)
+                        if (ok) synced++
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        synced to localMp4s.size
     }
 }

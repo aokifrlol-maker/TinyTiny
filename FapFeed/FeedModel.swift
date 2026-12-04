@@ -736,8 +736,9 @@ final class FeedModel: ObservableObject {
                     }
                 }
 
-                if !isProfileOrSavedSource && !source.isList && !batchUnseen.isEmpty {
-                    let blockSoloMale = SmartTasteEngine.shared.hasMaleOrDickSuppression
+                let visualStrictness = store.data.settings.visualAIStrictness
+                if visualStrictness > 0 && !isProfileOrSavedSource && !source.isList && !batchUnseen.isEmpty {
+                    let blockSoloMale = (visualStrictness >= 2) ? true : SmartTasteEngine.shared.hasMaleOrDickSuppression
                     let allowFemboy = SmartTasteEngine.shared.prefersFemboyOrTrans
                     batchUnseen = await VPSVisualAI.shared.filterAndScore(
                         posts: batchUnseen,

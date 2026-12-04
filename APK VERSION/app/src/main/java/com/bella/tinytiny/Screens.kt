@@ -44,10 +44,14 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
 
 enum class BrowseScope(val label: String) {
@@ -1158,12 +1162,14 @@ fun GoonedLikesView(
 @Composable
 fun GridThumb(gif: Gif, showUpvotes: Boolean = false) {
     val ctx = LocalContext.current
+    val privacyProxy = UserStore.shared.data.collectAsState().value.settings.privacyMediaProxy
     val urls = remember(gif.id, gif.posterUrl, gif.thumbnailUrl, gif.mediaUrl) { gif.posterFallbackURLs }
     var urlIdx by remember(gif.id) { mutableIntStateOf(0) }
     var useReferer by remember(gif.id, urlIdx) { mutableStateOf(true) }
     var loaded by remember(gif.id) { mutableStateOf(false) }
     var exhausted by remember(gif.id) { mutableStateOf(false) }
-    val activeUrl = urls.getOrNull(urlIdx)
+    val rawUrl = urls.getOrNull(urlIdx)
+    val activeUrl = remember(rawUrl, privacyProxy) { rawUrl?.let { MediaRoutingPrefs.routeImageUrl(it) } }
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF1A0B12))) {
         if (!loaded && !exhausted && activeUrl != null) {
@@ -1947,6 +1953,11 @@ fun GoonedSettingsModal(
     val scope = rememberCoroutineScope()
 
     var syncMsg by remember { mutableStateOf<String?>(null) }
+    var proxyTestMsg by remember { mutableStateOf<String?>(null) }
+    var testingProxy by remember { mutableStateOf(false) }
+    var cloudVaultCount by remember { mutableStateOf<Int?>(null) }
+    var vaultBackupMsg by remember { mutableStateOf<String?>(null) }
+    var backingUpVault by remember { mutableStateOf(false) }
     var copiedKey by remember { mutableStateOf(false) }
     var showAlgoEditor by remember { mutableStateOf(false) }
     var showWipeSheet by remember { mutableStateOf(false) }
@@ -1956,6 +1967,7 @@ fun GoonedSettingsModal(
         OfflineManager.refreshDiskUsage()
         LicenseManager.verifySilently()
         LicenseManager.checkLatestAppVersion()
+        cloudVaultCount = OfflineManager.fetchCloudVaultCount()
     }
 
     Box(
@@ -2125,7 +2137,65 @@ fun GoonedSettingsModal(
                 SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v) } }
                 SettingSwitch("Tinted Crimson Glass", userData.settings.tintedGlass) { v -> UserStore.shared.updateSettings { it.copy(tintedGlass = v) } }
                 SettingSwitch("Data-Saver 720p Stream", userData.settings.dataSaverStream) { v -> UserStore.shared.updateSettings { it.copy(dataSaverStream = v) } }
+                SettingSwitch("Auto Data-Saver on Cellular", userData.settings.autoDataSaverOnCellular) { v -> UserStore.shared.updateSettings { it.copy(autoDataSaverOnCellular = v) } }
                 SettingSwitch("Privacy Media Proxy (Mask IP)", userData.settings.privacyMediaProxy) { v -> UserStore.shared.updateSettings { it.copy(privacyMediaProxy = v) } }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (testingProxy) return@OutlinedButton
+                            testingProxy = true
+                            proxyTestMsg = "Testing proxy..."
+                            scope.launch {
+                                proxyTestMsg = withContext(Dispatchers.IO) {
+                                    try {
+                                        val req = Request.Builder()
+                                            .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy-test")
+                                            .get()
+                                            .build()
+                                        FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                                            if (!resp.isSuccessful) return@withContext "Proxy unreachable (${resp.code})"
+                                            val json = JSONObject(resp.body?.string() ?: "{}")
+                                            val ip = json.optString("maskedIp", "").ifEmpty { "Unknown" }
+                                            val viaWarp = json.optBoolean("viaWarp", false)
+                                            if (viaWarp) "Masked IP: $ip · WARP" else "Masked IP: $ip · VPS"
+                                        }
+                                    } catch (_: Throwable) {
+                                        "Proxy test failed"
+                                    }
+                                }
+                                testingProxy = false
+                            }
+                        },
+                        enabled = !testingProxy,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Text(if (testingProxy) "Testing..." else "Test Proxy", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    proxyTestMsg?.let { msg ->
+                        Text(msg, color = Theme.accentBright, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Visual AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    listOf(0 to "Off", 1 to "Balanced", 2 to "Strict").forEach { (level, lbl) ->
+                        val active = userData.settings.visualAIStrictness == level
+                        Box(
+                            modifier = Modifier
+                                .liquidGlassCapsule(tinted, active = active)
+                                .clickable { UserStore.shared.updateSettings { it.copy(visualAIStrictness = level) } }
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
             }
 
             // Vault, Cloud Sync, License & Security
@@ -2136,6 +2206,29 @@ fun GoonedSettingsModal(
                         Text(diskUsage, color = Theme.textSecondary, fontSize = 12.sp)
                     }
                     TextButton(onClick = { OfflineManager.clearAllDownloads() }) { Text("Clear Vault", color = Color(0xFFFF6B6B)) }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Encrypted Cloud Vault", color = Color.White, fontWeight = FontWeight.SemiBold)
+                        val vaultSub = vaultBackupMsg ?: cloudVaultCount?.let { "$it videos synced · AES-256" } ?: "Not synced yet"
+                        Text(vaultSub, color = Theme.textSecondary, fontSize = 12.sp)
+                    }
+                    TextButton(
+                        enabled = !backingUpVault,
+                        onClick = {
+                            if (backingUpVault) return@TextButton
+                            backingUpVault = true
+                            vaultBackupMsg = "Backing up..."
+                            scope.launch {
+                                val (ok, total) = OfflineManager.backupVaultToCloud()
+                                vaultBackupMsg = if (total == 0) "No local MP4s to back up" else "Backed up $ok / $total videos"
+                                cloudVaultCount = OfflineManager.fetchCloudVaultCount()
+                                backingUpVault = false
+                            }
+                        }
+                    ) {
+                        Text(if (backingUpVault) "Backing up..." else "Back Up to Cloud", color = Theme.accentBright, fontWeight = FontWeight.SemiBold)
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {

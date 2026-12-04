@@ -232,10 +232,13 @@ final class MediaImageLoader {
         if let existing = cache.object(forKey: key as NSString) { return existing }
         if let task = inFlight[key] { return await task.value }
 
+        let fetchURL = MediaRoutingPrefs.routeImageURL(url)
+        let isProxied = (fetchURL != url)
         let task = Task.detached(priority: .utility) { [session, cache] () -> UIImage? in
-            for useReferer in [true, false] {
-                var req = URLRequest(url: url)
-                for (k, v) in await MediaHeaders.headers(for: url, includeReferer: useReferer) {
+            let refererAttempts = isProxied ? [false] : [true, false]
+            for useReferer in refererAttempts {
+                var req = URLRequest(url: fetchURL)
+                for (k, v) in await MediaHeaders.headers(for: fetchURL, includeReferer: useReferer) {
                     req.setValue(v, forHTTPHeaderField: k)
                 }
                 if let (data, resp) = try? await session.data(for: req),

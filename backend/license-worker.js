@@ -3495,6 +3495,23 @@ export default {
       const meta = JSON.parse(metaRaw);
 
       if (!sub) {
+        if (meta.maxViews && Number(meta.views || 0) >= Number(meta.maxViews)) {
+          await kvDelete(env, `watchit:${id}`);
+          return new Response("<!doctype html><html><body style='background:#000;color:#f5f5f7;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0'><div><h2>Link Expired</h2><p style='color:#a1a1a6'>This Watchit link reached its maximum view limit.</p></div></body></html>", {
+            status: 410,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+        if (meta.passcode && String(url.searchParams.get("pin") || "") !== String(meta.passcode)) {
+          return new Response(`<!doctype html><html><body style="background:#000;color:#f5f5f7;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><form method="GET" style="background:#111;border:1px solid rgba(255,255,255,0.1);padding:28px;border-radius:18px;width:300px;text-align:center"><h3 style="margin:0 0 12px">Protected Video</h3><input name="pin" type="password" placeholder="Enter PIN" autofocus style="width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid rgba(255,255,255,0.15);background:#000;color:#fff;margin-bottom:12px"/><button type="submit" style="width:100%;padding:12px;border-radius:10px;border:0;background:#ff2d55;color:#fff;font-weight:600;cursor:pointer">Unlock</button></form></body></html>`, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
+        if (meta.maxViews) {
+          meta.views = Number(meta.views || 0) + 1;
+          await kvPut(env, `watchit:${id}`, JSON.stringify(meta));
+        }
         return new Response(renderWatchitHTML(id, meta), {
           headers: {
             "Content-Type": "text/html; charset=utf-8",
@@ -3955,9 +3972,9 @@ export default {
       const cfg = await getRemoteConfig(env);
       return json({
         ok: true,
-        latestVersion: "2.0.0",
+        latestVersion: "2.1.0",
         minVersion: cfg.minVersion || null,
-        releaseNotes: "Full VPS Social Offload (X/IG/Reddit), CLIP Visual AI, Universal Media Engine, Privacy Proxy, and Auto-Healing Source Router.",
+        releaseNotes: "Cloudflare WARP X Anti-Rate-Limit, Full HLS/Image Privacy Media Proxy, 18+ FapFeed Icon, Home Privacy Fix, Encrypted Cloud Vault, Storyboard Scrubbing, & Smart Cellular Data-Saver.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
@@ -4062,6 +4079,105 @@ export default {
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/media/proxy-test") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, "/vps/media/proxy-test");
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    // Phase 10: Encrypted Cloud Vault Sync (License-Authenticated, AES-256-CTR in Seedr/VPS, Keys in D1)
+    if (path.startsWith("/v1/vault/")) {
+      const licKey = String(request.headers.get("X-License-Key") || url.searchParams.get("key") || "").trim().toUpperCase();
+      const licRec = licKey ? await getLicense(env, licKey) : null;
+      if (!licRec || licRec.revoked) return json({ ok: false, error: "unauthorized_license" }, 401);
+      const vaultKey = `vault:list:${licRec.key}`;
+      const listRaw = await kvGet(env, vaultKey);
+      const items = listRaw ? (JSON.parse(listRaw) || []) : [];
+
+      if (request.method === "GET" && path === "/v1/vault/list") {
+        return json({
+          ok: true,
+          items: items.map((it) => ({
+            id: it.id,
+            title: it.title || "Saved Video",
+            sizeBytes: it.sizeBytes || 0,
+            storage: it.storage || "vps",
+            createdAt: it.createdAt || 0,
+            streamUrl: `${getPublicBaseUrl(env) || url.origin}/v1/vault/stream/${encodeURIComponent(it.id)}?key=${encodeURIComponent(licRec.key)}`,
+          })),
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/vault/upload") {
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+        const seedr = await getEffectiveSeedrCreds(env);
+        const title = String(request.headers.get("X-Vault-Title") || url.searchParams.get("title") || "Saved Video").slice(0, 120);
+        const vaultId = String(request.headers.get("X-Vault-Id") || `v${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, "");
+        const hdrs = { "X-Vault-Id": vaultId, "Content-Type": "application/octet-stream" };
+        if (seedr.user && seedr.pass) {
+          hdrs["X-Seedr-User"] = seedr.user;
+          hdrs["X-Seedr-Pass"] = seedr.pass;
+        }
+        const upstream = await vpsFetch(env, "/vps/vault/upload", { method: "POST", headers: hdrs, body: request.body });
+        const out = await upstream.json().catch(() => ({ ok: false, error: "upload_failed" }));
+        if (!out.ok) return json(out, upstream.status || 502);
+        const filtered = items.filter((it) => it.id !== out.id);
+        filtered.unshift({
+          id: out.id,
+          title,
+          sizeBytes: out.sizeBytes,
+          keyHex: out.keyHex,
+          ivHex: out.ivHex,
+          storage: out.storage,
+          seedrPath: out.seedrPath,
+          createdAt: Math.floor(Date.now() / 1000),
+        });
+        await kvPut(env, vaultKey, JSON.stringify(filtered.slice(0, 200)));
+        return json({ ok: true, id: out.id, sizeBytes: out.sizeBytes, storage: out.storage });
+      }
+
+      if (request.method === "GET" && path.startsWith("/v1/vault/stream/")) {
+        const id = path.slice("/v1/vault/stream/".length).replace(/[^a-zA-Z0-9_-]/g, "");
+        const item = items.find((it) => it.id === id);
+        if (!item) return json({ ok: false, error: "not_found" }, 404);
+        const seedr = await getEffectiveSeedrCreds(env);
+        const qs = new URLSearchParams({
+          id: item.id,
+          storage: item.storage || "vps",
+          seedrPath: item.seedrPath || `/Vault/${item.id}.ttenc`,
+          keyHex: item.keyHex,
+          ivHex: item.ivHex,
+          sizeBytes: String(item.sizeBytes || 0),
+        });
+        const fwd = {};
+        if (request.headers.get("Range")) fwd["Range"] = request.headers.get("Range");
+        if (seedr.user && seedr.pass) {
+          fwd["X-Seedr-User"] = seedr.user;
+          fwd["X-Seedr-Pass"] = seedr.pass;
+        }
+        const upstream = await vpsFetch(env, `/vps/vault/stream?${qs.toString()}`, { headers: fwd });
+        const outHeaders = new Headers(upstream.headers);
+        outHeaders.set("Access-Control-Allow-Origin", "*");
+        return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      }
+
+      if (request.method === "DELETE" && path.startsWith("/v1/vault/delete/")) {
+        const id = path.slice("/v1/vault/delete/".length).replace(/[^a-zA-Z0-9_-]/g, "");
+        const item = items.find((it) => it.id === id);
+        const seedr = await getEffectiveSeedrCreds(env);
+        const hdrs = {};
+        if (seedr.user && seedr.pass) {
+          hdrs["X-Seedr-User"] = seedr.user;
+          hdrs["X-Seedr-Pass"] = seedr.pass;
+        }
+        await vpsFetch(env, `/vps/vault/${encodeURIComponent(id)}?seedrPath=${encodeURIComponent(item?.seedrPath || `/Vault/${id}.ttenc`)}`, { method: "DELETE", headers: hdrs }).catch(() => {});
+        await kvPut(env, vaultKey, JSON.stringify(items.filter((it) => it.id !== id)));
+        return json({ ok: true });
+      }
     }
 
     if (request.method === "GET" && (path === "/v1/media/faststart" || path === "/v1/media/proxy")) {

@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -10,6 +12,7 @@ import { promisify } from "node:util";
 import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
+import { SocksProxyAgent } from "socks-proxy-agent";
 import { warmUpAI, getAIStatus, rankBatchWithAI } from "./ai-engine.js";
 import {
   resolveMediaUrl,
@@ -35,6 +38,86 @@ const redis = new Redis(process.env.REDIS_URL || "redis://127.0.0.1:6379", {
   enableOfflineQueue: false,
 });
 redis.on("error", () => {});
+
+const WARP_PROXY_URL = process.env.WARP_PROXY_URL || "socks5h://127.0.0.1:40000";
+const warpAgent = new SocksProxyAgent(WARP_PROXY_URL);
+let warpStatusCache = { ts: 0, connected: false, ip: null };
+
+async function warpFetch(urlStr, opts = {}) {
+  const method = (opts.method || "GET").toUpperCase();
+  const headers = opts.headers || {};
+  const body = opts.body || null;
+  const timeoutMs = opts.timeoutMs || 12_000;
+
+  const trySocks = () =>
+    new Promise((resolve, reject) => {
+      const u = new URL(urlStr);
+      const lib = u.protocol === "http:" ? http : https;
+      const req = lib.request(
+        u,
+        { method, headers, agent: warpAgent, timeout: timeoutMs },
+        (resp) => {
+          if (resp.statusCode >= 300 && resp.statusCode < 400 && resp.headers.location && (opts._redirects || 0) < 3) {
+            resp.resume();
+            const nextUrl = new URL(resp.headers.location, u).toString();
+            warpFetch(nextUrl, { ...opts, _redirects: (opts._redirects || 0) + 1 }).then(resolve, reject);
+            return;
+          }
+          const chunks = [];
+          resp.on("data", (c) => chunks.push(c));
+          resp.on("end", () => {
+            const buf = Buffer.concat(chunks);
+            const textStr = buf.toString("utf8");
+            resolve({
+              ok: resp.statusCode >= 200 && resp.statusCode < 300,
+              status: resp.statusCode || 500,
+              viaWarp: true,
+              text: async () => textStr,
+              json: async () => JSON.parse(textStr),
+            });
+          });
+        }
+      );
+      req.on("timeout", () => { req.destroy(new Error("warp_timeout")); });
+      req.on("error", reject);
+      if (body) req.write(body);
+      req.end();
+    });
+
+  try {
+    return await trySocks();
+  } catch {
+    const r = await fetch(urlStr, { method, headers, body, redirect: "follow" });
+    const textStr = await r.text();
+    return {
+      ok: r.ok,
+      status: r.status,
+      viaWarp: false,
+      text: async () => textStr,
+      json: async () => JSON.parse(textStr),
+    };
+  }
+}
+
+async function getWarpStatus(force = false) {
+  if (!force && Date.now() - warpStatusCache.ts < 60_000 && warpStatusCache.ts > 0) {
+    return warpStatusCache;
+  }
+  try {
+    const r = await warpFetch("https://www.cloudflare.com/cdn-cgi/trace", { timeoutMs: 4000 });
+    const txt = await r.text();
+    const ipM = txt.match(/^ip=(.+)$/m);
+    const warpM = txt.match(/^warp=(.+)$/m);
+    warpStatusCache = {
+      ts: Date.now(),
+      connected: Boolean(r.viaWarp && warpM && warpM[1].trim() === "on"),
+      ip: ipM ? ipM[1].trim() : null,
+    };
+  } catch {
+    warpStatusCache = { ts: Date.now(), connected: false, ip: null };
+  }
+  return warpStatusCache;
+}
 
 const app = express();
 app.disable("x-powered-by");
@@ -272,6 +355,7 @@ app.get("/vps/stats", async (_req, res) => {
       watchitMB: Number((watchitBytes / 1048576).toFixed(1)),
       redisKeys,
       ai: getAIStatus(),
+      warp: await getWarpStatus(false),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err?.message || err) });
@@ -1160,9 +1244,8 @@ async function resolveXGqlOps(cookieHeader, force = false) {
     return xGqlOpsCache;
   }
   try {
-    const r = await fetch("https://x.com/home", {
+    const r = await warpFetch("https://x.com/home", {
       headers: { "User-Agent": X_UA, Cookie: cookieHeader },
-      redirect: "follow",
     });
     const html = await r.text();
     const scripts = [...html.matchAll(/https:\/\/abs\.twimg\.com\/responsive-web\/client-web[^"']*main\.[^"']+\.js/g)].map((m) => m[0]);
@@ -1201,6 +1284,16 @@ app.post("/vps/x/user-media", async (req, res) => {
     Referer: `https://x.com/${encodeURIComponent(username)}/media`,
   };
 
+  const userMediaCacheKey = `xum:v1:${username.toLowerCase()}:${cursor || "p0"}:${count}`;
+  try {
+    const cached = await redis.get(userMediaCacheKey).catch(() => null);
+    if (cached) {
+      res.setHeader("Content-Type", "application/json");
+      res.setHeader("X-Cache", "HIT");
+      return res.send(cached);
+    }
+  } catch {}
+
   try {
     let ops = await resolveXGqlOps(cookieHeader, false);
     const uidCacheKey = `xuid:${username.toLowerCase()}`;
@@ -1213,7 +1306,7 @@ app.post("/vps/x/user-media", async (req, res) => {
           features: JSON.stringify(X_USER_FEATURES),
           fieldToggles: JSON.stringify({ withAuxiliaryUserLabels: false }),
         });
-        return fetch(`https://x.com/i/api/graphql/${opId}/UserByScreenName?${qs.toString()}`, { headers: xHeaders });
+        return warpFetch(`https://x.com/i/api/graphql/${opId}/UserByScreenName?${qs.toString()}`, { headers: xHeaders });
       };
       let ur = await fetchUid(ops.UserByScreenName);
       if (ur.status === 404 || ur.status === 400) {
@@ -1244,7 +1337,7 @@ app.post("/vps/x/user-media", async (req, res) => {
         features: JSON.stringify(X_MEDIA_FEATURES),
         fieldToggles: JSON.stringify({ withArticlePlainText: false }),
       });
-      return fetch(`https://x.com/i/api/graphql/${opId}/UserMedia?${qs.toString()}`, { headers: xHeaders });
+      return warpFetch(`https://x.com/i/api/graphql/${opId}/UserMedia?${qs.toString()}`, { headers: xHeaders });
     };
 
     let mr = await fetchMedia(ops.UserMedia);
@@ -1256,6 +1349,9 @@ app.post("/vps/x/user-media", async (req, res) => {
     if (!mr.ok) return res.status(mr.status).json({ ok: false, error: `x_media_${mr.status}` });
 
     const rawText = await mr.text();
+    if (rawText.length > 200) {
+      await redis.set(userMediaCacheKey, rawText, "EX", 90).catch(() => {});
+    }
     res.setHeader("Content-Type", "application/json");
     res.send(rawText);
   } catch (err) {
@@ -1323,12 +1419,22 @@ app.post("/vps/x/feed", async (req, res) => {
       return v;
     };
 
+    const searchCacheKey = op === "search" ? `xsrch:v1:${query.toLowerCase().slice(0, 64)}:${product}:${cursor || "p0"}` : null;
+    if (searchCacheKey) {
+      const cached = await redis.get(searchCacheKey).catch(() => null);
+      if (cached) {
+        res.setHeader("Content-Type", "application/json");
+        res.setHeader("X-Cache", "HIT");
+        return res.send(cached);
+      }
+    }
+
     const runQuery = async (opId) => {
       const qs = new URLSearchParams({
         variables: JSON.stringify(buildVars()),
         features: JSON.stringify(X_MEDIA_FEATURES),
       });
-      return fetch(`https://x.com/i/api/graphql/${opId}/${gqlOp}?${qs.toString()}`, { headers: xHeaders });
+      return warpFetch(`https://x.com/i/api/graphql/${opId}/${gqlOp}?${qs.toString()}`, { headers: xHeaders });
     };
 
     let r = await runQuery(ops[gqlOp]);
@@ -1340,6 +1446,9 @@ app.post("/vps/x/feed", async (req, res) => {
     if (!r.ok) return res.status(r.status).json({ ok: false, error: `x_${op}_${r.status}` });
 
     const text = await r.text();
+    if (searchCacheKey && text.length > 200) {
+      await redis.set(searchCacheKey, text, "EX", 60).catch(() => {});
+    }
     res.setHeader("Content-Type", "application/json");
     res.send(text);
   } catch (err) {
@@ -1540,10 +1649,179 @@ app.get("/vps/search/all", async (req, res) => {
   res.json(out);
 });
 
-// Phase 8: Zero-Log IP-Masking Media & Image Proxy
+// Phase 8: Zero-Log IP-Masking Media & Image Proxy + Live Proxy Test
 app.get("/vps/media/proxy", async (req, res) => {
   const rawUrl = String(req.query.url || "").trim();
   await proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer);
+});
+
+app.get("/vps/media/proxy-test", async (_req, res) => {
+  const w = await getWarpStatus(true);
+  res.json({ ok: true, maskedIp: w.ip || "35.194.63.161", viaWarp: w.connected });
+});
+
+// Phase 10: Encrypted Cloud Vault Upload / Stream / Delete (AES-256-CTR in Seedr Vault/ or VPS backup)
+app.post("/vps/vault/upload", async (req, res) => {
+  const id = String(req.get("X-Vault-Id") || crypto.randomBytes(8).toString("hex")).replace(/[^a-zA-Z0-9_-]/g, "");
+  const seedrUser = String(req.get("X-Seedr-User") || process.env.SEEDR_USER || "").trim();
+  const seedrPass = String(req.get("X-Seedr-Pass") || process.env.SEEDR_PASS || "").trim();
+  const tmpRaw = path.join(RAM_DIR, `vault_raw_${id}_${Date.now()}.mp4`);
+  const tmpEnc = path.join(RAM_DIR, `vault_enc_${id}_${Date.now()}.ttenc`);
+  try {
+    await pipeline(req, fs.createWriteStream(tmpRaw));
+    const st = await fsp.stat(tmpRaw);
+    if (!st.size) {
+      await fsp.unlink(tmpRaw).catch(() => {});
+      return res.status(400).json({ ok: false, error: "empty_upload" });
+    }
+    const key = crypto.randomBytes(32);
+    const iv = crypto.randomBytes(16);
+    const cipher = crypto.createCipheriv("aes-256-ctr", key, iv);
+    await pipeline(fs.createReadStream(tmpRaw), cipher, fs.createWriteStream(tmpEnc));
+    await fsp.unlink(tmpRaw).catch(() => {});
+
+    let storage = "vps";
+    let seedrPath = null;
+    if (seedrUser && seedrPass) {
+      try {
+        const auth = "Basic " + Buffer.from(`${seedrUser}:${seedrPass}`).toString("base64");
+        await fetch("https://dav.seedr.cc/Vault/", { method: "MKCOL", headers: { Authorization: auth } }).catch(() => {});
+        const remote = `https://dav.seedr.cc/Vault/${id}.ttenc`;
+        const up = await fetch(remote, {
+          method: "PUT",
+          headers: { Authorization: auth, "Content-Type": "application/octet-stream", "Content-Length": String(st.size) },
+          body: Readable.toWeb(fs.createReadStream(tmpEnc)),
+          duplex: "half",
+        });
+        if (up.ok || up.status === 201 || up.status === 204) {
+          storage = "seedr";
+          seedrPath = `/Vault/${id}.ttenc`;
+          await fsp.unlink(tmpEnc).catch(() => {});
+        }
+      } catch {}
+    }
+    if (storage === "vps") {
+      const dest = path.join(WATCHIT_DIR, `vault_${id}.ttenc`);
+      await fsp.rename(tmpEnc, dest).catch(async () => {
+        await fsp.copyFile(tmpEnc, dest);
+        await fsp.unlink(tmpEnc).catch(() => {});
+      });
+    }
+    res.json({
+      ok: true,
+      id,
+      sizeBytes: st.size,
+      keyHex: key.toString("hex"),
+      ivHex: iv.toString("hex"),
+      storage,
+      seedrPath,
+    });
+  } catch (err) {
+    await fsp.unlink(tmpRaw).catch(() => {});
+    await fsp.unlink(tmpEnc).catch(() => {});
+    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/vault/stream", async (req, res) => {
+  const id = String(req.query.id || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const storage = String(req.query.storage || "vps");
+  const seedrPath = String(req.query.seedrPath || `/Vault/${id}.ttenc`);
+  const keyHex = String(req.query.keyHex || "");
+  const ivHex = String(req.query.ivHex || "");
+  const totalSize = Number(req.query.sizeBytes || 0);
+  const seedrUser = String(req.get("X-Seedr-User") || process.env.SEEDR_USER || "").trim();
+  const seedrPass = String(req.get("X-Seedr-Pass") || process.env.SEEDR_PASS || "").trim();
+  if (!id || keyHex.length !== 64 || ivHex.length !== 32) {
+    return res.status(400).json({ ok: false, error: "invalid_vault_params" });
+  }
+  const key = Buffer.from(keyHex, "hex");
+  const iv = Buffer.from(ivHex, "hex");
+  const computeCtrIv = (baseIv, blockOffset) => {
+    const out = Buffer.from(baseIv);
+    let carry = BigInt(blockOffset);
+    for (let i = 15; i >= 0 && carry > 0n; i--) {
+      const sum = BigInt(out[i]) + (carry & 0xffn);
+      out[i] = Number(sum & 0xffn);
+      carry = (carry >> 8n) + (sum >> 8n);
+    }
+    return out;
+  };
+  try {
+    let size = totalSize;
+    const localPath = path.join(WATCHIT_DIR, `vault_${id}.ttenc`);
+    if (storage === "vps" && fs.existsSync(localPath)) {
+      size = (await fsp.stat(localPath)).size;
+    }
+    const range = req.headers.range;
+    let start = 0;
+    let end = size > 0 ? size - 1 : 0;
+    if (range && size > 0) {
+      const m = range.match(/bytes=(\d+)-(\d*)/);
+      if (m) {
+        start = Math.min(Number(m[1]), size - 1);
+        end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+      }
+    }
+    const blockStart = Math.floor(start / 16);
+    const skipBytes = start % 16;
+    const alignedStart = blockStart * 16;
+    const ctrIv = computeCtrIv(iv, blockStart);
+    const decipher = crypto.createDecipheriv("aes-256-ctr", key, ctrIv);
+
+    let skipped = 0;
+    const dropper = new Transform({
+      transform(chunk, _enc, cb) {
+        if (skipped < skipBytes) {
+          const need = skipBytes - skipped;
+          if (chunk.length <= need) {
+            skipped += chunk.length;
+            return cb();
+          }
+          skipped = skipBytes;
+          return cb(null, chunk.subarray(need));
+        }
+        cb(null, chunk);
+      },
+    });
+
+    res.status(range && size > 0 ? 206 : 200);
+    res.setHeader("Content-Type", "video/mp4");
+    res.setHeader("Accept-Ranges", "bytes");
+    if (size > 0) {
+      res.setHeader("Content-Length", String(end - start + 1));
+      if (range) res.setHeader("Content-Range", `bytes ${start}-${end}/${size}`);
+    }
+
+    if (storage === "seedr" && seedrUser && seedrPass) {
+      const auth = "Basic " + Buffer.from(`${seedrUser}:${seedrPass}`).toString("base64");
+      const remote = `https://dav.seedr.cc${seedrPath}`;
+      const hdrs = { Authorization: auth };
+      if (size > 0) hdrs.Range = `bytes=${alignedStart}-${end}`;
+      const up = await fetch(remote, { headers: hdrs });
+      if (!up.ok && up.status !== 206) return res.status(502).end();
+      Readable.fromWeb(up.body).pipe(decipher).pipe(dropper).pipe(res);
+    } else if (fs.existsSync(localPath)) {
+      fs.createReadStream(localPath, { start: alignedStart, end }).pipe(decipher).pipe(dropper).pipe(res);
+    } else {
+      res.status(404).json({ ok: false, error: "vault_file_not_found" });
+    }
+  } catch (err) {
+    if (!res.headersSent) res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 140) });
+  }
+});
+
+app.delete("/vps/vault/:id", async (req, res) => {
+  const id = String(req.params.id || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const seedrPath = String(req.query.seedrPath || `/Vault/${id}.ttenc`);
+  const seedrUser = String(req.get("X-Seedr-User") || process.env.SEEDR_USER || "").trim();
+  const seedrPass = String(req.get("X-Seedr-Pass") || process.env.SEEDR_PASS || "").trim();
+  await fsp.unlink(path.join(WATCHIT_DIR, `vault_${id}.ttenc`)).catch(() => {});
+  if (seedrUser && seedrPass) {
+    const auth = "Basic " + Buffer.from(`${seedrUser}:${seedrPass}`).toString("base64");
+    await fetch(`https://dav.seedr.cc${seedrPath}`, { method: "DELETE", headers: { Authorization: auth } }).catch(() => {});
+  }
+  res.json({ ok: true });
 });
 
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});

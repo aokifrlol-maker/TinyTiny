@@ -491,7 +491,8 @@ class FeedModel(
             val ctx = FapFeedApplication.instance
             val loader = coil.Coil.imageLoader(ctx)
             for (nextIdx in (idx + 1)..minOf(list.lastIndex, idx + 5)) {
-                val u = list[nextIdx].posterURL ?: list[nextIdx].imageURL ?: continue
+                val rawU = list[nextIdx].posterURL ?: list[nextIdx].imageURL ?: continue
+                val u = MediaRoutingPrefs.routeImageUrl(rawU)
                 val rb = coil.request.ImageRequest.Builder(ctx).data(u)
                 for ((k, v) in MediaHeaders.headers(u)) rb.addHeader(k, v)
                 loader.enqueue(rb.build())
@@ -595,9 +596,10 @@ class FeedModel(
                     }
                     batch to seenLocal
                 }
-                val aiFilteredBatch = if (!profileOrSearch && !src.isList && dedupedBatch.isNotEmpty()) {
+                val strictness = UserStore.shared.data.value.settings.visualAIStrictness
+                val aiFilteredBatch = if (strictness > 0 && !profileOrSearch && !src.isList && dedupedBatch.isNotEmpty()) {
                     val taste = SmartTasteEngine.shared
-                    val blockSoloMale = taste.hasMaleOrDickSuppression
+                    val blockSoloMale = if (strictness >= 2) true else taste.hasMaleOrDickSuppression
                     VPSVisualAI.filterAndScore(
                         posts = dedupedBatch,
                         blockSoloMale = blockSoloMale,

@@ -15,10 +15,12 @@ struct AppSettings: Codable {
     var algorithmEnabled: Bool = true  // Smart on-device For You personalization algorithm
     var privacyMediaProxy: Bool = false // Route remote streams via VPS IP-masking proxy
     var dataSaverStream: Bool = false   // Route MP4 streams via 720p faststart transcoder
+    var autoDataSaverOnCellular: Bool = false // Automatically use 720p Data-Saver when on cellular
+    var visualAIStrictness: Int = 1     // 0=Off, 1=Balanced, 2=Strict
 
     enum CodingKeys: String, CodingKey {
         case hd, muted, faceID, autoScroll, autoScrollDelay, playVideosToEnd, tintedGlass, videoFitScreen, controlsCollapsed, algorithmEnabled
-        case privacyMediaProxy, dataSaverStream
+        case privacyMediaProxy, dataSaverStream, autoDataSaverOnCellular, visualAIStrictness
     }
 
     init() {}
@@ -37,6 +39,8 @@ struct AppSettings: Codable {
         algorithmEnabled = (try? c.decode(Bool.self, forKey: .algorithmEnabled)) ?? true
         privacyMediaProxy = (try? c.decodeIfPresent(Bool.self, forKey: .privacyMediaProxy)) ?? false
         dataSaverStream = (try? c.decodeIfPresent(Bool.self, forKey: .dataSaverStream)) ?? false
+        autoDataSaverOnCellular = (try? c.decodeIfPresent(Bool.self, forKey: .autoDataSaverOnCellular)) ?? false
+        visualAIStrictness = (try? c.decodeIfPresent(Int.self, forKey: .visualAIStrictness)) ?? 1
     }
 }
 
@@ -166,7 +170,8 @@ final class UserStore: ObservableObject {
             }
             MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
-                dataSaverStream: data.settings.dataSaverStream
+                dataSaverStream: data.settings.dataSaverStream,
+                autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
             )
             let passive = nextSaveIsPassive
             nextSaveIsPassive = false
@@ -211,7 +216,8 @@ final class UserStore: ObservableObject {
         self.data = loaded
         MediaRoutingPrefs.shared.update(
             privacyMediaProxy: loaded.settings.privacyMediaProxy,
-            dataSaverStream: loaded.settings.dataSaverStream
+            dataSaverStream: loaded.settings.dataSaverStream,
+            autoDataSaverOnCellular: loaded.settings.autoDataSaverOnCellular
         )
         sanitizeLearnedProfile()
         applyWallClockDecayIfNeeded()
@@ -392,7 +398,8 @@ final class UserStore: ObservableObject {
         // 4. Sweep legacy UserDefaults keys from older versions while keeping License/Onboarding/Passcode state
         let preservedDefaults: Set<String> = [
             "ageConfirmed", "tt.onboardingCompleted", "tt.passcodeChoiceCompleted",
-            "tt.requirePasscodeOnOpen", "tinytiny.dismissed.announcement", "tt.passcode.lockedUntil"
+            "tt.requirePasscodeOnOpen", "tinytiny.dismissed.announcement", "tt.passcode.lockedUntil",
+            "tinytiny.selectedAppIcon"
         ]
         for key in UserDefaults.standard.dictionaryRepresentation().keys {
             if !preservedDefaults.contains(key) && (key.hasPrefix("tt.") || key.hasPrefix("tt_") || key.hasPrefix("tinytiny.") || key.hasPrefix("gooned")) {

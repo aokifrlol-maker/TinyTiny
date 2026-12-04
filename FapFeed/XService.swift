@@ -544,14 +544,18 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     private var capturedGraphQLOps: [String: (url: String, headers: [String: String])] = [:]
     private var routeCursors: [String: String] = [:]
     private var directDisabledOps = Set<String>()
-    private var rateLimitedUntil: Date?
+    private var routeRateLimits: [String: Date] = [:]
 
     func capturedCursor(for routeKey: String) -> String? {
         routeCursors[routeKey]
     }
 
+    func isRouteRateLimited(_ routeKey: String) -> Bool {
+        (routeRateLimits[routeKey] ?? .distantPast) > Date()
+    }
+
     var hasCapturedSearch: Bool { capturedSearchURL != nil }
-    var isRateLimited: Bool { (rateLimitedUntil ?? .distantPast) > Date() }
+    var isRateLimited: Bool { isRouteRateLimited("x_foryou") }
     var isCurrentlyBusy: Bool { isEngineBusy }
 
     private override init() {
@@ -933,9 +937,9 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         let pageUrl = (body["pageUrl"] as? String ?? "").lowercased()
         let status = (body["status"] as? Int) ?? (body["status"] as? NSNumber)?.intValue ?? 200
 
-        // X rate limit: stop hammering, release anyone waiting, and surface a clear message
+        // X rate limit: cool down only this route, release anyone waiting on it, and let other routes keep working
         if status == 429 || (status >= 400 && jsonText.contains("\"code\":88")) {
-            rateLimitedUntil = Date().addingTimeInterval(45)
+            routeRateLimits[routeAtCapture] = Date().addingTimeInterval(45)
             for w in waiters where w.routeKey == routeAtCapture {
                 resolveWaiter(token: w.token)
             }
@@ -1173,7 +1177,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         guard UserStore.shared.data.xSession.isConnected else {
             return GoonedFeedResponse(posts: [], after: nil)
         }
-        if isRateLimited {
+        if isRouteRateLimited(routeKey) {
             let buffered = routeBuffers[routeKey] ?? []
             routeBuffers[routeKey] = []
             return GoonedFeedResponse(posts: buffered, after: nil)
@@ -1338,7 +1342,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     /// Fast authenticated X Search with infinite multi-stage & historical time-window pagination.
     func searchFast(query: String, sort: String, after: String?) async -> GoonedFeedResponse {
         let session = UserStore.shared.data.xSession
-        guard session.isConnected, !isRateLimited else { return GoonedFeedResponse(posts: [], after: nil) }
+        guard session.isConnected else { return GoonedFeedResponse(posts: [], after: nil) }
 
         let cleaned = query
             .replacingOccurrences(of: "x:", with: "", options: .caseInsensitive)
@@ -1353,6 +1357,9 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         var stage = searchStageByQuery[qKey] ?? 0
         var target = Self.xSearchTarget(baseQuery: baseQuery, sort: sort, stage: stage)
+        if isRouteRateLimited(target.routeKey) {
+            return GoonedFeedResponse(posts: [], after: nil)
+        }
         let isStageStart = (after == nil) || (activeRouteKey != target.routeKey)
 
         let res = await fetchFeed(
@@ -1360,7 +1367,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             targetURL: target.url,
             isRefresh: isStageStart
         )
-        if !res.posts.isEmpty || isRateLimited {
+        if !res.posts.isEmpty || isRouteRateLimited(target.routeKey) {
             searchDryByQuery[qKey] = 0
             return res
         }
@@ -1389,7 +1396,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
     /// Executes a captured X GraphQL query directly inside the warmed `x.com` WebView context (~250-450ms, no full page reload).
     func fetchGraphQLDirect(op: String, routeKey: String, count: Int = 40, cursor: String? = nil) async -> GoonedFeedResponse? {
-        guard !isRateLimited,
+        guard !isRouteRateLimited(routeKey),
               !directDisabledOps.contains(op),
               let template = capturedGraphQLOps[op],
               var comps = URLComponents(string: template.url),
@@ -1431,7 +1438,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             return nil
         }
         if rawText == "__RATE_LIMIT__" {
-            rateLimitedUntil = Date().addingTimeInterval(45)
+            routeRateLimits[routeKey] = Date().addingTimeInterval(45)
             return nil
         }
         if rawText == "__ERR__" {
@@ -1466,7 +1473,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         after: String? = nil
     ) async -> GoonedFeedResponse? {
         let session = UserStore.shared.data.xSession
-        guard session.isConnected, !isRateLimited else { return nil }
+        guard session.isConnected else { return nil }
 
         let rawCursor: String?
         if let after {
@@ -1506,7 +1513,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         req.httpMethod = "POST"
         req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("FapFeed/2.1.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = bodyData
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1514,7 +1521,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             return nil
         }
         if http.statusCode == 429 {
-            rateLimitedUntil = Date().addingTimeInterval(45)
+            // Do NOT freeze the phone's X engine — seamlessly fall back to residential IP
             return nil
         }
         guard http.statusCode == 200 else { return nil }
@@ -1543,7 +1550,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     /// Fast VPS-accelerated X `@user` media fetch (~300ms, zero WebView overhead).
     func fetchUserMediaViaVPS(username: String, routeKey: String, after: String?) async -> GoonedFeedResponse? {
         let session = UserStore.shared.data.xSession
-        guard session.isConnected, !isRateLimited else { return nil }
+        guard session.isConnected else { return nil }
 
         let clean = username
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1584,7 +1591,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         req.httpMethod = "POST"
         req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("FapFeed/2.1.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = bodyData
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1592,7 +1599,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             return nil
         }
         if http.statusCode == 429 {
-            rateLimitedUntil = Date().addingTimeInterval(45)
+            // Do NOT freeze the phone's X engine — seamlessly fall back to on-device WebView
             return nil
         }
         guard http.statusCode == 200 else { return nil }
@@ -1661,7 +1668,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         seenIdsByRoute.removeAll()
         routePayloadCounts.removeAll()
         directDisabledOps.removeAll()
-        rateLimitedUntil = nil
+        routeRateLimits.removeAll()
         dryPayloadCount = 0
         if self === Self.shared {
             await Self.home.resetSession()
@@ -1682,6 +1689,28 @@ enum XAPI {
     private static var tasteRoundRobin: Int = 0
     private static var tasteSearchCursors: [String: String] = [:]
 
+    private static func fetchForYouOnDeviceThenVPS(after: String?) async -> GoonedFeedResponse {
+        if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after),
+           !direct.posts.isEmpty {
+            return direct
+        }
+        let url = URL(string: "https://x.com/home")!
+        let webRes = await XWebEngine.home.fetchFeed(
+            routeKey: "x_foryou",
+            targetURL: url,
+            homeTabLabel: "For you",
+            isRefresh: after == nil
+        )
+        if !webRes.posts.isEmpty {
+            return webRes
+        }
+        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after),
+           !vps.posts.isEmpty {
+            return vps
+        }
+        return webRes
+    }
+
     static func forYou(after: String? = nil) async -> GoonedFeedResponse {
         if after == nil {
             tasteSearchCursors.removeAll()
@@ -1693,36 +1722,22 @@ enum XAPI {
             count: 6
         )
 
-        // When user has tags in Edit #Tags & Taste (or learned tags) and Algorithm is on, blend matching X videos directly into X For You!
-        if store.data.settings.algorithmEnabled, !activeTags.isEmpty, !XWebEngine.isRateLimitedNow {
-            let pickKey = activeTags[tasteRoundRobin % activeTags.count]
-            let pick = pickKey.replacingOccurrences(of: "_", with: " ")
+        // Blend matching X search videos every 2nd page (`tasteRoundRobin % 2 == 0`) to cut X Search load in half.
+        if store.data.settings.algorithmEnabled, !activeTags.isEmpty {
+            let shouldBlendSearch = (tasteRoundRobin % 2 == 0)
+            let pickKey = activeTags[(tasteRoundRobin / 2) % activeTags.count]
             tasteRoundRobin += 1
-            let blocked = Set(store.data.algorithm.blockedTags + SmartTasteEngine.shared.state.suppressedTags)
-                .filter { !MediaMetaRegistry.isStopTag($0) }
-                .prefix(3)
-                .map { "-\($0)" }
-                .joined(separator: " ")
-            let q = "nsfw \(pick) \(blocked)".trimmingCharacters(in: .whitespaces)
-            let tagCursor = tasteSearchCursors[pickKey]
+            if shouldBlendSearch && !XWebEngine.shared.isCurrentlyBusy {
+                let pick = pickKey.replacingOccurrences(of: "_", with: " ")
+                let blocked = Set(store.data.algorithm.blockedTags + SmartTasteEngine.shared.state.suppressedTags)
+                    .filter { !MediaMetaRegistry.isStopTag($0) }
+                    .prefix(3)
+                    .map { "-\($0)" }
+                    .joined(separator: " ")
+                let q = "nsfw \(pick) \(blocked)".trimmingCharacters(in: .whitespaces)
+                let tagCursor = tasteSearchCursors[pickKey]
 
-            // If the Search lane is idle, fetch HomeTimeline (on .home lane) and the user's #Tag search (on .shared lane) in parallel!
-            if !XWebEngine.shared.isCurrentlyBusy {
-                let url = URL(string: "https://x.com/home")!
-                async let homeTask: GoonedFeedResponse = {
-                    if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after) {
-                        return vps
-                    }
-                    if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after) {
-                        return direct
-                    }
-                    return await XWebEngine.home.fetchFeed(
-                        routeKey: "x_foryou",
-                        targetURL: url,
-                        homeTabLabel: "For you",
-                        isRefresh: after == nil
-                    )
-                }()
+                async let homeTask = fetchForYouOnDeviceThenVPS(after: after)
                 async let tagTask = XAPI.search(q, sort: "Top", after: tagCursor)
                 let (h, t) = await (homeTask, tagTask)
                 if let ta = t.after, !ta.isEmpty {
@@ -1746,47 +1761,50 @@ enum XAPI {
             }
         }
 
-        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after) {
-            return vps
-        }
-        if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after) {
-            return direct
-        }
-        let url = URL(string: "https://x.com/home")!
-        return await XWebEngine.home.fetchFeed(
-            routeKey: "x_foryou",
-            targetURL: url,
-            homeTabLabel: "For you",
-            isRefresh: after == nil
-        )
+        return await fetchForYouOnDeviceThenVPS(after: after)
     }
 
     static func following(after: String? = nil) async -> GoonedFeedResponse {
-        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "following", routeKey: "x_following", after: after) {
-            return vps
-        }
-        if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeLatestTimeline", routeKey: "x_following", count: 40, cursor: after) {
+        if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeLatestTimeline", routeKey: "x_following", count: 40, cursor: after),
+           !direct.posts.isEmpty {
             return direct
         }
         let url = URL(string: "https://x.com/home")!
-        return await XWebEngine.home.fetchFeed(
+        let webRes = await XWebEngine.home.fetchFeed(
             routeKey: "x_following",
             targetURL: url,
             homeTabLabel: "Following",
             isRefresh: after == nil
         )
+        if !webRes.posts.isEmpty {
+            return webRes
+        }
+        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "following", routeKey: "x_following", after: after),
+           !vps.posts.isEmpty {
+            return vps
+        }
+        return webRes
     }
 
     static func bookmarks(after: String? = nil) async -> GoonedFeedResponse {
-        if let vps = await XWebEngine.shared.fetchFeedViaVPS(op: "bookmarks", routeKey: "x_bookmarks", after: after) {
-            return vps
+        if let direct = await XWebEngine.shared.fetchGraphQLDirect(op: "Bookmarks", routeKey: "x_bookmarks", count: 40, cursor: after),
+           !direct.posts.isEmpty {
+            return direct
         }
         let url = URL(string: "https://x.com/i/bookmarks")!
-        return await XWebEngine.shared.fetchFeed(
+        let webRes = await XWebEngine.shared.fetchFeed(
             routeKey: "x_bookmarks",
             targetURL: url,
             isRefresh: after == nil
         )
+        if !webRes.posts.isEmpty {
+            return webRes
+        }
+        if let vps = await XWebEngine.shared.fetchFeedViaVPS(op: "bookmarks", routeKey: "x_bookmarks", after: after),
+           !vps.posts.isEmpty {
+            return vps
+        }
+        return webRes
     }
 
     static func likes(after: String? = nil) async -> GoonedFeedResponse {
@@ -1851,6 +1869,10 @@ enum XAPI {
     }
 
     static func search(_ query: String, sort: String = "Top", after: String? = nil) async -> GoonedFeedResponse {
+        let onDevice = await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
+        if !onDevice.posts.isEmpty {
+            return onDevice
+        }
         let cleaned = query
             .replacingOccurrences(of: "x:", with: "", options: .caseInsensitive)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1864,10 +1886,10 @@ enum XAPI {
             query: "\(baseQuery) filter:videos",
             product: product,
             after: after
-        ) {
+        ), !vps.posts.isEmpty {
             return vps
         }
-        return await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
+        return onDevice
     }
 
     static func userMedia(_ username: String, after: String? = nil) async -> GoonedFeedResponse {

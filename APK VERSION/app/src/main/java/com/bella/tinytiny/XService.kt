@@ -445,9 +445,12 @@ class XWebLane(private val laneName: String) {
 
     @Volatile private var activeRouteKey: String = "x_foryou"
     @Volatile private var pageCounter: Int = 0
-    @Volatile private var rateLimitedUntilMs: Long = 0L
+    private val routeRateLimits = ConcurrentHashMap<String, Long>()
 
-    val isRateLimitedNow: Boolean get() = System.currentTimeMillis() < rateLimitedUntilMs
+    fun isRouteRateLimited(routeKey: String): Boolean =
+        System.currentTimeMillis() < (routeRateLimits[routeKey] ?: 0L)
+
+    val isRateLimitedNow: Boolean get() = isRouteRateLimited("x_foryou")
 
     private val hookJs = """
         (function(){
@@ -571,7 +574,7 @@ class XWebLane(private val laneName: String) {
         @JavascriptInterface
         fun onPayload(url: String, pageUrl: String, status: Int, body: String) {
             if (status == 429 || (status >= 400 && body.contains("\"code\":88"))) {
-                rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                routeRateLimits[activeRouteKey] = System.currentTimeMillis() + 45_000L
                 notifyWaiters(activeRouteKey)
                 return
             }
@@ -651,7 +654,7 @@ class XWebLane(private val laneName: String) {
         dryPayloadCount.clear()
         capturedOps.clear()
         directDisabledOps.clear()
-        rateLimitedUntilMs = 0L
+        routeRateLimits.clear()
         val wvToDestroy = webView
         webView = null
         if (wvToDestroy != null) {
@@ -736,7 +739,7 @@ class XWebLane(private val laneName: String) {
     // Direct GraphQL cursor replay — true instant infinite scroll matching iOS!
     suspend fun fetchGraphQLDirect(opName: String, routeKey: String, cursor: String?): GoonedFeedResponse? = withContext(Dispatchers.IO) {
         val storageKey = opStorageKey(opName, routeKey)
-        if (isRateLimitedNow || storageKey in directDisabledOps) return@withContext null
+        if (isRouteRateLimited(routeKey) || storageKey in directDisabledOps) return@withContext null
         val op = capturedOps[storageKey] ?: return@withContext null
         val parsed = op.url.toHttpUrlOrNull() ?: return@withContext null
         val rawVars = parsed.queryParameter("variables") ?: return@withContext null
@@ -769,7 +772,7 @@ class XWebLane(private val laneName: String) {
             if (x.ct0.isNotEmpty()) rb.header("x-csrf-token", x.ct0)
             FapFeedApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
                 if (resp.code == 429) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    routeRateLimits[routeKey] = System.currentTimeMillis() + 45_000L
                     return@withContext null
                 }
                 if (resp.code == 400 || resp.code == 404 || resp.code == 422) {
@@ -779,7 +782,7 @@ class XWebLane(private val laneName: String) {
                 if (!resp.isSuccessful) return@withContext null
                 val body = resp.body?.string() ?: return@withContext null
                 if (body.contains("\"code\":88")) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    routeRateLimits[routeKey] = System.currentTimeMillis() + 45_000L
                     return@withContext null
                 }
                 val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
@@ -803,7 +806,7 @@ class XWebLane(private val laneName: String) {
         after: String? = null
     ): GoonedFeedResponse? = withContext(Dispatchers.IO) {
         val x = UserStore.shared.data.value.xSession
-        if (!x.isConnected || XWebEngine.isRateLimitedNow) return@withContext null
+        if (!x.isConnected) return@withContext null
 
         if (after == null) {
             seenIdsByRoute.remove(routeKey)
@@ -827,16 +830,10 @@ class XWebLane(private val laneName: String) {
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 429) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
-                    return@withContext null
-                }
-                if (resp.code != 200) return@withContext null
+                // Do NOT freeze the phone's X engine if VPS gets 429 — return null to fall back cleanly!
+                if (resp.code == 429 || resp.code != 200) return@withContext null
                 val body = resp.body?.string() ?: return@withContext null
-                if (body.contains("\"code\":88")) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
-                    return@withContext null
-                }
+                if (body.contains("\"code\":88")) return@withContext null
                 val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
                 val nextCursor = XTweetParser.extractBottomCursor(body)
                 if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
@@ -854,7 +851,7 @@ class XWebLane(private val laneName: String) {
 
     suspend fun fetchUserMediaViaVPS(username: String, routeKey: String, after: String? = null): GoonedFeedResponse? = withContext(Dispatchers.IO) {
         val x = UserStore.shared.data.value.xSession
-        if (!x.isConnected || XWebEngine.isRateLimitedNow) return@withContext null
+        if (!x.isConnected) return@withContext null
         val clean = username.trim().replace(Regex("(?i)^x:"), "").replace("@", "")
         if (clean.isEmpty()) return@withContext null
 
@@ -877,16 +874,10 @@ class XWebLane(private val laneName: String) {
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                if (resp.code == 429) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
-                    return@withContext null
-                }
-                if (resp.code != 200) return@withContext null
+                // Do NOT freeze the phone's X engine if VPS gets 429 — return null to fall back cleanly!
+                if (resp.code == 429 || resp.code != 200) return@withContext null
                 val body = resp.body?.string() ?: return@withContext null
-                if (body.contains("\"code\":88")) {
-                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
-                    return@withContext null
-                }
+                if (body.contains("\"code\":88")) return@withContext null
                 val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
                 val nextCursor = XTweetParser.extractBottomCursor(body)
                 if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
@@ -900,7 +891,7 @@ class XWebLane(private val laneName: String) {
     }
 
     suspend fun fetchRoute(routeKey: String, targetUrl: String, after: String? = null, directOpName: String? = null): GoonedFeedResponse {
-        if (isRateLimitedNow) return GoonedFeedResponse()
+        if (isRouteRateLimited(routeKey)) return GoonedFeedResponse()
 
         if (after == null) {
             seenIdsByRoute.remove(routeKey)
@@ -971,7 +962,7 @@ class XWebLane(private val laneName: String) {
             var items = (preDrained + drainBuffer(routeKey, maxCount = 30)).distinctBy { it.id }
 
             // Second scroll nudge if still empty
-            if (items.isEmpty() && !isRateLimitedNow) {
+            if (items.isEmpty() && !isRouteRateLimited(routeKey)) {
                 withContext(Dispatchers.Main) { wv.evaluateJavascript(scrollAdvanceJS, null) }
                 awaitBuffer(routeKey, timeoutMs = 3500L)
                 items = drainBuffer(routeKey, maxCount = 30)
@@ -1009,13 +1000,13 @@ class XWebLane(private val laneName: String) {
     }
 
     private fun scheduleBackgroundPump(routeKey: String) {
-        if (isRateLimitedNow) return
+        if (isRouteRateLimited(routeKey)) return
         val buf = routeBuffers[routeKey]
         val buffered = if (buf != null) synchronized(buf) { buf.size } else 0
         if (buffered >= 16) return
         scope.launch {
             delay(650)
-            if (activeRouteKey == routeKey && !isRateLimitedNow) {
+            if (activeRouteKey == routeKey && !isRouteRateLimited(routeKey)) {
                 withContext(Dispatchers.Main) {
                     webView?.evaluateJavascript(scrollAdvanceJS, null)
                 }
@@ -1053,6 +1044,9 @@ object XWebEngine {
     val shared = XWebLane("shared")
 
     val isRateLimitedNow: Boolean get() = home.isRateLimitedNow || shared.isRateLimitedNow
+
+    fun isRouteRateLimited(routeKey: String): Boolean =
+        home.isRouteRateLimited(routeKey) || shared.isRouteRateLimited(routeKey)
 
     fun attachHost(container: ViewGroup) {
         home.attachHost(container)
@@ -1096,20 +1090,21 @@ object XAPI {
     private var forYouTasteIndex = 0
     private val forYouTasteCursors = ConcurrentHashMap<String, String>()
 
-    // A4: Enable X For You taste blending on page 2+ with per-tag cursor tracking
+    // Smart Hybrid Routing: on-device residential IP first for Home/Following/Bookmarks/Search, VPS fallback if empty
     suspend fun forYou(after: String? = null): GoonedFeedResponse = coroutineScope {
         val algo = UserStore.shared.data.value.algorithm
         val tasteTags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
         val homeDef = async {
-            XWebEngine.home.fetchFeedViaVPS(op = "home", routeKey = "x_foryou", after = after)
-                ?: XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline")
+            val local = XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline")
+            if (local.posts.isNotEmpty()) local
+            else XWebEngine.home.fetchFeedViaVPS(op = "home", routeKey = "x_foryou", after = after) ?: local
         }
         val tasteDef = async {
-            if (tasteTags.isNotEmpty()) {
-                val idx = forYouTasteIndex++
-                val tag = tasteTags[idx % tasteTags.size].replace("_", " ")
+            val idx = forYouTasteIndex++
+            if (tasteTags.isNotEmpty() && idx % 2 == 0) {
+                val tag = tasteTags[(idx / 2) % tasteTags.size].replace("_", " ")
                 val tagCursor = if (after == null) null else forYouTasteCursors[tag]
-                val resp = search(tag, sort = if (idx % 2 == 0) "hot" else "new", after = tagCursor)
+                val resp = search(tag, sort = if ((idx / 2) % 2 == 0) "hot" else "new", after = tagCursor)
                 resp.after?.let { forYouTasteCursors[tag] = it }
                 resp.posts.take(8)
             } else emptyList()
@@ -1127,13 +1122,15 @@ object XAPI {
     }
 
     suspend fun following(after: String? = null): GoonedFeedResponse {
-        XWebEngine.home.fetchFeedViaVPS(op = "following", routeKey = "x_following", after = after)?.let { return it }
-        return XWebEngine.home.fetchRoute("x_following", "https://x.com/home", after, directOpName = "HomeLatestTimeline")
+        val local = XWebEngine.home.fetchRoute("x_following", "https://x.com/home", after, directOpName = "HomeLatestTimeline")
+        if (local.posts.isNotEmpty()) return local
+        return XWebEngine.home.fetchFeedViaVPS(op = "following", routeKey = "x_following", after = after) ?: local
     }
 
     suspend fun bookmarks(after: String? = null): GoonedFeedResponse {
-        XWebEngine.shared.fetchFeedViaVPS(op = "bookmarks", routeKey = "x_bookmarks", after = after)?.let { return it }
-        return XWebEngine.shared.fetchRoute("x_bookmarks", "https://x.com/i/bookmarks", after, directOpName = "Bookmarks")
+        val local = XWebEngine.shared.fetchRoute("x_bookmarks", "https://x.com/i/bookmarks", after, directOpName = "Bookmarks")
+        if (local.posts.isNotEmpty()) return local
+        return XWebEngine.shared.fetchFeedViaVPS(op = "bookmarks", routeKey = "x_bookmarks", after = after) ?: local
     }
 
     suspend fun likes(after: String? = null): GoonedFeedResponse {
@@ -1190,6 +1187,9 @@ object XAPI {
         val product = if (isLatest) "Latest" else "Top"
         val qWithFilter = if (clean.contains("filter:")) clean else "$clean filter:videos"
         val key = "x_search_${clean.lowercase()}_$fParam"
+        val enc = URLEncoder.encode(qWithFilter, "UTF-8")
+        val primary = XWebEngine.shared.fetchRoute(key, "https://x.com/search?q=$enc&src=typed_query&f=$fParam", after, directOpName = "SearchTimeline")
+        if (primary.posts.isNotEmpty()) return primary
         XWebEngine.shared.fetchFeedViaVPS(
             op = "search",
             routeKey = key,
@@ -1197,9 +1197,7 @@ object XAPI {
             product = product,
             after = after
         )?.let { return it }
-        val enc = URLEncoder.encode(qWithFilter, "UTF-8")
-        val primary = XWebEngine.shared.fetchRoute(key, "https://x.com/search?q=$enc&src=typed_query&f=$fParam", after, directOpName = "SearchTimeline")
-        if (primary.posts.isNotEmpty() || after != null) return primary
+        if (after != null) return primary
         // Broad fallback without filter:videos if empty
         val broadEnc = URLEncoder.encode(clean, "UTF-8")
         return XWebEngine.shared.fetchRoute("${key}_broad", "https://x.com/search?q=$broadEnc&src=typed_query&f=$fParam", null)
