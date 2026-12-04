@@ -1233,9 +1233,7 @@ final class SmartTasteEngine: ObservableObject {
         saveTask = nil
         sessionContextTags.removeAll()
         visualScoreMirror.removeAll()
-        Self.extendedTagsLock.lock()
-        Self.extendedTagsCache.removeAll()
-        Self.extendedTagsLock.unlock()
+        ExtendedTagsCache.shared.clear()
         rebuildSets()
         let url = Self.fileURL
         Self.saveQueue.async {
@@ -1355,26 +1353,13 @@ final class SmartTasteEngine: ObservableObject {
         return extractTagsInternal(from: post, categories: categories, includeCreatorClusterFallback: false)
     }
 
-    private static let extendedTagsLock = NSLock()
-    private static var extendedTagsCache: [String: [String]] = [:]
-
     /// Extracts all explicit + semantic + creator-cluster inherited tags for a post.
     nonisolated static func extractExtendedTags(from post: Gif, categories: [GoonedCategory]) -> [String] {
-        extendedTagsLock.lock()
-        if let cached = extendedTagsCache[post.id] {
-            extendedTagsLock.unlock()
+        if let cached = ExtendedTagsCache.shared.get(post.id) {
             return cached
         }
-        extendedTagsLock.unlock()
-
         let computed = extractTagsInternal(from: post, categories: categories, includeCreatorClusterFallback: true)
-
-        extendedTagsLock.lock()
-        if extendedTagsCache.count > 500 {
-            extendedTagsCache.removeAll(keepingCapacity: true)
-        }
-        extendedTagsCache[post.id] = computed
-        extendedTagsLock.unlock()
+        ExtendedTagsCache.shared.set(post.id, tags: computed)
         return computed
     }
 
@@ -1522,5 +1507,32 @@ final class SmartTasteEngine: ObservableObject {
             .sorted { $0.value > $1.value }
             .prefix(limit)
             .map(\.key)
+    }
+}
+
+private final class ExtendedTagsCache: @unchecked Sendable {
+    static let shared = ExtendedTagsCache()
+    private let lock = NSLock()
+    private var storage: [String: [String]] = [:]
+
+    func get(_ id: String) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage[id]
+    }
+
+    func set(_ id: String, tags: [String]) {
+        lock.lock()
+        defer { lock.unlock() }
+        if storage.count > 500 {
+            storage.removeAll(keepingCapacity: true)
+        }
+        storage[id] = tags
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll()
     }
 }
