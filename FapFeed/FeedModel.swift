@@ -1281,8 +1281,10 @@ final class FeedModel: ObservableObject {
         async let r34Task: GoonedFeedResponse? = wantRule34
             ? await Rule34API.shared.fetchSubChannel(subChannel: .all, tag: nil, sort: sort.rawValue, after: curR34Cursor, credentials: r34Creds)
             : nil
+        let hasFanboxSess = !store.data.pixivSession.fanboxSessId.isEmpty
+        let pixivMixSub: PixivSubChannel = (curOF % 3 == 2 && hasFanboxSess) ? .fanbox : .forYou
         async let pixivTask: GoonedFeedResponse? = wantPixiv
-            ? await PixivAPI.fetchSubChannel(curOF % 3 == 2 && !store.data.pixivSession.fanboxSessId.isEmpty ? .fanbox : .forYou, query: "", after: curPixivCursor)
+            ? await PixivAPI.fetchSubChannel(pixivMixSub, query: "", after: curPixivCursor)
             : nil
         async let longTask: GoonedFeedResponse? = wantLong
             ? await LongVideoAPI.shared.fetchFeed(site: .all, sort: sort.rawValue, query: nil, after: curLongCursor)

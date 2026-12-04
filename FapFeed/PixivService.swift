@@ -305,11 +305,16 @@ enum PixivAPI {
         }
 
         if let albumUrls = item["albumUrls"] as? [String], albumUrls.count > 1 {
-            let albumItems: [AlbumMediaItem] = albumUrls.compactMap { raw in
+            let albumItems: [AlbumMediaItem] = albumUrls.enumerated().compactMap { idx, raw in
                 guard let u = URL(string: raw) else { return nil }
                 let lower = raw.lowercased()
                 let itemIsVideo = lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".webm")
-                return AlbumMediaItem(url: u, posterURL: itemIsVideo ? posterUrl.flatMap(URL.init(string:)) : u, isVideo: itemIsVideo)
+                return AlbumMediaItem(
+                    id: "\(rawId)_\(idx)",
+                    url: u,
+                    posterURL: itemIsVideo ? posterUrl.flatMap(URL.init(string:)) : u,
+                    isVideo: itemIsVideo
+                )
             }
             if albumItems.count > 1 {
                 MediaMetaRegistry.registerAlbumItems(postId: rawId, items: albumItems)
