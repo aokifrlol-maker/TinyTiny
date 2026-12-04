@@ -47,6 +47,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -126,6 +128,8 @@ object LicenseManager {
     val errorMessage = MutableStateFlow<String?>(null)
     val remoteConfig = MutableStateFlow<RemoteAppConfig?>(null)
     val dismissedAnnouncementId = MutableStateFlow("")
+    private val _latestAppVersion = MutableStateFlow<String?>(null)
+    val latestAppVersion: StateFlow<String?> = _latestAppVersion.asStateFlow()
     @Volatile private var lastRemoteBackupJson: JsonObject? = null
     @Volatile private var lastRemoteBackupVersion: String? = null
     @Volatile private var lastSyncError: String? = null
@@ -338,6 +342,31 @@ object LicenseManager {
             val minVer = remoteConfig.value?.minVersion?.trim()?.takeIf { it.isNotEmpty() } ?: return false
             return compareVersions(BuildConfig.VERSION_NAME, minVer) < 0
         }
+
+    fun hasNewerAppVersion(latest: String? = latestAppVersion.value): Boolean {
+        val clean = latest?.trim()?.removePrefix("v")?.removePrefix("V")?.takeIf { it.isNotEmpty() } ?: return false
+        return compareVersions(BuildConfig.VERSION_NAME, clean) < 0
+    }
+
+    suspend fun checkLatestAppVersion() = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("$normalizedBaseURL/v1/app/latest")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext
+                val raw = resp.body?.string() ?: return@withContext
+                val json = JSONObject(raw)
+                val ver = json.optString("androidVersion", "").takeIf { it.isNotEmpty() && it != "null" }
+                    ?: json.optString("version", "").takeIf { it.isNotEmpty() && it != "null" }
+                    ?: json.optString("latestVersion", "").takeIf { it.isNotEmpty() && it != "null" }
+                if (ver != null) {
+                    _latestAppVersion.value = ver
+                }
+            }
+        } catch (_: Throwable) {}
+    }
 
     fun dismissAnnouncement(id: String) {
         dismissedAnnouncementId.value = id

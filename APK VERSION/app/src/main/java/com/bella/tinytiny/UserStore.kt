@@ -61,7 +61,9 @@ data class AppSettings(
     var videoFitScreen: Boolean = true,
     var controlsCollapsed: Boolean = false,
     var tintedGlass: Boolean = false,
-    var algorithmEnabled: Boolean = true
+    var algorithmEnabled: Boolean = true,
+    val privacyMediaProxy: Boolean = false,
+    val dataSaverStream: Boolean = false
 )
 
 @Serializable
@@ -161,6 +163,7 @@ class UserStore private constructor() {
         seenList.addAll(loaded.seenIDs)
         seenSet.addAll(loaded.seenIDs)
         data.value = sanitizeLoadedData(loaded)
+        MediaRoutingPrefs.syncFrom(data.value.settings)
         scope.launch {
             sanitizeLearnedProfile()
             try {
@@ -531,7 +534,11 @@ class UserStore private constructor() {
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        data.update { cur -> cur.copy(settings = transform(cur.settings)) }
+        data.update { cur ->
+            val nextSettings = transform(cur.settings)
+            MediaRoutingPrefs.syncFrom(nextSettings)
+            cur.copy(settings = nextSettings)
+        }
         scheduleSave()
     }
 
@@ -1146,6 +1153,7 @@ class UserStore private constructor() {
             downloaded = restored.downloaded.distinctBy { it.id }
         )
         data.value = sanitizeLoadedData(deduped)
+        MediaRoutingPrefs.syncFrom(data.value.settings)
         saveNow()
     }
 
@@ -1203,6 +1211,7 @@ class UserStore private constructor() {
         }
         if (!options.keepAlgorithm) SmartTasteEngine.shared.reset()
         data.value = fresh
+        MediaRoutingPrefs.syncFrom(fresh.settings)
         if (!options.keepOfflineVault) OfflineManager.clearAllDownloads()
         if (!options.keepPasscode) AppState.removePasscodeKeepingData()
 

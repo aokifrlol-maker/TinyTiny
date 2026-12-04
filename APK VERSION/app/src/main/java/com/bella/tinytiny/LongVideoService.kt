@@ -8,7 +8,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -512,13 +514,33 @@ object LongVideoAPI {
         return out
     }
 
+    suspend fun resolveViaVPS(pageUrl: String): String? = withContext(Dispatchers.IO) {
+        if (!pageUrl.startsWith("http://") && !pageUrl.startsWith("https://")) return@withContext null
+        try {
+            val bodyJson = JSONObject().put("url", pageUrl).toString()
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/media/resolve")
+                .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val raw = resp.body?.string() ?: return@withContext null
+                val json = JSONObject(raw)
+                if (!json.optBoolean("ok", false)) return@withContext null
+                json.optString("streamUrl", "").takeIf { it.isNotEmpty() && it != "null" }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun resolvePlayableURLs(gif: Gif): List<String> {
         val now = System.currentTimeMillis()
         resolvedCache[gif.id]?.let { (urls, at) ->
             if (now - at < 30 * 60_000L && urls.isNotEmpty()) return urls
         }
         val pageUrl = gif.sourceUrl ?: gif.permalink ?: return emptyList()
-        val urls: List<String> = when {
+        var urls: List<String> = when {
             gif.id.startsWith("lv_er_") -> resolveErome(gif.id, pageUrl)
             gif.id.startsWith("lv_xv_") || gif.id.startsWith("lv_sb_xv_") -> resolveXVideos(gif.id, pageUrl)
             gif.id.startsWith("lv_ep_") || gif.id.startsWith("lv_sb_ep_") -> resolveEporner(pageUrl, gif.permalink)
@@ -526,6 +548,13 @@ object LongVideoAPI {
             gif.id.startsWith("lv_xh_") -> resolveXHamster(pageUrl)
             gif.id.startsWith("lv_sb_") -> resolveSpankBang(pageUrl)
             else -> emptyList()
+        }
+        if (urls.isEmpty()) {
+            val targetUrl = gif.permalink?.takeIf { it.startsWith("http") }
+                ?: pageUrl.takeIf { it.startsWith("http") }
+            if (targetUrl != null) {
+                resolveViaVPS(targetUrl)?.let { urls = listOf(it) }
+            }
         }
         if (urls.isNotEmpty()) {
             resolvedCache[gif.id] = urls to now

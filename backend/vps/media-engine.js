@@ -1,0 +1,225 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { Readable } from "node:stream";
+
+// Phase 5 & Phase 8: Universal Media Resolver, Faststart/Adaptive Transcode,
+// Storyboard Sprites, Cover Extraction, Privacy IP-Masking Proxy, & Unified Multi-Search.
+
+const DEFAULT_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+export async function resolveMediaUrl(rawUrl, redis, isSafePublicUrl, execFileAsync) {
+  if (!isSafePublicUrl(rawUrl)) {
+    return { ok: false, status: 400, error: "invalid_url" };
+  }
+  const hash = crypto.createHash("sha256").update(rawUrl).digest("hex").slice(0, 24);
+  const cacheKey = `mres:v1:${hash}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return { ...JSON.parse(cached), cached: true };
+  } catch {}
+
+  try {
+    const { stdout } = await execFileAsync(
+      "yt-dlp",
+      [
+        "--no-playlist",
+        "--no-warnings",
+        "--skip-download",
+        "-J",
+        "--socket-timeout",
+        "10",
+        rawUrl,
+      ],
+      { timeout: 22_000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    const info = JSON.parse(stdout || "{}");
+    const formats = Array.isArray(info.formats) ? info.formats : [];
+    const mp4Formats = formats
+      .filter((f) => f && f.url && (String(f.ext || "").toLowerCase() === "mp4" || String(f.protocol || "").includes("m3u8")))
+      .filter((f) => f.vcodec !== "none")
+      .sort((a, b) => (Number(b.height || 0) - Number(a.height || 0)) || (Number(b.tbr || 0) - Number(a.tbr || 0)));
+
+    const bestDirect = mp4Formats.find((f) => f.acodec !== "none" && String(f.ext || "").toLowerCase() === "mp4")
+      || mp4Formats.find((f) => String(f.ext || "").toLowerCase() === "mp4")
+      || mp4Formats[0];
+    const streamUrl = bestDirect?.url || info.url || null;
+    if (!streamUrl) {
+      return { ok: false, status: 404, error: "no_playable_stream" };
+    }
+    const payload = {
+      ok: true,
+      title: String(info.title || "").slice(0, 180),
+      streamUrl,
+      thumbUrl: info.thumbnail || null,
+      duration: Number(info.duration || 0) || null,
+      extractor: info.extractor_key || info.extractor || null,
+      width: Number(bestDirect?.width || info.width || 0) || null,
+      height: Number(bestDirect?.height || info.height || 0) || null,
+      formats: mp4Formats.slice(0, 6).map((f) => ({
+        height: Number(f.height || 0) || null,
+        ext: f.ext || "mp4",
+        url: f.url,
+      })),
+    };
+    await redis.set(cacheKey, JSON.stringify(payload), "EX", 900).catch(() => {});
+    return payload;
+  } catch (err) {
+    return { ok: false, status: 502, error: String(err?.message || err).slice(0, 160) };
+  }
+}
+
+export async function faststartMedia(rawUrl, quality, ramDir, execFileAsync, pruneRamCache, inferReferer) {
+  const q = ["720", "480"].includes(String(quality)) ? String(quality) : "orig";
+  const hash = crypto.createHash("sha256").update(`${q}:${rawUrl}`).digest("hex").slice(0, 20);
+  const outMp4 = path.join(ramDir, `fs_${q}_${hash}.mp4`);
+  if (!fs.existsSync(outMp4)) {
+    const ref = inferReferer(rawUrl);
+    const ffArgs = ["-y"];
+    if (ref) ffArgs.push("-headers", `Referer: ${ref}\r\n`);
+    ffArgs.push("-i", rawUrl);
+    if (q === "orig") {
+      ffArgs.push("-c", "copy", "-movflags", "+faststart", outMp4);
+    } else {
+      const targetH = q === "480" ? 480 : 720;
+      ffArgs.push(
+        "-vf", `scale=-2:'min(${targetH},ih)'`,
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", q === "480" ? "26" : "23",
+        "-c:a", "aac", "-b:a", "96k",
+        "-movflags", "+faststart",
+        outMp4
+      );
+    }
+    try {
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 120_000 });
+      pruneRamCache();
+    } catch (err) {
+      await fsp.unlink(outMp4).catch(() => {});
+      throw err;
+    }
+  }
+  return { outMp4, fileName: `${hash}.mp4` };
+}
+
+export async function generateStoryboardSprite(rawUrl, ramDir, execFileAsync, pruneRamCache, inferReferer) {
+  const hash = crypto.createHash("sha256").update(`sprite:${rawUrl}`).digest("hex").slice(0, 20);
+  const outWebp = path.join(ramDir, `spr_${hash}.webp`);
+  if (!fs.existsSync(outWebp)) {
+    const ref = inferReferer(rawUrl);
+    const ffArgs = ["-y"];
+    if (ref) ffArgs.push("-headers", `Referer: ${ref}\r\n`);
+    ffArgs.push(
+      "-i", rawUrl,
+      "-vf", "fps=1/12,scale=160:-2,tile=5x2",
+      "-frames:v", "1",
+      "-q:v", "72",
+      outWebp
+    );
+    try {
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 45_000 });
+      pruneRamCache();
+    } catch (err) {
+      await fsp.unlink(outWebp).catch(() => {});
+      throw err;
+    }
+  }
+  return outWebp;
+}
+
+export async function extractCoverThumb(rawUrl, ramDir, execFileAsync, pruneRamCache, inferReferer) {
+  const hash = crypto.createHash("sha256").update(`cover:${rawUrl}`).digest("hex").slice(0, 20);
+  const outWebp = path.join(ramDir, `cov_${hash}.webp`);
+  if (!fs.existsSync(outWebp)) {
+    const ref = inferReferer(rawUrl);
+    const ffArgs = ["-y", "-ss", "00:00:02"];
+    if (ref) ffArgs.push("-headers", `Referer: ${ref}\r\n`);
+    ffArgs.push(
+      "-i", rawUrl,
+      "-frames:v", "1",
+      "-vf", "scale='min(480,iw)':-2",
+      "-q:v", "78",
+      outWebp
+    );
+    try {
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 30_000 });
+      pruneRamCache();
+    } catch (err) {
+      await fsp.unlink(outWebp).catch(() => {});
+      throw err;
+    }
+  }
+  return outWebp;
+}
+
+export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer) {
+  if (!isSafePublicUrl(rawUrl)) {
+    return res.status(400).json({ ok: false, error: "invalid_url" });
+  }
+  const ref = String(req.query.referer || inferReferer(rawUrl) || "").trim();
+  const fwdHeaders = {
+    "User-Agent": DEFAULT_UA,
+    Accept: "*/*",
+  };
+  if (ref) fwdHeaders.Referer = ref;
+  if (req.headers.range) fwdHeaders.Range = req.headers.range;
+
+  const ctrl = new AbortController();
+  req.on("close", () => ctrl.abort());
+  try {
+    const upstream = await fetch(rawUrl, {
+      headers: fwdHeaders,
+      redirect: "follow",
+      signal: ctrl.signal,
+    });
+    if (!upstream.ok && upstream.status !== 206) {
+      return res.status(upstream.status).json({ ok: false, error: `proxy_${upstream.status}` });
+    }
+    const ct = upstream.headers.get("content-type") || "application/octet-stream";
+    const cl = upstream.headers.get("content-length");
+    const cr = upstream.headers.get("content-range");
+    const ar = upstream.headers.get("accept-ranges");
+    res.status(upstream.status);
+    res.setHeader("Content-Type", ct);
+    res.setHeader("Cache-Control", "public, max-age=600");
+    if (cl) res.setHeader("Content-Length", cl);
+    if (cr) res.setHeader("Content-Range", cr);
+    if (ar) res.setHeader("Accept-Ranges", ar);
+    if (upstream.body) {
+      const nodeStream = Readable.fromWeb(upstream.body);
+      nodeStream.on("error", () => { try { res.end(); } catch {} });
+      nodeStream.pipe(res);
+    } else {
+      res.end();
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 140) });
+    }
+  }
+}
+
+export async function unifiedMultiSearch(query, redis) {
+  const clean = String(query || "").trim();
+  if (!clean) return { ok: true, query: "", reddit: [], eporner: [] };
+  const cacheKey = `usearch:v1:${clean.toLowerCase().slice(0, 64)}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return JSON.parse(cached);
+  } catch {}
+
+  const [redditRes, epornerRes] = await Promise.all([
+    fetch(`https://www.reddit.com/search.json?q=${encodeURIComponent(clean)}&sort=hot&limit=20&include_over_18=1&raw_json=1`, {
+      headers: { "User-Agent": "FapFeed/2.0 (server-cache)" },
+    }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    fetch(`https://www.eporner.com/api/v2/video/search/?query=${encodeURIComponent(clean)}&per_page=18&page=1&thumbsize=big&order=top-weekly&gay=0&lq=0&format=json`, {
+      headers: { "User-Agent": DEFAULT_UA },
+    }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+  ]);
+
+  const reddit = (redditRes?.data?.children || []).map((c) => c?.data).filter(Boolean).slice(0, 20);
+  const eporner = (epornerRes?.videos || []).slice(0, 18);
+  const out = { ok: true, query: clean, reddit, eporner };
+  await redis.set(cacheKey, JSON.stringify(out), "EX", 120).catch(() => {});
+  return out;
+}

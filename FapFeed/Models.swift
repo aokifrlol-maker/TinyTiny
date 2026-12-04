@@ -8,6 +8,59 @@ enum Config {
     static let referer = "https://gooned.app/"
 }
 
+/// Thread-safe mirror of media routing preferences (Privacy IP-Masking Proxy & Data-Saver 720p).
+final class MediaRoutingPrefs: @unchecked Sendable {
+    static let shared = MediaRoutingPrefs()
+
+    private let lock = NSLock()
+    private var _privacyMediaProxy: Bool = false
+    private var _dataSaverStream: Bool = false
+
+    var privacyMediaProxy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _privacyMediaProxy
+    }
+
+    var dataSaverStream: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _dataSaverStream
+    }
+
+    func update(privacyMediaProxy: Bool, dataSaverStream: Bool) {
+        lock.lock()
+        _privacyMediaProxy = privacyMediaProxy
+        _dataSaverStream = dataSaverStream
+        lock.unlock()
+    }
+
+    static func routeVideoURL(_ url: URL) -> URL {
+        if url.isFileURL { return url }
+        let raw = url.absoluteString
+        let base = LicenseManager.defaultServerURL
+        if raw.hasPrefix(base) { return url }
+        guard raw.hasPrefix("http://") || raw.hasPrefix("https://") else { return url }
+
+        let prefs = shared
+        let useDataSaver = prefs.dataSaverStream
+        let usePrivacyProxy = prefs.privacyMediaProxy
+        guard useDataSaver || usePrivacyProxy else { return url }
+
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else { return url }
+
+        if useDataSaver && url.pathExtension.lowercased() == "mp4" {
+            return URL(string: "\(base)/v1/media/faststart?quality=720&url=\(encoded)") ?? url
+        }
+        if usePrivacyProxy {
+            return URL(string: "\(base)/v1/media/proxy?url=\(encoded)") ?? url
+        }
+        return url
+    }
+}
+
 struct Lossy<T: Decodable>: Decodable {
     let value: T?
     init(from decoder: Decoder) throws { value = try? T(from: decoder) }

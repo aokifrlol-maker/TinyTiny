@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonNames
 import java.net.URI
+import java.net.URLEncoder
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.util.concurrent.ConcurrentHashMap
@@ -645,5 +646,28 @@ object MediaHeaders {
         }
         h["Referer"] = referer
         return h
+    }
+}
+
+object MediaRoutingPrefs {
+    @Volatile var privacyMediaProxy: Boolean = false
+    @Volatile var dataSaverStream: Boolean = false
+
+    fun syncFrom(settings: AppSettings) {
+        privacyMediaProxy = settings.privacyMediaProxy
+        dataSaverStream = settings.dataSaverStream
+    }
+
+    fun routeVideoUrl(url: String): String {
+        if (url.startsWith("file://") || url.startsWith("/") || url.startsWith(LicenseManager.DEFAULT_SERVER_URL)) {
+            return url
+        }
+        if (dataSaverStream && url.lowercase().contains(".mp4")) {
+            return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/faststart?quality=720&url=${URLEncoder.encode(url, "UTF-8")}"
+        }
+        if (privacyMediaProxy) {
+            return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy?url=${URLEncoder.encode(url, "UTF-8")}"
+        }
+        return url
     }
 }

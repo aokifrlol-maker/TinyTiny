@@ -425,7 +425,8 @@ final class VideoPreloader {
     func preload(gifs: [Gif], hd: Bool) {
         MediaImageLoader.shared.prefetch(urls: gifs.prefix(6).map(\.posterURL))
         for (idx, gif) in gifs.prefix(5).enumerated() {
-            guard !gif.isImage, let url = gif.videoURL(hd: hd) else { continue }
+            guard !gif.isImage, let rawURL = gif.videoURL(hd: hd) else { continue }
+            let url = MediaRoutingPrefs.routeVideoURL(rawURL)
             let key = url.absoluteString
             let asset: AVURLAsset
             if let existing = cachedAssets[key] {
@@ -592,16 +593,17 @@ final class PlayerModel: ObservableObject {
     }
 
     private static func buildCandidateEntries(from urls: [URL]) -> [(url: URL, includeReferer: Bool)] {
+        let routedURLs = urls.map { MediaRoutingPrefs.routeVideoURL($0) }
         var entries: [(URL, Bool)] = []
         var seen = Set<String>()
-        for u in urls {
+        for u in routedURLs {
             let k1 = "\(u.absoluteString)|ref1"
             if seen.insert(k1).inserted {
                 entries.append((u, true))
             }
         }
         // Append no-Referer fallback for CDNs/hosts that intermittently reject hotlink Referer headers
-        if let primary = urls.first, !primary.isFileURL {
+        if let primary = routedURLs.first, !primary.isFileURL {
             let k0 = "\(primary.absoluteString)|ref0"
             if seen.insert(k0).inserted {
                 entries.append((primary, false))

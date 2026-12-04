@@ -11,6 +11,14 @@ import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
 import { warmUpAI, getAIStatus, rankBatchWithAI } from "./ai-engine.js";
+import {
+  resolveMediaUrl,
+  faststartMedia,
+  generateStoryboardSprite,
+  extractCoverThumb,
+  proxyMediaStream,
+  unifiedMultiSearch,
+} from "./media-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -263,6 +271,7 @@ app.get("/vps/stats", async (_req, res) => {
       watchitCount: watchitFiles.length,
       watchitMB: Number((watchitBytes / 1048576).toFixed(1)),
       redisKeys,
+      ai: getAIStatus(),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err?.message || err) });
@@ -1478,6 +1487,63 @@ app.post("/vps/ai/rank", async (req, res) => {
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
   }
+});
+
+// Phase 5: Universal Media Resolver, Faststart/Adaptive Stream, Storyboard Sprites, Cover Extractor, Unified Search
+app.post("/vps/media/resolve", async (req, res) => {
+  const rawUrl = String(req.body?.url || req.query?.url || "").trim();
+  const out = await resolveMediaUrl(rawUrl, redis, isSafePublicUrl, execFileAsync);
+  res.status(out.ok ? 200 : (out.status || 502)).json(out);
+});
+
+app.get("/vps/media/faststart", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  const quality = String(req.query.quality || "orig").trim();
+  if (!isSafePublicUrl(rawUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
+  try {
+    const { outMp4, fileName } = await faststartMedia(rawUrl, quality, RAM_DIR, execFileAsync, pruneRamCache, inferReferer);
+    await streamFileWithRange(req, res, outMp4, fileName, false);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/media/sprite", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  if (!isSafePublicUrl(rawUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
+  try {
+    const outWebp = await generateStoryboardSprite(rawUrl, RAM_DIR, execFileAsync, pruneRamCache, inferReferer);
+    res.setHeader("Content-Type", "image/webp");
+    res.setHeader("Cache-Control", "public, max-age=21600");
+    fs.createReadStream(outWebp).pipe(res);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/media/cover", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  if (!isSafePublicUrl(rawUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
+  try {
+    const outWebp = await extractCoverThumb(rawUrl, RAM_DIR, execFileAsync, pruneRamCache, inferReferer);
+    res.setHeader("Content-Type", "image/webp");
+    res.setHeader("Cache-Control", "public, max-age=21600");
+    fs.createReadStream(outWebp).pipe(res);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/search/all", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  const out = await unifiedMultiSearch(q, redis);
+  res.json(out);
+});
+
+// Phase 8: Zero-Log IP-Masking Media & Image Proxy
+app.get("/vps/media/proxy", async (req, res) => {
+  const rawUrl = String(req.query.url || "").trim();
+  await proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer);
 });
 
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});

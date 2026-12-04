@@ -126,6 +126,7 @@ final class LicenseManager: ObservableObject {
     @Published var isChecking: Bool = false
     @Published var errorMessage: String?
     @Published var remoteConfig: RemoteAppConfig?
+    @Published var latestAppVersion: String? = nil
     @Published var dismissedAnnouncementId: String = UserDefaults.standard.string(forKey: "tinytiny.dismissed.announcement") ?? ""
 
     private var lastErrorReportAt: [String: Date] = [:]
@@ -270,6 +271,31 @@ final class LicenseManager: ObservableObject {
         let id = remoteConfig?.announcementId ?? text
         guard id != dismissedAnnouncementId else { return nil }
         return (id, text)
+    }
+
+    var currentAppVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0"
+    }
+
+    var isUpdateAvailable: Bool {
+        guard let latest = latestAppVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !latest.isEmpty else { return false }
+        return Self.compareVersions(currentAppVersion, latest) < 0
+    }
+
+    func checkLatestAppVersion() async {
+        guard let url = URL(string: "\(normalizedBaseURL)/v1/app/latest") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let latest = (json["latestVersion"] as? String) ?? (json["version"] as? String),
+              !latest.isEmpty else {
+            return
+        }
+        self.latestAppVersion = latest
     }
 
     var isUpdateRequired: Bool {

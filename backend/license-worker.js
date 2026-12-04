@@ -1695,6 +1695,42 @@ async function handleTelegramUpdate(env, update) {
     return new Response("ok");
   }
 
+  if (cmd === "/watchit") {
+    const targetUrl = String(parts[1] || "").trim();
+    if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+      await sendTelegram(env, chatId, "Usage: <code>/watchit https://...</code>");
+      return new Response("ok");
+    }
+    if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) {
+      await sendTelegram(env, chatId, "VPS is not configured.");
+      return new Response("ok");
+    }
+    try {
+      const seedr = await getEffectiveSeedrCreds(env);
+      const r = await vpsFetch(env, "/vps/watchit/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: targetUrl,
+          title: parts.slice(2).join(" ").trim() || undefined,
+          ttlDays: 7,
+          quality: "best",
+          seedrUser: seedr.user || undefined,
+          seedrPass: seedr.pass || undefined,
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (data.ok && data.jobId) {
+        await sendTelegram(env, chatId, `🎬 Encrypted Watchit ingest started!\nJob: <code>${data.jobId}</code>\nCheck progress in /admin → Watchit Studio.`);
+      } else {
+        await sendTelegram(env, chatId, `❌ Watchit failed: ${data.error || r.status}`);
+      }
+    } catch (e) {
+      await sendTelegram(env, chatId, `❌ Watchit error: ${String(e?.message || e).slice(0, 120)}`);
+    }
+    return new Response("ok");
+  }
+
   if (cmd === "/revoke") {
     const rec = await getLicense(env, parts[1]);
     if (!rec) {
@@ -3919,7 +3955,9 @@ export default {
       const cfg = await getRemoteConfig(env);
       return json({
         ok: true,
+        latestVersion: "2.0.0",
         minVersion: cfg.minVersion || null,
+        releaseNotes: "Full VPS Social Offload (X/IG/Reddit), CLIP Visual AI, Universal Media Engine, Privacy Proxy, and Auto-Healing Source Router.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
@@ -4008,6 +4046,56 @@ export default {
         headers: { "Content-Type": "application/json" },
         body: rawBody,
       });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/media/resolve") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/media/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && (path === "/v1/media/faststart" || path === "/v1/media/proxy")) {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const fwdHeaders = {};
+      const range = request.headers.get("Range");
+      if (range) fwdHeaders["Range"] = range;
+      const vpsPath = path === "/v1/media/faststart" ? "/vps/media/faststart" : "/vps/media/proxy";
+      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`, { headers: fwdHeaders });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && (path === "/v1/media/sprite" || path === "/v1/media/cover")) {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const vpsPath = path === "/v1/media/sprite" ? "/vps/media/sprite" : "/vps/media/cover";
+      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/search/all") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/search/all${url.search}`);
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/health/sources") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, "/vps/health/sources");
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });

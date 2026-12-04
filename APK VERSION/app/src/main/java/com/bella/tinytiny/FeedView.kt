@@ -501,7 +501,10 @@ fun GoonedReelCell(
         } else gif
     }
 
-    val activeVideoUrl = currentAlbumItem?.takeIf { it.isVideo }?.url ?: resolvedUrls.getOrNull(urlIndex)
+    val rawActiveVideoUrl = currentAlbumItem?.takeIf { it.isVideo }?.url ?: resolvedUrls.getOrNull(urlIndex)
+    val activeVideoUrl = remember(rawActiveVideoUrl, userData.settings.privacyMediaProxy, userData.settings.dataSaverStream) {
+        rawActiveVideoUrl?.let { MediaRoutingPrefs.routeVideoUrl(it) }
+    }
 
     fun advanceOrFail() {
         if (useReferer && activeVideoUrl != null && !activeVideoUrl.startsWith("file://")) {
@@ -520,10 +523,15 @@ fun GoonedReelCell(
         if (!isCurrentPage || activeVideoUrl == null || isShowingImage) null
         else {
             val isLocal = activeVideoUrl.startsWith("file://")
+            val rawLower = (rawActiveVideoUrl ?: activeVideoUrl).lowercase()
+            val isHls = rawLower.substringBefore('?').endsWith(".m3u8") ||
+                rawLower.contains("hlsplaylist.m3u8") ||
+                rawLower.contains("master.m3u8") ||
+                activeVideoUrl.contains(".m3u8", ignoreCase = true)
             val dynamicClient = if (useReferer) SharedExoClients.withReferer else SharedExoClients.noReferer
             val okFactory = OkHttpDataSource.Factory(dynamicClient)
             val baseFactory = DefaultDataSource.Factory(ctx, okFactory)
-            val dataSourceFactory = if (isLocal || activeVideoUrl.contains(".m3u8", ignoreCase = true)) {
+            val dataSourceFactory = if (isLocal || isHls) {
                 baseFactory
             } else {
                 CacheDataSource.Factory()
@@ -533,9 +541,6 @@ fun GoonedReelCell(
             }
 
             val uri = Uri.parse(activeVideoUrl)
-            val isHls = activeVideoUrl.lowercase().substringBefore('?').endsWith(".m3u8") ||
-                activeVideoUrl.lowercase().contains("hlsplaylist.m3u8") ||
-                activeVideoUrl.lowercase().contains("master.m3u8")
             val mediaItem = MediaItem.Builder()
                 .setUri(uri)
                 .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }

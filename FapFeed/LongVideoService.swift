@@ -963,6 +963,28 @@ actor LongVideoAPI {
 
     // MARK: - Unified Lazy Playable URL Resolver
 
+    static func resolveViaVPS(pageURL: String) async -> String? {
+        guard !pageURL.isEmpty,
+              let endpoint = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/resolve") else {
+            return nil
+        }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 12
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("FapFeed/2.0.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["url": pageURL])
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["ok"] as? Bool) == true,
+              let streamUrl = json["streamUrl"] as? String,
+              !streamUrl.isEmpty else {
+            return nil
+        }
+        return streamUrl
+    }
+
     func resolvePlayableURLs(for gif: Gif) async -> [URL] {
         if let cached = resolvedCache[gif.id], Date().timeIntervalSince(cached.cachedAt) < 1800, !cached.urls.isEmpty {
             return cached.urls
@@ -994,6 +1016,19 @@ actor LongVideoAPI {
             }
         } else if gif.id.hasPrefix("lv_er_") {
             urls = await resolveErome(pageURL: src)
+        }
+
+        if urls.isEmpty {
+            let fallbackPageURL: String? = {
+                if let p = gif.permalink, p.hasPrefix("http") { return p }
+                if src.hasPrefix("http") { return src }
+                return nil
+            }()
+            if let page = fallbackPageURL,
+               let resolved = await Self.resolveViaVPS(pageURL: page),
+               let u = URL(string: resolved) {
+                urls = [u]
+            }
         }
 
         if !urls.isEmpty {

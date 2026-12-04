@@ -2655,6 +2655,22 @@ struct GoonedSettingsModal: View {
                                     store.data.settings.videoFitScreen = false
                                 }
                             }
+
+                            Divider().overlay(Color.white.opacity(0.14))
+
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Data-Saver 720p Stream")
+                                        .font(.system(size: 16, weight: .bold))
+                                    Text("Transcode remote MP4s to fast-start 720p to save data.")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                Toggle("", isOn: $store.data.settings.dataSaverStream)
+                                    .labelsHidden()
+                                    .tint(Theme.accent)
+                            }
                         }
 
                         // 4. APPEARANCE DROPDOWN
@@ -2662,9 +2678,27 @@ struct GoonedSettingsModal: View {
                             .privacy,
                             icon: "app.badge",
                             title: "Home Screen Privacy",
-                            summary: "Change the app icon or set up a shortcut"
+                            summary: store.data.settings.privacyMediaProxy
+                                ? "IP Proxy On · App icon & shortcut"
+                                : "Change the app icon or set up a shortcut"
                         ) {
                             LauncherAppearanceSettings()
+
+                            Divider().overlay(Color.white.opacity(0.14))
+
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Privacy Media Proxy (Mask IP)")
+                                        .font(.system(size: 16, weight: .bold))
+                                    Text("Relay remote video streams through the VPS to hide your IP.")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                Toggle("", isOn: $store.data.settings.privacyMediaProxy)
+                                    .labelsHidden()
+                                    .tint(Theme.accent)
+                            }
                         }
 
                         settingsDropdown(
@@ -2897,10 +2931,34 @@ struct GoonedSettingsModal: View {
                                 }
                             }
                         }
+
+                        // Version Status Footer
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Text("FapFeed v\(license.currentAppVersion)")
+                                .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.62))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .liquidGlassCapsule()
+                            if license.isUpdateAvailable {
+                                Text("Update available")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundStyle(Theme.accentBright)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .liquidGlassCapsule(active: true)
+                            }
+                            Spacer()
+                        }
+                        .padding(.top, 4)
                     }
                     .padding(.horizontal, 20)
                     .padding(.bottom, 24)
                 }
+            }
+            .task {
+                await license.checkLatestAppVersion()
             }
             .foregroundStyle(.white)
             .background(

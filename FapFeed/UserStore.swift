@@ -13,9 +13,12 @@ struct AppSettings: Codable {
     var videoFitScreen: Bool = true    // Fit entire video on screen by default (prevents weird cropping)
     var controlsCollapsed: Bool = false // Collapses bottom-left UI & dock down out of the way
     var algorithmEnabled: Bool = true  // Smart on-device For You personalization algorithm
+    var privacyMediaProxy: Bool = false // Route remote streams via VPS IP-masking proxy
+    var dataSaverStream: Bool = false   // Route MP4 streams via 720p faststart transcoder
 
     enum CodingKeys: String, CodingKey {
         case hd, muted, faceID, autoScroll, autoScrollDelay, playVideosToEnd, tintedGlass, videoFitScreen, controlsCollapsed, algorithmEnabled
+        case privacyMediaProxy, dataSaverStream
     }
 
     init() {}
@@ -32,6 +35,8 @@ struct AppSettings: Codable {
         videoFitScreen = (try? c.decode(Bool.self, forKey: .videoFitScreen)) ?? true
         controlsCollapsed = (try? c.decode(Bool.self, forKey: .controlsCollapsed)) ?? false
         algorithmEnabled = (try? c.decode(Bool.self, forKey: .algorithmEnabled)) ?? true
+        privacyMediaProxy = (try? c.decodeIfPresent(Bool.self, forKey: .privacyMediaProxy)) ?? false
+        dataSaverStream = (try? c.decodeIfPresent(Bool.self, forKey: .dataSaverStream)) ?? false
     }
 }
 
@@ -159,6 +164,10 @@ final class UserStore: ObservableObject {
                 data.removedFollows.removeValue(forKey: "session:reddit")
                 localAddedTimestamps["session:reddit"] = now
             }
+            MediaRoutingPrefs.shared.update(
+                privacyMediaProxy: data.settings.privacyMediaProxy,
+                dataSaverStream: data.settings.dataSaverStream
+            )
             let passive = nextSaveIsPassive
             nextSaveIsPassive = false
             scheduleSave(passive: passive)
@@ -200,6 +209,10 @@ final class UserStore: ObservableObject {
         self._savedCursors = loaded.savedCursors
         self.suppressSaveDueToDecryptError = decryptFailed
         self.data = loaded
+        MediaRoutingPrefs.shared.update(
+            privacyMediaProxy: loaded.settings.privacyMediaProxy,
+            dataSaverStream: loaded.settings.dataSaverStream
+        )
         sanitizeLearnedProfile()
         applyWallClockDecayIfNeeded()
         Self.configureAudioSession(muted: loaded.settings.muted)

@@ -1939,6 +1939,7 @@ fun GoonedSettingsModal(
     val userData by UserStore.shared.data.collectAsState()
     val tasteState by SmartTasteEngine.shared.state.collectAsState()
     val licStatus by LicenseManager.status.collectAsState()
+    val latestAppVersion by LicenseManager.latestAppVersion.collectAsState()
     val diskUsage by OfflineManager.diskUsageText.collectAsState()
     val hasPasscode by AppState.hasPasscode.collectAsState()
     val requireOnOpen by AppState.requirePasscodeOnOpen.collectAsState()
@@ -1954,6 +1955,7 @@ fun GoonedSettingsModal(
     LaunchedEffect(Unit) {
         OfflineManager.refreshDiskUsage()
         LicenseManager.verifySilently()
+        LicenseManager.checkLatestAppVersion()
     }
 
     Box(
@@ -2122,6 +2124,8 @@ fun GoonedSettingsModal(
                 SettingSwitch("Play Videos to End (Auto-Scroll)", userData.settings.playVideosToEnd) { v -> UserStore.shared.updateSettings { it.copy(playVideosToEnd = v) } }
                 SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v) } }
                 SettingSwitch("Tinted Crimson Glass", userData.settings.tintedGlass) { v -> UserStore.shared.updateSettings { it.copy(tintedGlass = v) } }
+                SettingSwitch("Data-Saver 720p Stream", userData.settings.dataSaverStream) { v -> UserStore.shared.updateSettings { it.copy(dataSaverStream = v) } }
+                SettingSwitch("Privacy Media Proxy (Mask IP)", userData.settings.privacyMediaProxy) { v -> UserStore.shared.updateSettings { it.copy(privacyMediaProxy = v) } }
             }
 
             // Vault, Cloud Sync, License & Security
@@ -2199,6 +2203,38 @@ fun GoonedSettingsModal(
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C)),
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("Selective Data Wipe", fontWeight = FontWeight.Bold) }
+            }
+
+            // Compact Version Badge
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .liquidGlassCapsule(tinted)
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "FapFeed v${BuildConfig.VERSION_NAME}",
+                        color = Theme.textSecondary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (LicenseManager.hasNewerAppVersion(latestAppVersion)) {
+                        Text(
+                            text = "· Update available",
+                            color = Theme.accentBright,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
             }
         }
     }

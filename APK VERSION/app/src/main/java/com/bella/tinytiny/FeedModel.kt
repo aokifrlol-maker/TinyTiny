@@ -15,9 +15,79 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 import kotlin.random.Random
+
+object SourceHealthRouter {
+    private const val REFRESH_INTERVAL_MS = 5 * 60_000L
+    private val status = ConcurrentHashMap<String, Boolean>()
+    @Volatile private var lastRefreshAtMs: Long = 0L
+
+    fun isHealthy(name: String): Boolean = status[name.lowercase()] ?: true
+
+    suspend fun refreshIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshAtMs < REFRESH_INTERVAL_MS) return
+        lastRefreshAtMs = now
+        withContext(Dispatchers.IO) {
+            try {
+                val req = Request.Builder()
+                    .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/health/sources")
+                    .get()
+                    .build()
+                FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext
+                    val raw = resp.body?.string()?.trim() ?: return@withContext
+                    if (raw.startsWith("[")) {
+                        parseSourceArray(JSONArray(raw))
+                    } else if (raw.startsWith("{")) {
+                        val root = JSONObject(raw)
+                        val sourcesArr = root.optJSONArray("sources")
+                        val sourcesObj = root.optJSONObject("sources")
+                        when {
+                            sourcesArr != null -> parseSourceArray(sourcesArr)
+                            sourcesObj != null -> parseSourceObject(sourcesObj)
+                            else -> parseSourceObject(root)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Fail open
+            }
+        }
+    }
+
+    private fun parseSourceArray(arr: JSONArray) {
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val name = item.optString("name", "").trim().lowercase()
+            if (name.isNotEmpty()) {
+                status[name] = item.optBoolean("ok", true)
+            }
+        }
+    }
+
+    private fun parseSourceObject(obj: JSONObject) {
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val v = obj.opt(key)
+            when (v) {
+                is Boolean -> status[key.trim().lowercase()] = v
+                is JSONObject -> {
+                    if (v.has("ok")) {
+                        status[key.trim().lowercase()] = v.optBoolean("ok", true)
+                    }
+                }
+            }
+        }
+    }
+}
 
 // Exact iOS order: HOT, NEW, TOP
 enum class FeedSort(val rawValue: String, val label: String) {
@@ -477,6 +547,7 @@ class FeedModel(
         if (isLoading.value || !canLoadMore) return
         isLoading.value = true
         errorText.value = null
+        scope.launch(Dispatchers.IO) { SourceHealthRouter.refreshIfNeeded() }
         val src = source.value
         val curSort = sort.value
         val gen = loadGen
@@ -865,8 +936,12 @@ class FeedModel(
         val d = UserStore.shared.data.value
         val algo = d.algorithm
 
-        val rDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit) async { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } } else null
-        val rTasteDef: kotlinx.coroutines.Deferred<List<Gif>>? = if (fy.includeReddit) async {
+        val redditHealthy = SourceHealthRouter.isHealthy("reddit")
+        val r34Healthy = SourceHealthRouter.isHealthy("rule34video")
+        val epornerHealthy = SourceHealthRouter.isHealthy("eporner")
+
+        val rDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy) async { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } } else null
+        val rTasteDef: kotlinx.coroutines.Deferred<List<Gif>>? = if (fy.includeReddit && redditHealthy) async {
             val topSub = UserStore.shared.topAlgorithmSubreddits(4).randomOrNull()
             if (topSub != null) {
                 val subKey = "fy_sub:$topSub"
@@ -880,18 +955,18 @@ class FeedModel(
             val tags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
             try { OnlyFansAPI.fetchForYou(mixOfCursor, seedCreatorIds = seeds, tasteTags = tags) } catch (_: Throwable) { null }
         } else null
-        val r34Def: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeRule34) async { try { Rule34API.fetchFeed(null, s.rawValue, mixR34Cursor, d.r34Credentials) } catch (_: Throwable) { null } } else null
+        val r34Def: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeRule34 && r34Healthy) async { try { Rule34API.fetchFeed(null, s.rawValue, mixR34Cursor, d.r34Credentials) } catch (_: Throwable) { null } } else null
         val xDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeX && d.xSession.isConnected && d.xSession.mixIntoForYou) async {
             try { XAPI.forYou(mixXCursor) } catch (_: Throwable) { null }
         } else null
         val igDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeInstagram && d.igSession.isConnected && d.igSession.mixIntoForYou) async {
             try { InstagramAPI.reelsFeed(mixIGCursor) } catch (_: Throwable) { null }
         } else null
-        val personalRedditDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && d.redditSession.isConnected && d.redditSession.mixIntoForYou) async {
+        val personalRedditDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy && d.redditSession.isConnected && d.redditSession.mixIntoForYou) async {
             try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null }
         } else null
         // A4: Wire includeLongVideos in For You
-        val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos) async {
+        val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos && epornerHealthy) async {
             try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null }
         } else null
 

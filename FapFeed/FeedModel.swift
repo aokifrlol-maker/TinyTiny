@@ -1,5 +1,62 @@
 import SwiftUI
 
+/// Auto-healing source health cache backed by `/v1/health/sources`.
+/// Fails open on any error or unknown source name.
+final class SourceHealthRouter: @unchecked Sendable {
+    static let shared = SourceHealthRouter()
+
+    private let lock = NSLock()
+    private var healthMap: [String: Bool] = [:]
+    private var lastFetchedAt: TimeInterval = 0
+
+    func refreshIfNeeded() async {
+        let now = Date().timeIntervalSince1970
+        let shouldFetch: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard now - lastFetchedAt >= 300 else { return false }
+            lastFetchedAt = now
+            return true
+        }()
+        guard shouldFetch,
+              let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/health/sources") else {
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 4
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        var updated: [String: Bool] = [:]
+        if let list = json["sources"] as? [[String: Any]] {
+            for item in list {
+                if let name = item["name"] as? String, let ok = item["ok"] as? Bool {
+                    updated[name.lowercased()] = ok
+                }
+            }
+        } else if let dict = json["sources"] as? [String: Bool] {
+            for (k, v) in dict {
+                updated[k.lowercased()] = v
+            }
+        }
+        guard !updated.isEmpty else { return }
+        lock.lock()
+        for (k, v) in updated {
+            healthMap[k] = v
+        }
+        lock.unlock()
+    }
+
+    func isHealthy(_ name: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return healthMap[name.lowercased()] ?? true
+    }
+}
+
 enum FeedSource: Hashable {
     case forYou
     case following
@@ -581,6 +638,10 @@ final class FeedModel: ObservableObject {
             isSwitching = false
         }
 
+        Task.detached {
+            await SourceHealthRouter.shared.refreshIfNeeded()
+        }
+
         let api = GoonedAPI.shared
         let store = UserStore.shared
         do {
@@ -1088,12 +1149,13 @@ final class FeedModel: ObservableObject {
         let settings = taste.sourceSettings
         let rawWeights = taste.sourceWeights
 
-        let wantReddit = settings.includeReddit
+        let health = SourceHealthRouter.shared
+        let wantReddit = settings.includeReddit && health.isHealthy("reddit")
         let wantOF = settings.includeOnlyFans
         let wantX = settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou
         let wantIG = settings.includeInstagram && store.data.igSession.isConnected && store.data.igSession.mixIntoForYou
-        let wantRule34 = settings.includeRule34
-        let wantLong = settings.includeLongVideos
+        let wantRule34 = settings.includeRule34 && health.isHealthy("rule34video")
+        let wantLong = settings.includeLongVideos && health.isHealthy("eporner")
         let wantPersonalReddit = store.data.redditSession.isConnected && store.data.redditSession.mixIntoForYou
 
         let curX = self.xMixAfterCursor
