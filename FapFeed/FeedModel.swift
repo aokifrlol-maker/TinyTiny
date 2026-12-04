@@ -675,6 +675,17 @@ final class FeedModel: ObservableObject {
                     }
                 }
 
+                if !isProfileOrSavedSource && !source.isList && !batchUnseen.isEmpty {
+                    let blockSoloMale = SmartTasteEngine.shared.hasMaleOrDickSuppression
+                    let allowFemboy = SmartTasteEngine.shared.prefersFemboyOrTrans
+                    batchUnseen = await VPSVisualAI.shared.filterAndScore(
+                        posts: batchUnseen,
+                        blockSoloMale: blockSoloMale,
+                        preferFemale: true,
+                        allowFemboy: allowFemboy
+                    )
+                }
+
                 switch source {
                 case .forYou:
                     // fetchBalancedForYou already ranks per-bucket + diversity re-ranks; preserve balance!

@@ -290,23 +290,41 @@ final class RedditPersonalAPI {
         return nil
     }
 
+    private static func vpsRedditMuxURL(for rawURL: String) -> String? {
+        let lower = rawURL.lowercased()
+        guard lower.contains("v.redd.it/"), lower.contains("dash_"), lower.contains(".mp4") else {
+            return nil
+        }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&=?+#")
+        guard let encoded = rawURL.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+            return nil
+        }
+        return "\(LicenseManager.defaultServerURL)/v1/media/reddit-mux?video=\(encoded)"
+    }
+
     private static func extractMedia(from node: [String: Any]) -> ExtractedMedia? {
-        // 1. Native Reddit Video — ALWAYS prefer HLS (.m3u8) so audio is muxed (fallback_url is video-only!)
+        // 1. Native Reddit Video — prefer HLS (.m3u8), or VPS DASH audio+video mux when HLS is unavailable
         let rv = (node["secure_media"] as? [String: Any])?["reddit_video"] as? [String: Any]
             ?? (node["media"] as? [String: Any])?["reddit_video"] as? [String: Any]
             ?? (node["preview"] as? [String: Any])?["reddit_video_preview"] as? [String: Any]
 
         if let rv {
-            let hls = (rv["hls_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallback = (rv["fallback_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
-            let scrubber = (rv["scrubber_media_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidates = [hls, fallback, scrubber].compactMap { $0 }.filter { !$0.isEmpty }
+            let rawHls = (rv["hls_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+            let hls = (rawHls?.isEmpty == false) ? rawHls : nil
+            let rawFallback = (rv["fallback_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = (rawFallback?.isEmpty == false) ? rawFallback : nil
+            let rawScrubber = (rv["scrubber_media_url"] as? String)?.replacingOccurrences(of: "&amp;", with: "&").trimmingCharacters(in: .whitespacesAndNewlines)
+            let scrubber = (rawScrubber?.isEmpty == false) ? rawScrubber : nil
+            let muxedFallback = fallback.flatMap { vpsRedditMuxURL(for: $0) }
+            let candidates = [hls, muxedFallback, fallback, scrubber].compactMap { $0 }.filter { !$0.isEmpty }
             if let primary = candidates.first {
+                let preferredMuxed = hls ?? muxedFallback ?? fallback ?? primary
                 return ExtractedMedia(
                     isImage: false,
                     primaryURL: primary,
-                    sdURL: hls ?? fallback ?? primary,
-                    hdURL: hls ?? fallback ?? primary,
+                    sdURL: preferredMuxed,
+                    hdURL: preferredMuxed,
                     hlsURL: hls,
                     extraVideos: candidates,
                     galleryItems: [],
@@ -396,7 +414,10 @@ final class RedditPersonalAPI {
         let pathOnly = baseNoQuery.lowercased()
         if lower.hasPrefix("http") {
             if pathOnly.hasSuffix(".mp4") || pathOnly.hasSuffix(".mov") || lower.contains(".mp4?") {
-                return ExtractedMedia(isImage: false, primaryURL: rawURL, sdURL: rawURL, hdURL: rawURL, hlsURL: nil, extraVideos: [rawURL], galleryItems: [], width: nil, height: nil, duration: nil)
+                let muxed = vpsRedditMuxURL(for: rawURL)
+                let preferred = muxed ?? rawURL
+                let extras = [muxed, rawURL].compactMap { $0 }
+                return ExtractedMedia(isImage: false, primaryURL: preferred, sdURL: preferred, hdURL: preferred, hlsURL: nil, extraVideos: extras, galleryItems: [], width: nil, height: nil, duration: nil)
             }
             if pathOnly.hasSuffix(".gifv") {
                 let mp4 = String(baseNoQuery.dropLast(5)) + ".mp4"

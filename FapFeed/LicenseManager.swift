@@ -118,7 +118,7 @@ final class LicenseManager: ObservableObject {
     private static let serverURLDefaultsKey = "tinytiny.license.server.url"
 
     /// Default backend Cloudflare Worker URL (can be updated cleanly after `wrangler deploy` or customized in-app).
-    static let defaultServerURL = "https://tinytiny-license.aokifrlol.workers.dev"
+    nonisolated static let defaultServerURL = "https://tinytiny-license.aokifrlol.workers.dev"
 
     @Published var status: LicenseStatus {
         didSet { saveKeychainCodable(status, account: Self.statusKeychainAccount) }

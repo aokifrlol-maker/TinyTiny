@@ -723,6 +723,25 @@ final class SmartTasteEngine: ObservableObject {
         return false
     }
 
+    /// Whether the user has suppressed solo-male / dick-focused content (used by both local filter and VPS CLIP AI).
+    var hasMaleOrDickSuppression: Bool {
+        suppressedTagSet.contains("gay")
+            || suppressedTagSet.contains("men")
+            || suppressedTagSet.contains("cock")
+            || suppressedTagSet.contains("dick")
+            || (state.tagPenalties["gay"] ?? 0) <= -4.0
+            || (state.tagPenalties["cock"] ?? 0) <= -4.0
+            || hiddenOFGenderSet.contains("man")
+    }
+
+    /// Whether the user has positive affinity for femboy / trans / futanari content.
+    var prefersFemboyOrTrans: Bool {
+        isUserLikedOrPinnedTag("femboy")
+            || isUserLikedOrPinnedTag("trans")
+            || isUserLikedOrPinnedTag("trans_woman")
+            || isUserLikedOrPinnedTag("futanari")
+    }
+
     func isSuppressedInDiscovery(_ post: Gif, categories: [GoonedCategory]) -> Bool {
         if isDisliked(post) { return true }
         // Hard-drop visually disliked clips even if they spam your favorite #tags!
@@ -739,14 +758,7 @@ final class SmartTasteEngine: ObservableObject {
         let hasFemboyOrTransRescue = !tags.isDisjoint(with: Self.femboyOrTransRescueTags)
 
         // Solo-Male / Dick-Focus Guard against spam tags (e.g., dick video spam-tagged #milf)
-        let userSuppressedMaleOrDick = suppressedTagSet.contains("gay")
-            || suppressedTagSet.contains("men")
-            || suppressedTagSet.contains("cock")
-            || suppressedTagSet.contains("dick")
-            || (state.tagPenalties["gay"] ?? 0) <= -4.0
-            || (state.tagPenalties["cock"] ?? 0) <= -4.0
-            || hiddenOFGenderSet.contains("man")
-        if userSuppressedMaleOrDick && isSoloMaleOrDickFocused(post: post, tags: tags) {
+        if hasMaleOrDickSuppression && isSoloMaleOrDickFocused(post: post, tags: tags) {
             return true
         }
 
@@ -1117,6 +1129,7 @@ final class SmartTasteEngine: ObservableObject {
         next.negativeVisualPrints.removeAll()
         state = next
         visualScoreMirror.removeAll()
+        VPSVisualAI.shared.clear()
         Task.detached(priority: .utility) {
             await VisualTasteAnalyzer.shared.reset()
         }
@@ -1124,6 +1137,10 @@ final class SmartTasteEngine: ObservableObject {
 
     func visualScore(for postId: String) -> Double? {
         visualScoreMirror[postId]
+    }
+
+    func vpsVisualScore(for postId: String) -> Double? {
+        VPSVisualAI.shared.score(for: postId)
     }
 
     /// U2: Generates a human-readable breakdown of why a post was ranked for the user.
@@ -1216,6 +1233,10 @@ final class SmartTasteEngine: ObservableObject {
         if let visScore = visualScoreMirror[post.id] {
             adj += visScore
         }
+        // 3B. VPS CLIP Visual AI Score
+        if let vpsScore = vpsVisualScore(for: post.id) {
+            adj += vpsScore
+        }
 
         if let author = post.author?.lowercased(), suppressedCreatorSet.contains(author) {
             adj -= 35.0
@@ -1233,6 +1254,7 @@ final class SmartTasteEngine: ObservableObject {
         saveTask = nil
         sessionContextTags.removeAll()
         visualScoreMirror.removeAll()
+        VPSVisualAI.shared.clear()
         ExtendedTagsCache.shared.clear()
         rebuildSets()
         let url = Self.fileURL
@@ -1530,9 +1552,148 @@ private final class ExtendedTagsCache: @unchecked Sendable {
         storage[id] = tags
     }
 
+    func remove(_ id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeValue(forKey: id)
+    }
+
     func clear() {
         lock.lock()
         defer { lock.unlock() }
         storage.removeAll()
+    }
+}
+
+// MARK: - VPS CLIP Visual AI & Cross-Source Perceptual Deduplication
+
+final class VPSVisualAI: @unchecked Sendable {
+    static let shared = VPSVisualAI()
+
+    private let lock = NSLock()
+    private var seenHashes: [String] = []
+    private var vpsVisualScores: [String: Double] = [:]
+
+    private init() {}
+
+    func score(for postId: String) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return vpsVisualScores[postId]
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        seenHashes.removeAll()
+        vpsVisualScores.removeAll()
+    }
+
+    private func recentSeenHashes() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(seenHashes.suffix(250))
+    }
+
+    private func recordBatchResults(dhashes: [String], scores: [(String, Double)]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for h in dhashes where !h.isEmpty {
+            seenHashes.append(h)
+        }
+        if seenHashes.count > 250 {
+            seenHashes.removeFirst(seenHashes.count - 250)
+        }
+        for (id, s) in scores {
+            vpsVisualScores[id] = s
+        }
+        if vpsVisualScores.count > 2000 {
+            let overflow = vpsVisualScores.count - 1500
+            for k in Array(vpsVisualScores.keys.prefix(overflow)) {
+                vpsVisualScores.removeValue(forKey: k)
+            }
+        }
+    }
+
+    func filterAndScore(
+        posts: [Gif],
+        blockSoloMale: Bool,
+        preferFemale: Bool,
+        allowFemboy: Bool
+    ) async -> [Gif] {
+        var items: [[String: String]] = []
+        items.reserveCapacity(min(24, posts.count))
+        for post in posts {
+            if items.count >= 24 { break }
+            guard let thumb = (post.posterUrl ?? post.thumbnailUrl)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  thumb.hasPrefix("http") else {
+                continue
+            }
+            items.append(["id": post.id, "thumbUrl": thumb])
+        }
+        guard !items.isEmpty,
+              let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/ai/rank") else {
+            return posts
+        }
+
+        let recentHashes = recentSeenHashes()
+        let payload: [String: Any] = [
+            "items": items,
+            "prefs": [
+                "blockSoloMale": blockSoloMale,
+                "preferFemale": preferFemale,
+                "allowFemboy": allowFemboy,
+                "seenHashes": recentHashes
+            ]
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return posts
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 3.2
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = bodyData
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = root["results"] as? [String: Any] else {
+            return posts
+        }
+
+        var newHashes: [String] = []
+        var newScores: [(String, Double)] = []
+        var droppedIDs = Set<String>()
+        var autoTagsByPost: [(String, [String])] = []
+
+        for (postId, rawVal) in results {
+            guard let entry = rawVal as? [String: Any] else { continue }
+            if let dhash = entry["dhash"] as? String, !dhash.isEmpty {
+                newHashes.append(dhash)
+            }
+            if let s = (entry["score"] as? Double) ?? (entry["score"] as? Int).map(Double.init) {
+                newScores.append((postId, s))
+            }
+            if (entry["drop"] as? Bool) == true {
+                droppedIDs.insert(postId)
+            }
+            if let tags = entry["autoTags"] as? [String], !tags.isEmpty {
+                autoTagsByPost.append((postId, tags))
+            }
+        }
+
+        recordBatchResults(dhashes: newHashes, scores: newScores)
+        for (postId, tags) in autoTagsByPost {
+            MediaMetaRegistry.register(postId: postId, tags: tags)
+            ExtendedTagsCache.shared.remove(postId)
+        }
+
+        guard !droppedIDs.isEmpty else { return posts }
+        return posts.filter { !droppedIDs.contains($0.id) }
     }
 }

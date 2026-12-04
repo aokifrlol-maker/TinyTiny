@@ -886,21 +886,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     }
 
     func warmUp() async {
-        guard UserStore.shared.data.xSession.isConnected else { return }
-        if self === Self.shared {
-            await Self.home.warmUp()
-            return
-        }
-        let wv = await ensureWebView()
-        if wv.url == nil || wv.url?.absoluteString == "about:blank" {
-            if activeRouteKey.isEmpty {
-                activeRouteKey = "x_foryou"
-                lastLoadedTab = "For you"
-            }
-            if let url = URL(string: "https://x.com/home") {
-                wv.load(URLRequest(url: url))
-            }
-        }
+        // VPS handles X feeds directly — avoid eagerly spinning up a hidden WKWebView on cold launch.
     }
 
     /// Hydrates the search/profile lane once so the first search can use instant in-app navigation.
@@ -1471,6 +1457,89 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         return filtered.isEmpty ? nil : GoonedFeedResponse(posts: filtered, after: nextCursor)
     }
 
+    /// Fast VPS-accelerated X feed fetch (home, following, bookmarks, search) — zero WebView overhead.
+    func fetchFeedViaVPS(
+        op: String,
+        routeKey: String,
+        query: String? = nil,
+        product: String = "Top",
+        after: String? = nil
+    ) async -> GoonedFeedResponse? {
+        let session = UserStore.shared.data.xSession
+        guard session.isConnected, !isRateLimited else { return nil }
+
+        let rawCursor: String?
+        if let after {
+            if after.hasPrefix("cursor:") {
+                let stripped = String(after.dropFirst(7))
+                rawCursor = stripped.isEmpty ? nil : stripped
+            } else if let captured = routeCursors[routeKey], captured.hasPrefix("cursor:") {
+                let stripped = String(captured.dropFirst(7))
+                rawCursor = stripped.isEmpty ? nil : stripped
+            } else {
+                return nil
+            }
+        } else {
+            seenIdsByRoute[routeKey] = []
+            routeCursors.removeValue(forKey: routeKey)
+            rawCursor = nil
+        }
+
+        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/x") else { return nil }
+        var payload: [String: Any] = [
+            "op": op,
+            "product": product,
+            "authToken": session.authToken,
+            "ct0": session.ct0,
+            "userId": session.userId,
+            "count": 40
+        ]
+        if let query, !query.isEmpty {
+            payload["query"] = query
+        }
+        if let rawCursor, !rawCursor.isEmpty {
+            payload["cursor"] = rawCursor
+        }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = bodyData
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return nil
+        }
+        if http.statusCode == 429 {
+            rateLimitedUntil = Date().addingTimeInterval(45)
+            return nil
+        }
+        guard http.statusCode == 200 else { return nil }
+
+        let parsed = await Task.detached(priority: .userInitiated) {
+            (
+                tweets: XTweetParser.parseTweets(from: data, routeKey: routeKey),
+                cursor: XTweetParser.extractBottomCursor(from: data)
+            )
+        }.value
+
+        let store = UserStore.shared
+        let allowSeen = Self.routeAllowsSeen(routeKey)
+        let fresh = parsed.tweets.filter { post in
+            guard allowSeen || (!store.isSeen(post) && !store.isBlockedByAlgorithm(post)) else { return false }
+            return insertSeen(post.canonicalDedupeKey, route: routeKey)
+        }
+        let nextCursor = parsed.cursor.flatMap { $0.isEmpty ? nil : $0 }
+        if let nextCursor {
+            routeCursors[routeKey] = "cursor:\(nextCursor)"
+        }
+        guard !fresh.isEmpty else { return nil }
+        return GoonedFeedResponse(posts: fresh, after: nextCursor.map { "cursor:\($0)" })
+    }
+
     /// Fast VPS-accelerated X `@user` media fetch (~300ms, zero WebView overhead).
     func fetchUserMediaViaVPS(username: String, routeKey: String, after: String?) async -> GoonedFeedResponse? {
         let session = UserStore.shared.data.xSession
@@ -1515,7 +1584,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         req.httpMethod = "POST"
         req.timeoutInterval = 8
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FapFeed/1.7.5", forHTTPHeaderField: "User-Agent")
+        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = bodyData
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -1641,6 +1710,9 @@ enum XAPI {
             if !XWebEngine.shared.isCurrentlyBusy {
                 let url = URL(string: "https://x.com/home")!
                 async let homeTask: GoonedFeedResponse = {
+                    if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after) {
+                        return vps
+                    }
                     if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after) {
                         return direct
                     }
@@ -1651,7 +1723,7 @@ enum XAPI {
                         isRefresh: after == nil
                     )
                 }()
-                async let tagTask = XWebEngine.shared.searchFast(query: q, sort: "Top", after: tagCursor)
+                async let tagTask = XAPI.search(q, sort: "Top", after: tagCursor)
                 let (h, t) = await (homeTask, tagTask)
                 if let ta = t.after, !ta.isEmpty {
                     tasteSearchCursors[pickKey] = ta
@@ -1674,6 +1746,9 @@ enum XAPI {
             }
         }
 
+        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after) {
+            return vps
+        }
         if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after) {
             return direct
         }
@@ -1687,6 +1762,9 @@ enum XAPI {
     }
 
     static func following(after: String? = nil) async -> GoonedFeedResponse {
+        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "following", routeKey: "x_following", after: after) {
+            return vps
+        }
         if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeLatestTimeline", routeKey: "x_following", count: 40, cursor: after) {
             return direct
         }
@@ -1700,6 +1778,9 @@ enum XAPI {
     }
 
     static func bookmarks(after: String? = nil) async -> GoonedFeedResponse {
+        if let vps = await XWebEngine.shared.fetchFeedViaVPS(op: "bookmarks", routeKey: "x_bookmarks", after: after) {
+            return vps
+        }
         let url = URL(string: "https://x.com/i/bookmarks")!
         return await XWebEngine.shared.fetchFeed(
             routeKey: "x_bookmarks",
@@ -1770,7 +1851,23 @@ enum XAPI {
     }
 
     static func search(_ query: String, sort: String = "Top", after: String? = nil) async -> GoonedFeedResponse {
-        await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
+        let cleaned = query
+            .replacingOccurrences(of: "x:", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseQuery = cleaned.isEmpty ? "nsfw" : cleaned
+        let isLatest = sort.lowercased() == "new" || sort.lowercased() == "latest"
+        let product = isLatest ? "Latest" : "Top"
+        let routeKey = "x_search_\(baseQuery.lowercased())_\(product.lowercased())"
+        if let vps = await XWebEngine.shared.fetchFeedViaVPS(
+            op: "search",
+            routeKey: routeKey,
+            query: "\(baseQuery) filter:videos",
+            product: product,
+            after: after
+        ) {
+            return vps
+        }
+        return await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
     }
 
     static func userMedia(_ username: String, after: String? = nil) async -> GoonedFeedResponse {

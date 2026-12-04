@@ -12,12 +12,18 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonNames
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.math.pow
 import kotlin.math.sqrt
 
@@ -196,6 +202,120 @@ object AndroidVisualTasteAnalyzer {
         // Strong Visual AI weights + hard drop when clearly matching a disliked visual prototype
         if (bestNeg >= 0.90 && bestNeg > bestPos + 0.05) return -48.0
         return (bestPos * 22.0) - (bestNeg * 32.0)
+    }
+}
+
+/**
+ * VPS CLIP Visual AI + Cross-Source Perceptual Hash (dHash) Deduplication client.
+ * Sends up to 24 thumbnails per discovery batch to `/v1/ai/rank` with a strict 3.5s call timeout
+ * so it never stalls feed loading. Fails open (returns posts untouched) on any network/server error.
+ */
+object VPSVisualAI {
+    private val seenHashes = ArrayDeque<String>()
+    private val vpsScores = ConcurrentHashMap<String, Double>()
+    private val aiHttpClient by lazy {
+        FapFeedApplication.sharedHttpClient.newBuilder()
+            .callTimeout(3500L, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    fun scoreFor(postId: String): Double = vpsScores[postId] ?: 0.0
+
+    fun reset() {
+        synchronized(seenHashes) { seenHashes.clear() }
+        vpsScores.clear()
+    }
+
+    suspend fun filterAndScore(
+        posts: List<Gif>,
+        blockSoloMale: Boolean,
+        preferFemale: Boolean,
+        allowFemboy: Boolean
+    ): List<Gif> = withContext(Dispatchers.IO) {
+        if (posts.isEmpty()) return@withContext posts
+        try {
+            val itemsArr = JSONArray()
+            var count = 0
+            for (p in posts) {
+                if (count >= 24) break
+                val thumb = p.thumbURL ?: p.posterURL ?: p.thumbnailUrl ?: p.posterUrl
+                if (!thumb.isNullOrEmpty() && thumb.startsWith("http")) {
+                    itemsArr.put(JSONObject().apply {
+                        put("id", p.id)
+                        put("thumbUrl", thumb)
+                    })
+                    count++
+                }
+            }
+            if (itemsArr.length() == 0) return@withContext posts
+
+            val hashesSnapshot = synchronized(seenHashes) { seenHashes.toList() }
+            val prefsObj = JSONObject().apply {
+                put("blockSoloMale", blockSoloMale)
+                put("preferFemale", preferFemale)
+                put("allowFemboy", allowFemboy)
+                put("seenHashes", JSONArray(hashesSnapshot))
+            }
+            val payload = JSONObject().apply {
+                put("items", itemsArr)
+                put("prefs", prefsObj)
+            }
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/ai/rank")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            aiHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext posts
+                val raw = resp.body?.string() ?: return@withContext posts
+                val root = JSONObject(raw)
+                if (!root.optBoolean("ok", false)) return@withContext posts
+                val results = root.optJSONObject("results") ?: return@withContext posts
+
+                val dropIds = HashSet<String>()
+                val keys = results.keys()
+                while (keys.hasNext()) {
+                    val postId = keys.next()
+                    val entry = results.optJSONObject(postId) ?: continue
+
+                    val dhash = entry.optString("dhash", "").takeIf { it.length == 16 }
+                    if (dhash != null) {
+                        synchronized(seenHashes) {
+                            if (!seenHashes.contains(dhash)) {
+                                seenHashes.addLast(dhash)
+                                while (seenHashes.size > 250) seenHashes.removeFirst()
+                            }
+                        }
+                    }
+
+                    val score = entry.optDouble("score", 0.0)
+                    if (!score.isNaN()) {
+                        if (vpsScores.size >= 1000) vpsScores.clear()
+                        vpsScores[postId] = score
+                    }
+
+                    if (entry.optBoolean("drop", false)) {
+                        dropIds.add(postId)
+                    }
+
+                    val autoTagsArr = entry.optJSONArray("autoTags")
+                    if (autoTagsArr != null && autoTagsArr.length() > 0) {
+                        val tags = ArrayList<String>(autoTagsArr.length())
+                        for (i in 0 until autoTagsArr.length()) {
+                            val t = autoTagsArr.optString(i).trim()
+                            if (t.isNotEmpty()) tags.add(t)
+                        }
+                        if (tags.isNotEmpty()) {
+                            MediaMetaRegistry.register(postId = postId, tags = tags)
+                        }
+                    }
+                }
+
+                if (dropIds.isEmpty()) posts else posts.filterNot { it.id in dropIds }
+            }
+        } catch (_: Throwable) {
+            posts
+        }
     }
 }
 
@@ -743,6 +863,32 @@ class SmartTasteEngine private constructor() {
         return false
     }
 
+    val hasMaleOrDickSuppression: Boolean
+        get() {
+            val s = state.value
+            val blockedSet = UserStore.shared.data.value.algorithm.blockedTags
+                .map { PornTagCatalog.normalize(it) }.toSet()
+            return suppressedTagSet.contains("gay") ||
+                suppressedTagSet.contains("men") ||
+                suppressedTagSet.contains("cock") ||
+                suppressedTagSet.contains("dick") ||
+                "gay" in blockedSet ||
+                "men" in blockedSet ||
+                "cock" in blockedSet ||
+                "dick" in blockedSet ||
+                (s.tagPenalties["gay"] ?: 0.0) <= -4.0 ||
+                (s.tagPenalties["cock"] ?: 0.0) <= -4.0 ||
+                hiddenOFGenderSet.contains("man")
+        }
+
+    val prefersFemboyOrTrans: Boolean
+        get() {
+            val algo = UserStore.shared.data.value.algorithm
+            if (algo.boostedTags.any { PornTagCatalog.normalize(it) in femboyOrTransRescueTags }) return true
+            if (algo.tagWeights.any { (k, v) -> v >= 2.0 && PornTagCatalog.normalize(k) in femboyOrTransRescueTags }) return true
+            return false
+        }
+
     fun isSuppressedInDiscovery(post: Gif, categories: List<GoonedCategory>): Boolean {
         if (isDisliked(post)) return true
         val author = post.author?.trim()?.lowercase()?.replace("@", "")
@@ -756,15 +902,7 @@ class SmartTasteEngine private constructor() {
         if (g != null && hiddenOFGenderSet.contains(g)) {
             if (!((g == "man" || g == "nonbinary") && hasRescue)) return true
         }
-        val s = state.value
-        val maleOrDickSuppressed = suppressedTagSet.contains("gay") ||
-            suppressedTagSet.contains("men") ||
-            suppressedTagSet.contains("cock") ||
-            suppressedTagSet.contains("dick") ||
-            (s.tagPenalties["gay"] ?: 0.0) <= -4.0 ||
-            (s.tagPenalties["cock"] ?: 0.0) <= -4.0 ||
-            hiddenOFGenderSet.contains("man")
-        if (maleOrDickSuppressed && isSoloMaleOrDickFocused(post, tags)) return true
+        if (hasMaleOrDickSuppression && isSoloMaleOrDickFocused(post, tags)) return true
         if (tags.any { t -> suppressedTagSet.contains(t) && !(t in mascMaleOnlyTags && hasRescue) }) return true
         return false
     }
@@ -1071,6 +1209,7 @@ class SmartTasteEngine private constructor() {
         val sw = s.sourceWeights[platform(post).rawValue] ?: 1.0
         score += (sw - 1.0) * 3.5
         score += (visualScoreMirror[post.id] ?: 0.0)
+        score += VPSVisualAI.scoreFor(post.id)
         return score
     }
 

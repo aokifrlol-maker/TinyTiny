@@ -1,0 +1,305 @@
+import crypto from "crypto";
+import sharp from "sharp";
+
+// Phase 6: Server-Side Visual AI (CLIP ViT-B/32 q8 ONNX) + 64-bit Perceptual Hashing (dHash)
+// Zero-log, RAM-only caching in Redis. Lazy-loads ONNX model so server boot stays <1s.
+
+const VISUAL_PROMPTS = [
+  { key: "solo_female", text: "a photo of a woman, female model, girl" },
+  { key: "female_curves", text: "a photo of a curvy woman, lingerie, cleavage, feminine body" },
+  { key: "couple_mf", text: "a photo of a man and a woman together, heterosexual couple" },
+  { key: "solo_male", text: "a photo of a solo shirtless man, muscular male body, masculine man" },
+  { key: "male_genitalia", text: "a close-up photo of male penis, dick, solo male crotch" },
+  { key: "gay_male", text: "a photo of two men together, gay male couple" },
+  { key: "trans_femboy", text: "a photo of a feminine femboy or transgender woman in feminine clothes" },
+  { key: "anime_hentai", text: "an anime illustration, cartoon drawing, 2d hentai art, 3d cgi render" },
+  { key: "real_life", text: "a real life camera photograph of real people" },
+  { key: "pov", text: "a first person point of view camera shot looking down" },
+  { key: "outdoor", text: "an outdoor scene in nature, beach, car, or public street" },
+];
+
+const CACHE_TTL_SEC = 6 * 3600;
+const FETCH_TIMEOUT_MS = 3500;
+const MAX_IMG_BYTES = 2 * 1024 * 1024;
+const MAX_CONCURRENCY = 6;
+
+let clipState = {
+  loading: false,
+  ready: false,
+  failed: false,
+  error: null,
+  classifier: null,
+  RawImage: null,
+};
+
+async function ensureClipLoaded() {
+  if (clipState.ready) return true;
+  if (clipState.failed) return false;
+  if (clipState.loading) return false;
+  clipState.loading = true;
+  try {
+    const mod = await import("@huggingface/transformers");
+    mod.env.cacheDir = "/mnt/tt-ram/hf-cache";
+    mod.env.allowLocalModels = true;
+    clipState.RawImage = mod.RawImage;
+    clipState.classifier = await mod.pipeline("zero-shot-image-classification", "Xenova/clip-vit-base-patch32", {
+      dtype: "q8",
+    });
+    clipState.ready = true;
+    clipState.loading = false;
+    return true;
+  } catch (err) {
+    clipState.failed = true;
+    clipState.loading = false;
+    clipState.error = String(err?.message || err).slice(0, 200);
+    return false;
+  }
+}
+
+export function warmUpAI() {
+  // Fire-and-forget background warmup
+  ensureClipLoaded().catch(() => {});
+}
+
+export function getAIStatus() {
+  return {
+    ready: clipState.ready,
+    loading: clipState.loading,
+    failed: clipState.failed,
+    error: clipState.error,
+  };
+}
+
+export function hammingDistanceHex64(a, b) {
+  if (!a || !b || a.length !== 16 || b.length !== 16) return 64;
+  try {
+    let x = BigInt("0x" + a) ^ BigInt("0x" + b);
+    let dist = 0;
+    while (x > 0n) {
+      x &= x - 1n;
+      dist++;
+    }
+    return dist;
+  } catch {
+    return 64;
+  }
+}
+
+async function computeDHash(buffer) {
+  const { data } = await sharp(buffer)
+    .greyscale()
+    .resize(9, 8, { fit: "fill" })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  let bits = 0n;
+  for (let y = 0; y < 8; y++) {
+    for (let x = 0; x < 8; x++) {
+      const left = data[y * 9 + x];
+      const right = data[y * 9 + x + 1];
+      bits = (bits << 1n) | (left > right ? 1n : 0n);
+    }
+  }
+  return bits.toString(16).padStart(16, "0");
+}
+
+async function fetchImageBuffer(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const r = await fetch(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        Accept: "image/*,*/*;q=0.8",
+      },
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return null;
+    const cl = Number(r.headers.get("content-length") || 0);
+    if (cl > MAX_IMG_BYTES) return null;
+    const ab = await r.arrayBuffer();
+    if (!ab || ab.byteLength < 256 || ab.byteLength > MAX_IMG_BYTES) return null;
+    return Buffer.from(ab);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function analyzeThumbnail(url, redis, isSafePublicUrl) {
+  if (!url || !isSafePublicUrl(url)) return null;
+  const hash = crypto.createHash("sha256").update(url).digest("hex").slice(0, 24);
+  const cacheKey = `ai:v1:${hash}`;
+
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return JSON.parse(cached);
+  } catch {}
+
+  const buf = await fetchImageBuffer(url);
+  if (!buf) return null;
+
+  let dhash = null;
+  let jpeg224 = null;
+  try {
+    dhash = await computeDHash(buf);
+    jpeg224 = await sharp(buf).resize(224, 224, { fit: "cover" }).jpeg({ quality: 80 }).toBuffer();
+  } catch {
+    return null;
+  }
+
+  let scores = {};
+  let autoTags = [];
+  let soloMaleScore = 0;
+  let femaleScore = 0;
+  let animeScore = 0;
+
+  if (clipState.ready && clipState.classifier && clipState.RawImage && jpeg224) {
+    try {
+      const blob = new Blob([jpeg224], { type: "image/jpeg" });
+      const rawImg = await clipState.RawImage.fromBlob(blob);
+      const labels = VISUAL_PROMPTS.map((p) => p.text);
+      const out = await clipState.classifier(rawImg, labels);
+      const byText = new Map(out.map((o) => [o.label, Number(o.score || 0)]));
+      for (const p of VISUAL_PROMPTS) {
+        scores[p.key] = Number((byText.get(p.text) || 0).toFixed(4));
+      }
+      const maleTotal = (scores.solo_male || 0) + (scores.male_genitalia || 0) + (scores.gay_male || 0);
+      const femTotal = (scores.solo_female || 0) + (scores.female_curves || 0) + (scores.couple_mf || 0) * 0.65;
+      soloMaleScore = Number(maleTotal.toFixed(4));
+      femaleScore = Number(femTotal.toFixed(4));
+      animeScore = Number((scores.anime_hentai || 0).toFixed(4));
+
+      if (scores.anime_hentai >= 0.35) autoTags.push("anime");
+      if (scores.solo_female >= 0.22 || scores.female_curves >= 0.22) autoTags.push("female");
+      if (scores.couple_mf >= 0.22) autoTags.push("couple");
+      if (scores.pov >= 0.20) autoTags.push("pov");
+      if (scores.outdoor >= 0.20) autoTags.push("outdoor");
+      if (scores.trans_femboy >= 0.22) autoTags.push("femboy");
+      if (maleTotal >= 0.38 && femTotal < 0.24) autoTags.push("solo_male");
+    } catch {}
+  }
+
+  const result = {
+    dhash,
+    soloMaleScore,
+    femaleScore,
+    animeScore,
+    autoTags,
+    scores,
+    clipUsed: clipState.ready,
+  };
+
+  if (clipState.ready || dhash) {
+    await redis.set(cacheKey, JSON.stringify(result), "EX", CACHE_TTL_SEC).catch(() => {});
+  }
+  return result;
+}
+
+export async function rankBatchWithAI(items, prefs, redis, isSafePublicUrl) {
+  // Kick off lazy load if not started yet
+  if (!clipState.ready && !clipState.loading && !clipState.failed) {
+    warmUpAI();
+  }
+
+  const blockSoloMale = Boolean(prefs?.blockSoloMale);
+  const preferFemale = prefs?.preferFemale !== false;
+  const allowFemboy = Boolean(prefs?.allowFemboy);
+  const seenHashes = Array.isArray(prefs?.seenHashes) ? prefs.seenHashes.filter((h) => typeof h === "string" && h.length === 16) : [];
+  const batchHashes = [...seenHashes];
+
+  const limited = (Array.isArray(items) ? items : []).slice(0, 36);
+  const analysisMap = new Map();
+
+  // Bounded concurrency + soft 2.5s budget so feeds stay snappy
+  const deadline = Date.now() + 2500;
+  let cursor = 0;
+  async function worker() {
+    while (cursor < limited.length && Date.now() < deadline) {
+      const idx = cursor++;
+      const item = limited[idx];
+      if (!item?.id || !item?.thumbUrl) continue;
+      const res = await analyzeThumbnail(item.thumbUrl, redis, isSafePublicUrl);
+      if (res) analysisMap.set(item.id, res);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(MAX_CONCURRENCY, limited.length) }, () => worker()));
+
+  const results = {};
+  const dedupedIds = [];
+
+  for (const item of limited) {
+    if (!item?.id) continue;
+    const info = analysisMap.get(item.id);
+    if (!info) {
+      results[item.id] = { score: 0, drop: false, dhash: null, autoTags: [] };
+      continue;
+    }
+
+    // 1. Cross-source perceptual duplicate detection
+    let isDup = false;
+    if (info.dhash) {
+      for (const prev of batchHashes) {
+        if (hammingDistanceHex64(info.dhash, prev) <= 7) {
+          isDup = true;
+          break;
+        }
+      }
+      if (!isDup) batchHashes.push(info.dhash);
+    }
+
+    if (isDup) {
+      dedupedIds.push(item.id);
+      results[item.id] = {
+        score: -100,
+        drop: true,
+        reason: "visual_duplicate",
+        dhash: info.dhash,
+        autoTags: info.autoTags,
+      };
+      continue;
+    }
+
+    // 2. Visual AI solo-male / dick-focus suppression (beats spam #milf tags!)
+    let score = 0;
+    let drop = false;
+    let reason = null;
+
+    if (info.clipUsed) {
+      const femboyScore = info.scores?.trans_femboy || 0;
+      const isClearlySoloMale =
+        info.soloMaleScore >= 0.42 &&
+        info.femaleScore < 0.24 &&
+        !(allowFemboy && femboyScore >= 0.25);
+
+      if (blockSoloMale && isClearlySoloMale) {
+        drop = true;
+        score = -80;
+        reason = "visual_solo_male";
+      } else {
+        if (preferFemale) {
+          score += info.femaleScore * 24 - info.soloMaleScore * 20;
+        }
+      }
+    }
+
+    results[item.id] = {
+      score: Number(score.toFixed(2)),
+      drop,
+      reason,
+      dhash: info.dhash,
+      autoTags: info.autoTags,
+      soloMaleScore: info.soloMaleScore,
+      femaleScore: info.femaleScore,
+    };
+  }
+
+  return {
+    ok: true,
+    modelReady: clipState.ready,
+    analyzedCount: analysisMap.size,
+    dedupedIds,
+    results,
+  };
+}

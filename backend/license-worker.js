@@ -3955,6 +3955,64 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
+    if (request.method === "POST" && path === "/v1/feed/x") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/x/feed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/feed/ig") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/ig/feed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/media/reddit-mux") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const fwdHeaders = {};
+      const range = request.headers.get("Range");
+      if (range) fwdHeaders["Range"] = range;
+      const upstream = await vpsFetch(env, `/vps/reddit/mux${url.search}`, { headers: fwdHeaders });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/ai/status") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, "/vps/ai/status");
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/ai/rank") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/ai/rank", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
     if (request.method === "GET" && path === "/v1/scrape/rule34video") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);

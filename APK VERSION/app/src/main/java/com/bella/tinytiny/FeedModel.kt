@@ -502,7 +502,7 @@ class FeedModel(
                 }
 
                 // Offload filtering, deduping, and taste ranking off the Main thread so VerticalPager never hitches
-                val (ranked, seenBatch) = withContext(Dispatchers.Default) {
+                val (dedupedBatch, seenBatch) = withContext(Dispatchers.Default) {
                     val playable = resp.posts.filter { post ->
                         post.hasPlayableMedia &&
                             (profileOrSearch || !SmartTasteEngine.shared.isDisliked(post)) &&
@@ -522,23 +522,37 @@ class FeedModel(
                             batch.add(post)
                         }
                     }
-                    val out = when {
+                    batch to seenLocal
+                }
+                val aiFilteredBatch = if (!profileOrSearch && !src.isList && dedupedBatch.isNotEmpty()) {
+                    val taste = SmartTasteEngine.shared
+                    val blockSoloMale = taste.hasMaleOrDickSuppression
+                    VPSVisualAI.filterAndScore(
+                        posts = dedupedBatch,
+                        blockSoloMale = blockSoloMale,
+                        preferFemale = blockSoloMale,
+                        allowFemboy = taste.prefersFemboyOrTrans
+                    )
+                } else {
+                    dedupedBatch
+                }
+                val ranked = withContext(Dispatchers.Default) {
+                    when {
                         src is FeedSource.ForYou -> {
                             // A5: Asynchronously re-rank unviewed queue tail after visual similarity finishes
-                            SmartTasteEngine.shared.precomputeVisualSimilarity(batch) {
+                            SmartTasteEngine.shared.precomputeVisualSimilarity(aiFilteredBatch) {
                                 scope.launch { refreshTailForUpdatedTaste() }
                             }
-                            batch
+                            aiFilteredBatch
                         }
                         src.isDiscoverySource -> {
-                            SmartTasteEngine.shared.precomputeVisualSimilarity(batch) {
+                            SmartTasteEngine.shared.precomputeVisualSimilarity(aiFilteredBatch) {
                                 scope.launch { refreshTailForUpdatedTaste() }
                             }
-                            UserStore.shared.rankWithAlgorithm(batch)
+                            UserStore.shared.rankWithAlgorithm(aiFilteredBatch)
                         }
-                        else -> batch
+                        else -> aiFilteredBatch
                     }
-                    out to seenLocal
                 }
                 if (gen != loadGen || source.value != src) return
                 fallbackSeen.addAll(seenBatch)

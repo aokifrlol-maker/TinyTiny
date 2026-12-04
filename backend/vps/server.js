@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
+import { warmUpAI, getAIStatus, rankBatchWithAI } from "./ai-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1134,7 +1135,16 @@ const X_MEDIA_FEATURES = {
   responsive_web_graphql_exclude_directive_enabled: true,
 };
 
-let xGqlOpsCache = { ts: 0, UserByScreenName: "xc8f1g7BYqr6VTzTbvNlGw", UserMedia: "vW2C3k8L7sR1w7s1vP8v4A" };
+let xGqlOpsCache = {
+  ts: 0,
+  UserByScreenName: "xc8f1g7BYqr6VTzTbvNlGw",
+  UserMedia: "vW2C3k8L7sR1w7s1vP8v4A",
+  HomeTimeline: "uQs_2x8n0L2kP1y6mR9vZw",
+  HomeLatestTimeline: "k9V3mQ1pL8nX4r2bW6cYdA",
+  SearchTimeline: "M1jEez78PEfVfbQLvlWMvQ",
+  Bookmarks: "x-6f8J2mK9pL1nQ4vW7rSA",
+  Likes: "e9R2kM5pN8vL1qW4xY7cTA",
+};
 
 async function resolveXGqlOps(cookieHeader, force = false) {
   if (!force && Date.now() - xGqlOpsCache.ts < 6 * 3600 * 1000 && xGqlOpsCache.ts > 0) {
@@ -1149,10 +1159,10 @@ async function resolveXGqlOps(cookieHeader, force = false) {
     const scripts = [...html.matchAll(/https:\/\/abs\.twimg\.com\/responsive-web\/client-web[^"']*main\.[^"']+\.js/g)].map((m) => m[0]);
     if (scripts[0]) {
       const js = await (await fetch(scripts[0], { headers: { "User-Agent": X_UA } })).text();
-      const ubs = js.match(/queryId:"([^"]+)",operationName:"UserByScreenName"/);
-      const um = js.match(/queryId:"([^"]+)",operationName:"UserMedia"/);
-      if (ubs?.[1]) xGqlOpsCache.UserByScreenName = ubs[1];
-      if (um?.[1]) xGqlOpsCache.UserMedia = um[1];
+      for (const op of ["UserByScreenName", "UserMedia", "HomeTimeline", "HomeLatestTimeline", "SearchTimeline", "Bookmarks", "Likes"]) {
+        const m = js.match(new RegExp(`queryId:"([^"]+)",operationName:"${op}"`));
+        if (m?.[1]) xGqlOpsCache[op] = m[1];
+      }
       xGqlOpsCache.ts = Date.now();
     }
   } catch {}
@@ -1244,9 +1254,236 @@ app.post("/vps/x/user-media", async (req, res) => {
   }
 });
 
+// Phase 4A: RAM-Only Zero-Log Full X GraphQL Offload (Home, Following, Search, Bookmarks, Likes)
+app.post("/vps/x/feed", async (req, res) => {
+  const op = String(req.body?.op || "").toLowerCase().trim();
+  const query = String(req.body?.query || "").trim();
+  const product = String(req.body?.product || "Top").trim();
+  const cursor = String(req.body?.cursor || "").replace(/^cursor:/, "").trim();
+  const authToken = String(req.body?.authToken || "").trim();
+  const ct0 = String(req.body?.ct0 || "").trim();
+  const userId = String(req.body?.userId || "").trim();
+  const count = Math.min(Math.max(Number(req.body?.count) || 40, 10), 60);
+
+  if (!op || !authToken || !ct0) {
+    return res.status(400).json({ ok: false, error: "missing_params" });
+  }
+
+  const opMap = {
+    home: "HomeTimeline",
+    following: "HomeLatestTimeline",
+    search: "SearchTimeline",
+    bookmarks: "Bookmarks",
+    likes: "Likes",
+  };
+  const gqlOp = opMap[op];
+  if (!gqlOp) return res.status(400).json({ ok: false, error: "invalid_op" });
+
+  const cookieHeader = `auth_token=${authToken}; ct0=${ct0}`;
+  const xHeaders = {
+    "User-Agent": X_UA,
+    Authorization: X_BEARER,
+    "x-csrf-token": ct0,
+    "x-twitter-auth-type": "OAuth2Session",
+    "x-twitter-active-user": "yes",
+    "x-twitter-client-language": "en",
+    Cookie: cookieHeader,
+    Referer: op === "search" ? "https://x.com/search" : "https://x.com/home",
+  };
+
+  try {
+    let ops = await resolveXGqlOps(cookieHeader, false);
+    const buildVars = () => {
+      if (op === "search") {
+        const v = { rawQuery: query || "nsfw filter:videos", count, querySource: "typed_query", product: product === "Latest" ? "Latest" : "Top" };
+        if (cursor) v.cursor = cursor;
+        return v;
+      }
+      if (op === "bookmarks") {
+        const v = { count, includePromotedContent: false };
+        if (cursor) v.cursor = cursor;
+        return v;
+      }
+      if (op === "likes") {
+        const v = { userId, count, includePromotedContent: false, withClientEventToken: false, withBirdwatchNotes: false, withVoice: true, withV2Timeline: true };
+        if (cursor) v.cursor = cursor;
+        return v;
+      }
+      const v = { count, includePromotedContent: false, latestControlAvailable: true, requestContext: "launch", withCommunity: true };
+      if (cursor) v.cursor = cursor;
+      return v;
+    };
+
+    const runQuery = async (opId) => {
+      const qs = new URLSearchParams({
+        variables: JSON.stringify(buildVars()),
+        features: JSON.stringify(X_MEDIA_FEATURES),
+      });
+      return fetch(`https://x.com/i/api/graphql/${opId}/${gqlOp}?${qs.toString()}`, { headers: xHeaders });
+    };
+
+    let r = await runQuery(ops[gqlOp]);
+    if (r.status === 404 || r.status === 400) {
+      ops = await resolveXGqlOps(cookieHeader, true);
+      r = await runQuery(ops[gqlOp]);
+    }
+    if (r.status === 429) return res.status(429).json({ ok: false, error: "rate_limited" });
+    if (!r.ok) return res.status(r.status).json({ ok: false, error: `x_${op}_${r.status}` });
+
+    const text = await r.text();
+    res.setHeader("Content-Type", "application/json");
+    res.send(text);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// Phase 4B: RAM-Only Zero-Log Instagram API Offload (Reels, @User Clips, Saved)
+const IG_APP_ID = "936619743392459";
+app.post("/vps/ig/feed", async (req, res) => {
+  const op = String(req.body?.op || "").toLowerCase().trim();
+  const username = String(req.body?.username || "").replace(/^@/, "").trim();
+  const cursor = String(req.body?.cursor || "").trim();
+  const sessionId = String(req.body?.sessionId || "").trim();
+  const csrfToken = String(req.body?.csrfToken || "").trim();
+  const dsUserId = String(req.body?.dsUserId || "").trim();
+
+  if (!op || !sessionId) {
+    return res.status(400).json({ ok: false, error: "missing_params" });
+  }
+
+  const cookieParts = [`sessionid=${sessionId}`];
+  if (csrfToken) cookieParts.push(`csrftoken=${csrfToken}`);
+  if (dsUserId) cookieParts.push(`ds_user_id=${dsUserId}`);
+  const igHeaders = {
+    "User-Agent": X_UA,
+    "X-IG-App-ID": IG_APP_ID,
+    "X-Requested-With": "XMLHttpRequest",
+    Accept: "*/*",
+    Cookie: cookieParts.join("; "),
+    Referer: username ? `https://www.instagram.com/${encodeURIComponent(username)}/reels/` : "https://www.instagram.com/reels/",
+  };
+  if (csrfToken) igHeaders["X-CSRFToken"] = csrfToken;
+
+  try {
+    if (op === "user") {
+      if (!username) return res.status(400).json({ ok: false, error: "missing_username" });
+      const pkKey = `igpk:${username.toLowerCase()}`;
+      let targetPk = await redis.get(pkKey).catch(() => null);
+      if (!targetPk) {
+        const pr = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`, {
+          headers: igHeaders,
+        });
+        if (!pr.ok) return res.status(pr.status).json({ ok: false, error: `ig_profile_${pr.status}` });
+        const pj = await pr.json();
+        targetPk = pj?.data?.user?.id || null;
+        if (!targetPk) return res.status(404).json({ ok: false, error: "ig_user_not_found" });
+        await redis.set(pkKey, String(targetPk), "EX", 1800).catch(() => {});
+      }
+      const form = new URLSearchParams({
+        target_user_id: String(targetPk),
+        page_size: "24",
+        include_feed_video: "true",
+      });
+      if (cursor) form.set("max_id", cursor);
+      const cr = await fetch("https://www.instagram.com/api/v1/clips/user/", {
+        method: "POST",
+        headers: { ...igHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      });
+      if (!cr.ok) return res.status(cr.status).json({ ok: false, error: `ig_clips_${cr.status}` });
+      const text = await cr.text();
+      return res.type("application/json").send(text);
+    }
+
+    if (op === "saved") {
+      const qs = new URLSearchParams({ include_igtv_preview: "false" });
+      if (cursor) qs.set("max_id", cursor);
+      const sr = await fetch(`https://www.instagram.com/api/v1/feed/saved/posts/?${qs.toString()}`, {
+        headers: igHeaders,
+      });
+      if (!sr.ok) return res.status(sr.status).json({ ok: false, error: `ig_saved_${sr.status}` });
+      return res.type("application/json").send(await sr.text());
+    }
+
+    if (op === "reels") {
+      const form = new URLSearchParams({ page_size: "18" });
+      if (cursor) form.set("max_id", cursor);
+      const rr = await fetch("https://www.instagram.com/api/v1/clips/discover/", {
+        method: "POST",
+        headers: { ...igHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      });
+      if (!rr.ok) return res.status(rr.status).json({ ok: false, error: `ig_reels_${rr.status}` });
+      return res.type("application/json").send(await rr.text());
+    }
+
+    return res.status(400).json({ ok: false, error: "invalid_op" });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// Phase 4C: Lossless Reddit DASH Video+Audio Muxer (RAM-only, +faststart)
+app.get("/vps/reddit/mux", async (req, res) => {
+  const videoUrl = String(req.query.video || "").trim();
+  const explicitAudio = String(req.query.audio || "").trim();
+  if (!isSafePublicUrl(videoUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
+  try {
+    const parsed = new URL(videoUrl);
+    if (!parsed.hostname.endsWith("redd.it") && !parsed.hostname.endsWith("redditmedia.com")) {
+      return res.status(400).json({ ok: false, error: "non_reddit_url" });
+    }
+    const hash = crypto.createHash("sha256").update(videoUrl).digest("hex").slice(0, 20);
+    const outMp4 = path.join(RAM_DIR, `rdmux_${hash}.mp4`);
+    if (!fs.existsSync(outMp4)) {
+      const baseDir = videoUrl.slice(0, videoUrl.lastIndexOf("/") + 1);
+      const audioCandidates = explicitAudio
+        ? [explicitAudio]
+        : [`${baseDir}DASH_AUDIO_128.mp4`, `${baseDir}DASH_AUDIO_64.mp4`, `${baseDir}DASH_audio.mp4`];
+      let validAudio = null;
+      for (const cand of audioCandidates) {
+        try {
+          const head = await fetch(cand, { method: "HEAD", headers: { "User-Agent": X_UA } });
+          if (head.ok) {
+            validAudio = cand;
+            break;
+          }
+        } catch {}
+      }
+      const ffArgs = validAudio
+        ? ["-y", "-i", videoUrl, "-i", validAudio, "-c", "copy", "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-movflags", "+faststart", outMp4]
+        : ["-y", "-i", videoUrl, "-c", "copy", "-movflags", "+faststart", outMp4];
+      await execFileAsync("ffmpeg", ffArgs, { timeout: 60_000 });
+      pruneRamCache();
+    }
+    await streamFileWithRange(req, res, outMp4, `${hash}.mp4`, true);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// Phase 6: Server-Side Visual AI (CLIP ViT-B/32 q8 ONNX) + Cross-Source Perceptual Hash Deduplication
+app.get("/vps/ai/status", (_req, res) => {
+  warmUpAI();
+  res.json({ ok: true, ...getAIStatus() });
+});
+
+app.post("/vps/ai/rank", async (req, res) => {
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    const prefs = req.body?.prefs || {};
+    const out = await rankBatchWithAI(items, prefs, redis, isSafePublicUrl);
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});
 await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
 
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);
+  warmUpAI();
 });

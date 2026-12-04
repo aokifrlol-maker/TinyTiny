@@ -347,12 +347,12 @@ final class InstagramWebEngine: NSObject, ObservableObject, WKScriptMessageHandl
         nextMaxIdByRoute[routeKey]
     }
 
-    private func extractMaxId(from data: Data) -> String? {
+    nonisolated static func extractMaxId(from data: Data) -> String? {
         guard let root = try? JSONSerialization.jsonObject(with: data, options: []) else { return nil }
         return findNextCursor(in: root, depth: 0)
     }
 
-    private func findNextCursor(in obj: Any, depth: Int) -> String? {
+    nonisolated private static func findNextCursor(in obj: Any, depth: Int) -> String? {
         if depth > 14 { return nil }
         if let dict = obj as? [String: Any] {
             if let paging = dict["paging_info"] as? [String: Any],
@@ -586,7 +586,7 @@ final class InstagramWebEngine: NSObject, ObservableObject, WKScriptMessageHandl
         let followedIGSnapshot = Set(UserStore.shared.data.followedIGUsers.map { $0.lowercased() })
 
         Task.detached(priority: .userInitiated) { [weak self] in
-            let maxId = self?.extractMaxId(from: data)
+            let maxId = InstagramWebEngine.extractMaxId(from: data)
             let reels = InstagramParser.parseReels(from: data, routeKey: routeAtCapture)
                 .filter {
                     AdultContentClassifier.isEligibleIGReel(
@@ -658,6 +658,95 @@ final class InstagramWebEngine: NSObject, ObservableObject, WKScriptMessageHandl
                 }
             }
         }
+    }
+
+    /// Fast VPS-accelerated Instagram feed fetch (`reels`, `user`, `saved`) — zero WebView overhead.
+    func fetchViaVPS(op: String, username: String? = nil, after: String? = nil) async -> GoonedFeedResponse? {
+        let session = UserStore.shared.data.igSession
+        guard session.isConnected else { return nil }
+
+        let routeKey: String
+        switch op {
+        case "reels":
+            routeKey = "ig_reels"
+        case "saved":
+            routeKey = "ig_saved"
+        case "user":
+            let cleanUser = (username ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            routeKey = "ig_user_\(cleanUser)"
+        default:
+            routeKey = "ig_\(op)"
+        }
+
+        let rawCursor: String?
+        if let after {
+            if after.hasPrefix("cursor:") {
+                let stripped = String(after.dropFirst(7))
+                rawCursor = stripped.isEmpty ? nil : stripped
+            } else if let stored = nextMaxIdByRoute[routeKey], !stored.isEmpty {
+                rawCursor = stored
+            } else {
+                return nil
+            }
+        } else {
+            seenIdsByRoute[routeKey] = []
+            nextMaxIdByRoute[routeKey] = nil
+            rawCursor = nil
+        }
+
+        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/ig") else { return nil }
+        var payload: [String: Any] = [
+            "op": op,
+            "sessionId": session.sessionId,
+            "csrfToken": session.csrfToken,
+            "dsUserId": session.userId
+        ]
+        if let username, !username.isEmpty {
+            payload["username"] = username
+        }
+        if let rawCursor, !rawCursor.isEmpty {
+            payload["cursor"] = rawCursor
+        }
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("FapFeed/1.8.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = bodyData
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200 else {
+            return nil
+        }
+
+        let parsed = await Task.detached(priority: .userInitiated) {
+            let maxId = InstagramWebEngine.extractMaxId(from: data)
+            let reels = InstagramParser.parseReels(from: data, routeKey: routeKey)
+                .filter {
+                    AdultContentClassifier.isEligibleIGReel(
+                        caption: $0.title ?? "",
+                        author: $0.author ?? "",
+                        routeKey: routeKey
+                    )
+                }
+            return (reels: reels, maxId: maxId)
+        }.value
+
+        if let maxId = parsed.maxId, !maxId.isEmpty {
+            nextMaxIdByRoute[routeKey] = maxId
+        }
+        let store = UserStore.shared
+        let allowSeen = Self.routeAllowsSeen(routeKey)
+        let fresh = parsed.reels.filter { post in
+            guard allowSeen || (!store.isSeen(post) && !store.isBlockedByAlgorithm(post)) else { return false }
+            return insertSeen(post.canonicalDedupeKey, route: routeKey)
+        }
+        guard !fresh.isEmpty else { return nil }
+        let nextCursor = parsed.maxId.flatMap { $0.isEmpty ? nil : "cursor:\($0)" }
+        return GoonedFeedResponse(posts: fresh, after: nextCursor)
     }
 
     func fetchFeed(
@@ -1230,6 +1319,9 @@ enum InstagramAPI {
     /// Personal Instagram Reels feed
     @MainActor
     static func reels(after: String?) async -> GoonedFeedResponse {
+        if let vps = await InstagramWebEngine.shared.fetchViaVPS(op: "reels", after: after) {
+            return vps
+        }
         let url = URL(string: "https://www.instagram.com/reels/")!
         let maxId = after != nil ? (InstagramWebEngine.shared.currentMaxId(for: "ig_reels") ?? "") : ""
         let escapedMax = maxId.replacingOccurrences(of: "'", with: "")
@@ -1307,6 +1399,9 @@ enum InstagramAPI {
     /// Personal Instagram Saved / Bookmarked Reels
     @MainActor
     static func saved(after: String?) async -> GoonedFeedResponse {
+        if let vps = await InstagramWebEngine.shared.fetchViaVPS(op: "saved", after: after) {
+            return vps
+        }
         let url = URL(string: "https://www.instagram.com/reels/")!
         let maxId = after != nil ? (InstagramWebEngine.shared.currentMaxId(for: "ig_saved") ?? "") : ""
         if after != nil && maxId.isEmpty {
@@ -1350,6 +1445,9 @@ enum InstagramAPI {
             .replacingOccurrences(of: "ig:", with: "")
             .unicodeScalars.filter { allowedUserChars.contains($0) })
         guard !clean.isEmpty else { return GoonedFeedResponse(posts: [], after: nil) }
+        if let vps = await InstagramWebEngine.shared.fetchViaVPS(op: "user", username: clean, after: after) {
+            return vps
+        }
         let url = URL(string: "https://www.instagram.com/\(clean)/reels/") ?? URL(string: "https://www.instagram.com/reels/")!
         let triggerProfileJS = """
         (async function() {

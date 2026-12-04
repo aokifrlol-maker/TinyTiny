@@ -665,6 +665,47 @@ object InstagramWebEngine {
 }
 
 object InstagramAPI {
+    suspend fun fetchViaVPS(
+        op: String,
+        username: String? = null,
+        after: String? = null
+    ): GoonedFeedResponse? = withContext(Dispatchers.IO) {
+        val ig = UserStore.shared.data.value.igSession
+        if (!ig.isConnected) return@withContext null
+        val cleanUser = username?.trim()?.replace(Regex("(?i)^ig:"), "")?.replace("@", "")?.takeIf { it.isNotEmpty() }
+        val rawCursor = after?.takeIf { !it.startsWith("igpage_") }
+        val routeKey = when (op.lowercase()) {
+            "user" -> "ig_user_${cleanUser?.lowercase().orEmpty()}"
+            "saved" -> "ig_saved"
+            else -> "ig_reels"
+        }
+        try {
+            val payload = JSONObject().apply {
+                put("op", op)
+                if (cleanUser != null) put("username", cleanUser)
+                if (!rawCursor.isNullOrEmpty()) put("cursor", rawCursor)
+                put("sessionId", ig.sessionId)
+                put("csrfToken", ig.csrfToken)
+                put("dsUserId", ig.userId)
+            }
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/ig")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val raw = resp.body?.string() ?: return@withContext null
+                val bypass = routeKey.startsWith("ig_user_") || routeKey == "ig_saved"
+                val posts = InstagramParser.parseReels(raw, routeKey = routeKey)
+                    .filter { bypass || !UserStore.shared.isBlockedByAlgorithm(it) }
+                val nextCursor = InstagramParser.extractNextCursor(raw)
+                if (posts.isNotEmpty()) GoonedFeedResponse(posts = posts, after = nextCursor) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private suspend fun fetchClipsHomeDirect(maxId: String = ""): GoonedFeedResponse? = withContext(Dispatchers.IO) {
         val ig = UserStore.shared.data.value.igSession
         if (!ig.isConnected) return@withContext null
@@ -703,8 +744,10 @@ object InstagramAPI {
     }
 
     suspend fun reelsFeed(after: String? = null): GoonedFeedResponse {
+        // 1. Primary: VPS offload (no hidden WebView needed)
+        fetchViaVPS(op = "reels", after = after)?.let { return it }
         val maxId = after?.takeIf { !it.startsWith("igpage_") } ?: ""
-        // Try fast direct authenticated Clips API first (~300ms), then fall back to WebView scraper
+        // 2. Fallback: fast direct authenticated Clips API (~300ms), then WebView scraper
         fetchClipsHomeDirect(maxId)?.let { return it }
         val qMax = org.json.JSONObject.quote(maxId)
         val trigger = if (maxId.isNotEmpty()) {
@@ -725,6 +768,7 @@ object InstagramAPI {
     }
 
     suspend fun savedFeed(after: String? = null): GoonedFeedResponse {
+        fetchViaVPS(op = "saved", after = after)?.let { return it }
         val uname = UserStore.shared.data.value.igSession.username.trim().removePrefix("@")
         val target = if (uname.isNotEmpty() && uname != "IG Account") "https://www.instagram.com/$uname/saved/" else "https://www.instagram.com/accounts/saved/"
         val maxId = after?.takeIf { !it.startsWith("igpage_") } ?: ""
@@ -737,6 +781,7 @@ object InstagramAPI {
 
     suspend fun userReels(handle: String, after: String? = null): GoonedFeedResponse {
         val clean = handle.trim().replace(Regex("(?i)^ig:"), "").replace("@", "")
+        fetchViaVPS(op = "user", username = clean, after = after)?.let { return it }
         return InstagramWebEngine.fetchRoute("ig_user_${clean.lowercase()}", "https://www.instagram.com/$clean/reels/", after)
     }
 }

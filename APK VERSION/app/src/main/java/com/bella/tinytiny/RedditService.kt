@@ -331,8 +331,17 @@ object RedditPersonalAPI {
         return node.optString("thumbnail").replace("&amp;", "&").takeIf { it.startsWith("http") }
     }
 
+    private fun redditDashMuxUrl(url: String?): String? {
+        if (url.isNullOrEmpty()) return null
+        val lower = url.lowercase()
+        if (lower.contains("v.redd.it/") && lower.contains("/dash_") && lower.contains(".mp4")) {
+            return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/reddit-mux?video=${URLEncoder.encode(url, "UTF-8")}"
+        }
+        return null
+    }
+
     private fun extractMedia(node: JSONObject): ExtractedMedia? {
-        // 1. Native Reddit Video — ALWAYS prefer HLS (.m3u8) so audio is muxed (fallback_url is video-only!)
+        // 1. Native Reddit Video — prefer HLS (.m3u8) or VPS DASH audio+video mux (raw fallback_url is video-only!)
         val rv = node.optJSONObject("secure_media")?.optJSONObject("reddit_video")
             ?: node.optJSONObject("media")?.optJSONObject("reddit_video")
             ?: node.optJSONObject("preview")?.optJSONObject("reddit_video_preview")
@@ -341,13 +350,15 @@ object RedditPersonalAPI {
             val hls = rv.optString("hls_url").replace("&amp;", "&").trim().takeIf { it.startsWith("http") }
             val fallback = rv.optString("fallback_url").replace("&amp;", "&").trim().takeIf { it.startsWith("http") }
             val scrubber = rv.optString("scrubber_media_url").replace("&amp;", "&").trim().takeIf { it.startsWith("http") }
-            val candidates = listOfNotNull(hls, fallback, scrubber).distinct()
+            val dashMux = redditDashMuxUrl(fallback)
+            val candidates = listOfNotNull(hls, dashMux, fallback, scrubber).distinct()
             if (candidates.isNotEmpty()) {
+                val primary = hls ?: dashMux ?: fallback ?: candidates.first()
                 return ExtractedMedia(
                     isImage = false,
-                    primaryUrl = candidates.first(),
-                    sdUrl = hls ?: fallback ?: candidates.first(),
-                    hdUrl = hls ?: fallback ?: candidates.first(),
+                    primaryUrl = primary,
+                    sdUrl = primary,
+                    hdUrl = primary,
                     hlsUrl = hls,
                     extraVideos = candidates,
                     galleryItems = emptyList(),
@@ -439,7 +450,10 @@ object RedditPersonalAPI {
         val pathOnly = baseNoQuery.lowercase()
         if (lower.startsWith("http")) {
             if (pathOnly.endsWith(".mp4") || pathOnly.endsWith(".mov") || lower.contains(".mp4?")) {
-                return ExtractedMedia(false, rawUrl, rawUrl, rawUrl, null, listOf(rawUrl), emptyList(), null, null, null)
+                val dashMux = redditDashMuxUrl(rawUrl)
+                val primary = dashMux ?: rawUrl
+                val extras = listOfNotNull(dashMux, rawUrl).distinct()
+                return ExtractedMedia(false, primary, primary, primary, null, extras, emptyList(), null, null, null)
             }
             if (pathOnly.endsWith(".gifv")) {
                 val mp4 = baseNoQuery.dropLast(5) + ".mp4"

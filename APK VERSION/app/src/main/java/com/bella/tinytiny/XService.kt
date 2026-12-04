@@ -795,6 +795,63 @@ class XWebLane(private val laneName: String) {
         }
     }
 
+    suspend fun fetchFeedViaVPS(
+        op: String,
+        routeKey: String,
+        query: String? = null,
+        product: String = "Top",
+        after: String? = null
+    ): GoonedFeedResponse? = withContext(Dispatchers.IO) {
+        val x = UserStore.shared.data.value.xSession
+        if (!x.isConnected || XWebEngine.isRateLimitedNow) return@withContext null
+
+        if (after == null) {
+            seenIdsByRoute.remove(routeKey)
+            routeCursors.remove(routeKey)
+        }
+        val rawCursor = after?.takeIf { !it.startsWith("xpage_") } ?: if (after != null) routeCursors[routeKey] else null
+
+        try {
+            val payload = JSONObject().apply {
+                put("op", op)
+                if (!query.isNullOrEmpty()) put("query", query)
+                put("product", product)
+                put("cursor", rawCursor ?: JSONObject.NULL)
+                put("authToken", x.authToken)
+                put("ct0", x.ct0)
+                put("userId", x.userId)
+                put("count", 40)
+            }
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/x")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429) {
+                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    return@withContext null
+                }
+                if (resp.code != 200) return@withContext null
+                val body = resp.body?.string() ?: return@withContext null
+                if (body.contains("\"code\":88")) {
+                    rateLimitedUntilMs = System.currentTimeMillis() + 45_000L
+                    return@withContext null
+                }
+                val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
+                val nextCursor = XTweetParser.extractBottomCursor(body)
+                if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
+                val seenSet = seenIdsByRoute.getOrPut(routeKey) { ConcurrentHashMap.newKeySet() }
+                val bypass = bypassAlgorithmFilter(routeKey)
+                val fresh = tweets.filter {
+                    (bypass || !UserStore.shared.isBlockedByAlgorithm(it)) && seenSet.add(it.canonicalDedupeKey)
+                }
+                if (fresh.isNotEmpty()) GoonedFeedResponse(posts = fresh, after = nextCursor) else null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     suspend fun fetchUserMediaViaVPS(username: String, routeKey: String, after: String? = null): GoonedFeedResponse? = withContext(Dispatchers.IO) {
         val x = UserStore.shared.data.value.xSession
         if (!x.isConnected || XWebEngine.isRateLimitedNow) return@withContext null
@@ -1029,7 +1086,7 @@ object XWebEngine {
     }
 
     suspend fun warmUp() {
-        home.warmUp("https://x.com/home")
+        // No-op: VPS handles X feeds directly; avoid eagerly spawning hidden Chromium WebViews.
     }
 
     suspend fun followUser(screenName: String, follow: Boolean): Boolean = shared.followUser(screenName, follow)
@@ -1043,7 +1100,10 @@ object XAPI {
     suspend fun forYou(after: String? = null): GoonedFeedResponse = coroutineScope {
         val algo = UserStore.shared.data.value.algorithm
         val tasteTags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
-        val homeDef = async { XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline") }
+        val homeDef = async {
+            XWebEngine.home.fetchFeedViaVPS(op = "home", routeKey = "x_foryou", after = after)
+                ?: XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline")
+        }
         val tasteDef = async {
             if (tasteTags.isNotEmpty()) {
                 val idx = forYouTasteIndex++
@@ -1066,11 +1126,15 @@ object XAPI {
         GoonedFeedResponse(posts = merged, after = homeResp.after)
     }
 
-    suspend fun following(after: String? = null): GoonedFeedResponse =
-        XWebEngine.home.fetchRoute("x_following", "https://x.com/home", after, directOpName = "HomeLatestTimeline")
+    suspend fun following(after: String? = null): GoonedFeedResponse {
+        XWebEngine.home.fetchFeedViaVPS(op = "following", routeKey = "x_following", after = after)?.let { return it }
+        return XWebEngine.home.fetchRoute("x_following", "https://x.com/home", after, directOpName = "HomeLatestTimeline")
+    }
 
-    suspend fun bookmarks(after: String? = null): GoonedFeedResponse =
-        XWebEngine.shared.fetchRoute("x_bookmarks", "https://x.com/i/bookmarks", after, directOpName = "Bookmarks")
+    suspend fun bookmarks(after: String? = null): GoonedFeedResponse {
+        XWebEngine.shared.fetchFeedViaVPS(op = "bookmarks", routeKey = "x_bookmarks", after = after)?.let { return it }
+        return XWebEngine.shared.fetchRoute("x_bookmarks", "https://x.com/i/bookmarks", after, directOpName = "Bookmarks")
+    }
 
     suspend fun likes(after: String? = null): GoonedFeedResponse {
         val sn = UserStore.shared.data.value.xSession.screenName.removePrefix("@").trim()
@@ -1121,10 +1185,19 @@ object XAPI {
     suspend fun search(query: String, sort: String = "hot", after: String? = null): GoonedFeedResponse {
         val clean = query.trim().replace(Regex("(?i)^x:"), "").trim()
         if (clean.isEmpty()) return GoonedFeedResponse()
-        val fParam = if (sort == "new") "live" else "top"
+        val isLatest = sort.equals("new", ignoreCase = true) || sort.equals("latest", ignoreCase = true)
+        val fParam = if (isLatest) "live" else "top"
+        val product = if (isLatest) "Latest" else "Top"
         val qWithFilter = if (clean.contains("filter:")) clean else "$clean filter:videos"
-        val enc = URLEncoder.encode(qWithFilter, "UTF-8")
         val key = "x_search_${clean.lowercase()}_$fParam"
+        XWebEngine.shared.fetchFeedViaVPS(
+            op = "search",
+            routeKey = key,
+            query = qWithFilter,
+            product = product,
+            after = after
+        )?.let { return it }
+        val enc = URLEncoder.encode(qWithFilter, "UTF-8")
         val primary = XWebEngine.shared.fetchRoute(key, "https://x.com/search?q=$enc&src=typed_query&f=$fParam", after, directOpName = "SearchTimeline")
         if (primary.posts.isNotEmpty() || after != null) return primary
         // Broad fallback without filter:videos if empty
