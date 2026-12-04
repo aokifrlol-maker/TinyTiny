@@ -131,6 +131,10 @@ sealed class FeedSource {
     data class OFSearch(val query: String) : FeedSource()
     data class LongVideos(val site: LongVideoSite) : FeedSource()
     data class LongSearch(val site: LongVideoSite, val query: String) : FeedSource()
+    data class PixivSub(val subTab: PixivSubTab) : FeedSource()
+    data class PixivSearch(val query: String) : FeedSource()
+    data class PixivUser(val userId: String, val displayName: String? = null) : FeedSource()
+    data class FanboxCreator(val creatorId: String, val displayName: String? = null) : FeedSource()
     data class MultiSearch(val query: String) : FeedSource()
     data class CustomList(val title: String) : FeedSource()
 
@@ -141,18 +145,20 @@ sealed class FeedSource {
     val isRule34Feed: Boolean get() = this is Rule34
     val isOFFeed: Boolean get() = this is OFForYou || this is OFTrending || this is OFLatest || this is OFDMs || this is OFCreator || this is OFSearch
     val isLongVideoFeed: Boolean get() = this is LongVideos || this is LongSearch
+    val isPixivFeed: Boolean get() = this is PixivSub || this is PixivSearch || this is PixivUser || this is FanboxCreator
 
     // R5: Don't treat specific non-empty Rule34 tag searches or Saved Tags as infinite sources
     val isInfiniteSource: Boolean
         get() = this is ForYou || this is RedditHome ||
             (this is Rule34 && tag.trim().isEmpty() && subTab != Rule34SubTab.SAVED) ||
             this is LongVideos || this is OFForYou ||
-            this is OFTrending || this is OFLatest || this is OFDMs || this is XForYou || this is IGReels
+            this is OFTrending || this is OFLatest || this is OFDMs || this is XForYou || this is IGReels ||
+            (this is PixivSub && subTab != PixivSubTab.BOOKMARKS)
 
     val isDiscoverySource: Boolean
         get() = when (this) {
             is ForYou, is RedditHome, is XForYou, is IGReels, is Category, is Rule34, is OFForYou,
-            is OFTrending, is OFLatest, is OFDMs, is LongVideos -> true
+            is OFTrending, is OFLatest, is OFDMs, is LongVideos, is PixivSub -> true
             else -> false
         }
 
@@ -205,6 +211,10 @@ sealed class FeedSource {
             is OFSearch -> "OF: $query"
             is LongVideos -> if (site == LongVideoSite.ALL) "Long Videos" else site.displayTitle
             is LongSearch -> if (site == LongVideoSite.ALL) "Long: $query" else "${site.displayTitle}: $query"
+            is PixivSub -> if (subTab == PixivSubTab.FANBOX) "Pixiv FANBOX" else "Pixiv · ${subTab.label}"
+            is PixivSearch -> "Pixiv: $query"
+            is PixivUser -> displayName?.takeIf { it.isNotBlank() }?.let { "Pixiv · $it" } ?: "Pixiv #$userId"
+            is FanboxCreator -> displayName?.takeIf { it.isNotBlank() }?.let { "FANBOX · $it" } ?: "FANBOX @$creatorId"
             is MultiSearch -> "Search: $query"
             is CustomList -> title
         }
@@ -241,6 +251,10 @@ sealed class FeedSource {
             is OFSearch -> "ofsearch" to query
             is LongVideos -> "longvideos" to site.rawValue
             is LongSearch -> "longsearch" to "${site.rawValue}:$query"
+            is PixivSub -> "pixiv" to subTab.key
+            is PixivSearch -> "pixivsearch" to query
+            is PixivUser -> "pixivuser" to userId
+            is FanboxCreator -> "fanboxcreator" to creatorId
             is MultiSearch -> "multisearch" to query
             is CustomList -> "list" to title
         }
@@ -273,6 +287,8 @@ class FeedModel(
     private var mixXCursor: String? = null
     private var mixIGCursor: String? = null
     private var mixLongCursor: String? = null
+    private var mixPixivCursor: String? = null
+    private var mixFanboxCursor: String? = null
     private val _canLoadMore = MutableStateFlow(initialSource !is FeedSource.CustomList)
     val canLoadMoreFlow: StateFlow<Boolean> = _canLoadMore.asStateFlow()
 
@@ -297,6 +313,7 @@ class FeedModel(
     val canLoadMore: Boolean get() = source.value !is FeedSource.CustomList && hasMore
 
     private fun isAllowedByForYouSources(post: Gif, fy: ForYouSourceSettings): Boolean = when {
+        post.isPixivPost -> UserStore.shared.data.value.pixivSession.let { it.isConnected && it.mixIntoForYou }
         post.isRule34Post -> fy.includeRule34
         post.isOnlyFansPost -> fy.includeOnlyFans
         post.isXPost -> fy.includeX
@@ -360,7 +377,9 @@ class FeedModel(
         is FeedSource.XUser, is FeedSource.XSearch, is FeedSource.XBookmarks, is FeedSource.XLikes,
         is FeedSource.IGUser, is FeedSource.IGSaved, is FeedSource.RedditSaved, is FeedSource.RedditUpvoted,
         is FeedSource.OFCreator, is FeedSource.OFSearch,
+        is FeedSource.PixivSearch, is FeedSource.PixivUser, is FeedSource.FanboxCreator,
         is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch -> true
+        is FeedSource.PixivSub -> src.subTab == PixivSubTab.BOOKMARKS
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
     }
@@ -393,6 +412,8 @@ class FeedModel(
         mixIGCursor = null
         mixLongCursor = null
         mixPersonalRedditCursor = null
+        mixPixivCursor = null
+        mixFanboxCursor = null
         tasteCursors.clear()
         errorText.value = null
         if (initialItems.isNotEmpty()) {
@@ -532,6 +553,8 @@ class FeedModel(
         mixIGCursor = null
         mixLongCursor = null
         mixPersonalRedditCursor = null
+        mixPixivCursor = null
+        mixFanboxCursor = null
         tasteCursors.clear()
         errorText.value = null
         items.value = emptyList()
@@ -683,6 +706,7 @@ class FeedModel(
                     src.isXFeed && XWebEngine.isRateLimitedNow -> "𝕏 temporarily rate-limited. Wait ~45 seconds and tap Retry."
                     src.isIGFeed && !UserStore.shared.data.value.igSession.isConnected -> "Connect your personal Instagram account to load IG Reels."
                     src.isRedditPersonalFeed && !UserStore.shared.data.value.redditSession.isConnected -> "Connect your personal Reddit account to load your Reddit feeds."
+                    src.isPixivFeed && !UserStore.shared.data.value.pixivSession.isConnected -> "Connect your Pixiv account to unlock R-18 feeds, Following, Bookmarks & FANBOX."
                     src is FeedSource.Following -> "Follow creators, subreddits, or connect 𝕏/IG to build your Following feed."
                     else -> {
                         LicenseManager.reportError(src.displayTitle, "Empty feed load")
@@ -760,6 +784,10 @@ class FeedModel(
         is FeedSource.OFSearch -> OnlyFansAPI.searchPosts(src.query, cursor)
         is FeedSource.LongVideos -> LongVideoAPI.fetchFeed(src.site, s.rawValue, null, cursor)
         is FeedSource.LongSearch -> LongVideoAPI.fetchFeed(src.site, s.rawValue, src.query, cursor)
+        is FeedSource.PixivSub -> PixivAPI.fetchSubTab(src.subTab, after = cursor)
+        is FeedSource.PixivSearch -> PixivAPI.search(src.query, after = cursor)
+        is FeedSource.PixivUser -> PixivAPI.userWorks(src.userId, after = cursor)
+        is FeedSource.FanboxCreator -> PixivAPI.fanboxCreator(src.creatorId, after = cursor)
         is FeedSource.MultiSearch -> fetchMultiSearch(src.query, s, cursor)
         is FeedSource.CustomList -> GoonedFeedResponse()
     }
@@ -901,6 +929,9 @@ class FeedModel(
         val longDef = async {
             withTimeoutOrNull(3500L) { try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, query, "$pageNum").posts } catch (_: Throwable) { emptyList() } } ?: emptyList()
         }
+        val pixivDef: kotlinx.coroutines.Deferred<List<Gif>>? = if (d.pixivSession.isConnected) async {
+            withTimeoutOrNull(3500L) { try { PixivAPI.search(query, "$pageNum").posts } catch (_: Throwable) { emptyList() } } ?: emptyList()
+        } else null
 
         val qLower = query.trim().lowercase()
         val tokens = qLower.split(Regex("\\s+")).filter { it.length >= 2 }
@@ -920,7 +951,8 @@ class FeedModel(
             rankBucket(ofDef.await()),
             rankBucket(r34Def.await()),
             rankBucket(redditDef.await()),
-            rankBucket(longDef.await())
+            rankBucket(longDef.await()),
+            rankBucket(pixivDef?.await() ?: emptyList())
         ).filter { it.isNotEmpty() }
 
         val mixed = mutableListOf<Gif>()
@@ -971,6 +1003,12 @@ class FeedModel(
         val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos && epornerHealthy) async {
             try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null }
         } else null
+        val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
+            try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null }
+        } else null
+        val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
+            try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null }
+        } else null
 
         val rResp = rDef?.await()
         val rTaste = rTasteDef?.await() ?: emptyList()
@@ -980,6 +1018,8 @@ class FeedModel(
         val igResp = igDef?.await()
         val prResp = personalRedditDef?.await()
         val longResp = longDef?.await()
+        val pixivResp = pixivDef?.await()
+        val fanboxResp = fanboxDef?.await()
 
         ofResp?.after?.let { mixOfCursor = it }
         r34Resp?.after?.let { mixR34Cursor = it }
@@ -987,6 +1027,8 @@ class FeedModel(
         igResp?.after?.let { mixIGCursor = it }
         prResp?.after?.let { mixPersonalRedditCursor = it }
         longResp?.after?.let { mixLongCursor = it }
+        pixivResp?.after?.let { mixPixivCursor = it }
+        fanboxResp?.after?.let { mixFanboxCursor = it }
 
         fun prepBucket(list: List<Gif>?): MutableList<Gif> =
             UserStore.shared.rankWithAlgorithm((list ?: emptyList()).filter { !UserStore.shared.isBlockedByAlgorithm(it) }).toMutableList()
@@ -998,6 +1040,7 @@ class FeedModel(
         val igBucket = prepBucket(igResp?.posts)
         val prBucket = prepBucket(prResp?.posts)
         val longBucket = prepBucket(longResp?.posts)
+        val pixivBucket = prepBucket(((pixivResp?.posts ?: emptyList()) + (fanboxResp?.posts ?: emptyList())).distinctBy { it.id })
 
         data class DRRBucket(val key: String, val queue: MutableList<Gif>, val weight: Double, var credit: Double = 0.0)
         val sw = tasteState.sourceWeights
@@ -1008,6 +1051,7 @@ class FeedModel(
             DRRBucket("instagram", igBucket, maxOf(0.15, sw["instagram"] ?: 0.65)),
             DRRBucket("rule34", r34Bucket, maxOf(0.20, sw["rule34"] ?: 0.90)),
             DRRBucket("long", longBucket, maxOf(0.20, sw["long"] ?: 0.95)),
+            DRRBucket("pixiv", pixivBucket, maxOf(0.20, sw["pixiv"] ?: 0.85)),
             DRRBucket("reddit_personal", prBucket, 0.55)
         ).filter { it.queue.isNotEmpty() }
 

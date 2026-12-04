@@ -18,6 +18,7 @@ struct GoonedBrowseOverlay: View {
         case of = "OnlyFans"
         case reddit = "Reddit"
         case rule34 = "Rule34"
+        case pixiv = "Pixiv"
         case x = "𝕏"
         case ig = "IG"
         case erome = "Erome"
@@ -78,7 +79,7 @@ struct GoonedBrowseOverlay: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.55))
 
-                        TextField("Search OF, Reddit, 𝕏, IG, R34, Erome...", text: $query)
+                        TextField("Search OF, Reddit, 𝕏, IG, R34, Pixiv, Erome...", text: $query)
                             .font(.system(size: 16))
                             .foregroundStyle(.white)
                             .autocorrectionDisabled()
@@ -224,6 +225,7 @@ struct GoonedBrowseOverlay: View {
                     browsePill(icon: "camera.fill", label: "IG Reels") { onSelectFeed(.igReels) }
                     browsePill(icon: "star.fill", label: "OnlyFans") { onSelectFeed(.ofForYou) }
                     browsePill(icon: "34.circle.fill", label: "Rule34") { onSelectFeed(.rule34("")) }
+                    browsePill(icon: "paintbrush.fill", label: "Pixiv") { onSelectFeed(.pixivSub(.forYou, "")) }
                     browsePill(icon: "play.rectangle.fill", label: "Erome") { onSelectFeed(.longVideos(.erome)) }
                     browsePill(icon: "film.stack", label: "Long Videos") { onSelectFeed(.longVideos(.all)) }
                     browsePill(icon: "lock.doc.fill", label: "Share Drop") { showReceiveDrop = true }
@@ -251,6 +253,11 @@ struct GoonedBrowseOverlay: View {
                     case "igsaved": onSelectFeed(.igSaved)
                     case "iguser": onSelectFeed(.igUser(recent.name))
                     case "rule34": onSelectFeed(.rule34(recent.name == "all" ? "" : recent.name))
+                    case "pixivsearch": onSelectFeed(.pixivSearch(recent.name))
+                    case let k where k.hasPrefix("pixiv_"):
+                        let rawSub = String(k.dropFirst("pixiv_".count))
+                        let sub = PixivSubChannel(rawValue: rawSub) ?? .forYou
+                        onSelectFeed(.pixivSub(sub, recent.name == sub.rawValue ? "" : recent.name))
                     case "offoryou": onSelectFeed(.ofForYou)
                     case "oftrending": onSelectFeed(.ofTrending)
                     case "oflatest": onSelectFeed(.ofLatest)
@@ -568,6 +575,8 @@ struct GoonedBrowseOverlay: View {
             }
         case .rule34:
             onSelectFeed(.rule34(Rule34API.parseTags(clean).joined(separator: " ")))
+        case .pixiv:
+            onSelectFeed(.pixivSearch(clean))
         case .x:
             if clean.hasPrefix("@") {
                 onSelectFeed(.xUser(clean.replacingOccurrences(of: "@", with: "")))
@@ -592,6 +601,9 @@ struct GoonedBrowseOverlay: View {
                 }
             } else if clean.lowercased().hasPrefix("r34:") || clean.lowercased().hasPrefix("#") {
                 onSelectFeed(.rule34(Rule34API.parseTags(clean).joined(separator: " ")))
+            } else if clean.lowercased().hasPrefix("pixiv:") {
+                let q = clean.replacingOccurrences(of: "pixiv:", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
+                onSelectFeed(.pixivSearch(q))
             } else if clean.lowercased().hasPrefix("ig:") {
                 onSelectFeed(.igUser(clean.replacingOccurrences(of: "ig:", with: "", options: .caseInsensitive)))
             } else if clean.hasPrefix("@") {
@@ -622,6 +634,7 @@ struct GoonedBrowseOverlay: View {
         let showReddit = (searchScope == .all || searchScope == .reddit)
         let showOF = (searchScope == .all || searchScope == .of)
         let showR34 = (searchScope == .all || searchScope == .rule34)
+        let showPixiv = (searchScope == .all || searchScope == .pixiv)
         let showX = (searchScope == .all || searchScope == .x)
         let showIG = (searchScope == .all || searchScope == .ig)
         let showErome = (searchScope == .all || searchScope == .erome)
@@ -750,6 +763,32 @@ struct GoonedBrowseOverlay: View {
                                     .font(.system(size: 15, weight: .bold))
                                     .lineLimit(1)
                                 Text(parsedR34Tags.count > 1 ? "Combined multi-tag search" : "Videos, GIFs & artwork")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.65))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.bold())
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        .padding(13)
+                        .liquidGlassCard(cornerRadius: 18)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+                }
+
+                if showPixiv && !clean.isEmpty {
+                    Button {
+                        store.recordSearchSignal(clean)
+                        onSelectFeed(.pixivSearch(clean))
+                    } label: {
+                        HStack(spacing: 12) {
+                            BrandLogoPixiv(active: true, connected: store.data.pixivSession.isConnected)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Search \"\(clean)\" on Pixiv")
+                                    .font(.system(size: 15, weight: .bold))
+                                    .lineLimit(1)
+                                Text(store.data.pixivSession.isConnected ? "R-18 illustrations, Ugoira & EN→JP tag translation" : "Illustrations & EN→JP tag translation")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.65))
                             }
@@ -2188,6 +2227,7 @@ struct GoonedSettingsModal: View {
     var onConnectX: () -> Void
     var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
+    var onConnectPixiv: () -> Void = {}
     var onSetupR34Key: () -> Void
     @EnvironmentObject var store: UserStore
     @EnvironmentObject var app: AppState
@@ -2324,7 +2364,7 @@ struct GoonedSettingsModal: View {
                             .accounts,
                             icon: "person.crop.circle.badge.checkmark",
                             title: "Connected Accounts",
-                            summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.igSession.isConnected ? "IG On" : "IG Off") · R34"
+                            summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.igSession.isConnected ? "IG On" : "IG Off") · \(store.data.pixivSession.isConnected ? "Pixiv On" : "Pixiv Off")"
                         ) {
                             // X.com
                             HStack(spacing: 12) {
@@ -2465,6 +2505,63 @@ struct GoonedSettingsModal: View {
                                     }
                                     Spacer()
                                     Toggle("", isOn: $store.data.redditSession.mixIntoForYou)
+                                        .labelsHidden()
+                                        .tint(Theme.accent)
+                                }
+                            }
+
+                            Divider().overlay(Color.white.opacity(0.14))
+
+                            // Pixiv & Pixiv FANBOX
+                            HStack(spacing: 12) {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color(red: 0.0, green: 0.588, blue: 0.98))
+                                        .frame(width: 38, height: 38)
+                                    Text("P").font(.system(size: 17, weight: .black, design: .rounded)).foregroundStyle(.white)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Pixiv & FANBOX")
+                                        .font(.system(size: 15, weight: .bold))
+                                    let px = store.data.pixivSession
+                                    let pxStatus: String = {
+                                        if px.isConnected {
+                                            if !px.phpSessId.isEmpty && !px.fanboxSessId.isEmpty {
+                                                return "Pixiv R-18 & FANBOX connected"
+                                            } else if !px.phpSessId.isEmpty {
+                                                return "Pixiv R-18 connected"
+                                            } else {
+                                                return "FANBOX connected"
+                                            }
+                                        }
+                                        return "Sign in for R-18 Pixiv, Ugoira & FANBOX"
+                                    }()
+                                    Text(pxStatus)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white.opacity(0.68))
+                                }
+                                Spacer()
+                                Button {
+                                    if store.data.pixivSession.isConnected {
+                                        store.disconnectPixiv()
+                                    } else {
+                                        onConnectPixiv()
+                                    }
+                                } label: {
+                                    Text(store.data.pixivSession.isConnected ? "Disconnect" : "Connect")
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 8)
+                                        .liquidGlassCapsule(active: !store.data.pixivSession.isConnected)
+                                }
+                            }
+
+                            if store.data.pixivSession.isConnected {
+                                HStack {
+                                    Text("Mix Pixiv into For You")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Spacer()
+                                    Toggle("", isOn: $store.data.pixivSession.mixIntoForYou)
                                         .labelsHidden()
                                         .tint(Theme.accent)
                                 }

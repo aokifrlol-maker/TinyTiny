@@ -22,6 +22,7 @@ import {
   proxyMediaStream,
   unifiedMultiSearch,
 } from "./media-engine.js";
+import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed } from "./pixiv-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1822,6 +1823,37 @@ app.delete("/vps/vault/:id", async (req, res) => {
     await fetch(`https://dav.seedr.cc${seedrPath}`, { method: "DELETE", headers: { Authorization: auth } }).catch(() => {});
   }
   res.json({ ok: true });
+});
+
+// Phase 11: Pixiv & Pixiv FANBOX Engine (Direct-First + WARP Fallback + EN<->JP Tag Bridge + Ugoira MP4)
+async function pixivSafeFetch(url, opts = {}) {
+  try {
+    const r = await fetch(url, { headers: opts.headers || {}, redirect: "follow" });
+    if (r.ok || r.status === 401 || r.status === 404) return r;
+  } catch {}
+  return warpFetch(url, opts);
+}
+
+app.post("/vps/pixiv/feed", async (req, res) => {
+  const out = await handlePixivFeed(req.body || {}, redis, pixivSafeFetch);
+  res.status(out.ok ? 200 : (out.status || 502)).json(out);
+});
+
+app.get("/vps/pixiv/ugoira", async (req, res) => {
+  const id = String(req.query.id || "").replace(/[^0-9]/g, "");
+  const phpSessId = String(req.get("X-Pixiv-Session") || req.query.sess || "").trim();
+  if (!id) return res.status(400).json({ ok: false, error: "missing_id" });
+  try {
+    const outMp4 = await transcodeUgoiraToMp4(id, phpSessId, RAM_DIR, execFileAsync, pruneRamCache, pixivSafeFetch);
+    await streamFileWithRange(req, res, outMp4, `ugoira_${id}.mp4`, false);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.post("/vps/fanbox/feed", async (req, res) => {
+  const out = await handleFanboxFeed(req.body || {}, redis, pixivSafeFetch);
+  res.status(out.ok ? 200 : (out.status || 502)).json(out);
 });
 
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});

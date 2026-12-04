@@ -3972,9 +3972,9 @@ export default {
       const cfg = await getRemoteConfig(env);
       return json({
         ok: true,
-        latestVersion: "2.1.0",
+        latestVersion: "2.2.0",
         minVersion: cfg.minVersion || null,
-        releaseNotes: "Cloudflare WARP X Anti-Rate-Limit, Full HLS/Image Privacy Media Proxy, 18+ FapFeed Icon, Home Privacy Fix, Encrypted Cloud Vault, Storyboard Scrubbing, & Smart Cellular Data-Saver.",
+        releaseNotes: "Pixiv & Pixiv FANBOX (with Ugoira MP4, EN<->JP Algorithm Bridge, & For You mixing), Dedicated R34Video Sub-Channel + Redesigned R34 Bar, Image Centering Fix, & Multiview Overlay Fix.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
@@ -4027,6 +4027,43 @@ export default {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const rawBody = await request.text();
       const upstream = await vpsFetch(env, "/vps/ig/feed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/feed/pixiv") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/pixiv/feed", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/pixiv/ugoira") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const fwd = {};
+      if (request.headers.get("Range")) fwd["Range"] = request.headers.get("Range");
+      if (request.headers.get("X-Pixiv-Session")) fwd["X-Pixiv-Session"] = request.headers.get("X-Pixiv-Session");
+      const upstream = await vpsFetch(env, `/vps/pixiv/ugoira${url.search}`, { headers: fwd });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/feed/fanbox") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/fanbox/feed", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: rawBody,

@@ -104,6 +104,10 @@ enum MediaHeaders {
             h["Referer"] = "https://www.erome.com/"
         } else if host.contains("cum.st") {
             h["Referer"] = "https://cum.st/"
+        } else if host.contains("pximg.net") || host.contains("pixiv.net") {
+            h["Referer"] = "https://www.pixiv.net/"
+        } else if host.contains("fanbox.cc") {
+            h["Referer"] = "https://www.fanbox.cc/"
         } else if host.contains("redd.it") || host.contains("reddit.com") || host.contains("redditmedia.com") || host.contains("redditstatic.com") {
             h["Referer"] = "https://www.reddit.com/"
         } else {
@@ -326,25 +330,31 @@ struct RemoteImageView: View {
     var body: some View {
         Group {
             if let image {
-                let isVeryTall = allowTallScroll && image.size.width > 0 && (image.size.height / image.size.width) > 1.35
-                if isVeryTall {
-                    GeometryReader { geo in
-                        let targetW = max(geo.size.width, 1)
-                        let targetH = targetW * (image.size.height / image.size.width)
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Image(uiImage: image)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: targetW, height: targetH)
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                    }
-                } else if (image.images?.count ?? 0) > 1 {
+                if (image.images?.count ?? 0) > 1 {
                     AnimatedUIImageView(image: image, fill: fill)
                 } else {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: fill ? .fill : .fit)
+                    GeometryReader { geo in
+                        let targetW = max(geo.size.width, 1)
+                        let targetH = image.size.width > 0
+                            ? targetW * (image.size.height / image.size.width)
+                            : geo.size.height
+                        if !fill && allowTallScroll && image.size.width > 0 && targetH > geo.size.height * 1.08 {
+                            ScrollView(.vertical, showsIndicators: true) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(width: targetW, height: targetH)
+                                    .frame(width: geo.size.width, minHeight: geo.size.height, alignment: .center)
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                        } else {
+                            Image(uiImage: image)
+                                .resizable()
+                                .aspectRatio(contentMode: fill ? .fill : .fit)
+                                .frame(width: geo.size.width, height: geo.size.height, alignment: .center)
+                                .clipped()
+                        }
+                    }
                 }
             } else if didFail {
                 VStack(spacing: 10) {
@@ -884,6 +894,7 @@ struct FeedView: View {
     var onConnectX: () -> Void
     var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
+    var onConnectPixiv: () -> Void = {}
 
     @EnvironmentObject var store: UserStore
     @Environment(\.scenePhase) private var scenePhase
@@ -999,7 +1010,8 @@ struct FeedView: View {
                             onOpenCategories: onOpenCategories,
                             onConnectX: onConnectX,
                             onConnectIG: onConnectIG,
-                            onConnectReddit: onConnectReddit
+                            onConnectReddit: onConnectReddit,
+                            onConnectPixiv: onConnectPixiv
                         )
                         .containerRelativeFrame([.horizontal, .vertical])
                     }
@@ -1351,6 +1363,7 @@ struct FeedStateView: View {
     var onConnectX: () -> Void
     var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
+    var onConnectPixiv: () -> Void = {}
     @EnvironmentObject var store: UserStore
 
     var body: some View {
@@ -1428,6 +1441,29 @@ struct FeedStateView: View {
                     .padding(.horizontal, 36)
                 Button(action: onConnectReddit) {
                     Text("Sign in with Reddit")
+                        .font(.subheadline.bold())
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 12)
+                        .liquidGlassCapsule(tinted: true, active: true)
+                }
+            } else if model.source.isPixivFeed && !store.data.pixivSession.isConnected {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .fill(Color(red: 0.0, green: 0.588, blue: 0.98))
+                        .frame(width: 68, height: 68)
+                    Text("P")
+                        .font(.system(size: 32, weight: .black, design: .rounded))
+                        .foregroundStyle(.white)
+                }
+                Text("Connect Pixiv & FANBOX")
+                    .font(.title3.bold())
+                Text("Sign in once to unlock R-18 Pixiv illustrations, Ugoira animations, Following, Bookmarks, and FANBOX.")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 36)
+                Button(action: onConnectPixiv) {
+                    Text("Sign in with Pixiv")
                         .font(.subheadline.bold())
                         .padding(.horizontal, 26)
                         .padding(.vertical, 12)

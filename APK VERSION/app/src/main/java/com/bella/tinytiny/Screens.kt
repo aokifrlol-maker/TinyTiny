@@ -59,6 +59,7 @@ enum class BrowseScope(val label: String) {
     ONLYFANS("OnlyFans"),
     REDDIT("Reddit"),
     RULE34("Rule34"),
+    PIXIV("Pixiv"),
     X("𝕏"),
     IG("IG"),
     EROME("Erome"),
@@ -171,6 +172,7 @@ fun GoonedBrowseOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(Color.Black)
             .liquidGlassBackground(tinted)
             .statusBarsPadding()
             .navigationBarsPadding()
@@ -378,6 +380,20 @@ fun GoonedBrowseOverlay(
                                 onClick = {
                                     UserStore.shared.recordSearchSignal(q)
                                     onSelectFeed(FeedSource.Rule34(parsedR34Tags.joinToString(" ")))
+                                }
+                            )
+                        }
+                    }
+                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.PIXIV) {
+                        item {
+                            SearchHeroCard(
+                                title = "Search \"$q\" on Pixiv",
+                                subtitle = "Illustrations, Ugoira & EN→JP tags",
+                                tinted = tinted,
+                                leading = { BrandLogoPixiv(34.dp, connected = userData.pixivSession.isConnected) },
+                                onClick = {
+                                    UserStore.shared.recordSearchSignal(q)
+                                    onSelectFeed(FeedSource.PixivSearch(q))
                                 }
                             )
                         }
@@ -1639,6 +1655,7 @@ fun CreatorProfileGridView(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            .background(Color.Black)
             .liquidGlassBackground(tinted)
             .statusBarsPadding()
             .navigationBarsPadding()
@@ -1938,6 +1955,7 @@ fun GoonedSettingsModal(
     onConnectX: () -> Unit,
     onConnectIG: () -> Unit,
     onConnectReddit: () -> Unit = {},
+    onConnectPixiv: () -> Unit = {},
     onSetupR34Key: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -2053,6 +2071,39 @@ fun GoonedSettingsModal(
                 if (userData.redditSession.isConnected) {
                     SettingSwitch("Mix Personal Reddit into For You", userData.redditSession.mixIntoForYou) { v ->
                         UserStore.shared.updateRedditSession(userData.redditSession.copy(mixIntoForYou = v))
+                    }
+                }
+                HorizontalDivider(color = Theme.borderSubtle)
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    BrandLogoPixiv(24.dp, connected = userData.pixivSession.isConnected)
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (userData.pixivSession.isConnected) "Pixiv & FANBOX (${userData.pixivSession.displayLabel})" else "Pixiv & FANBOX",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            if (userData.pixivSession.isConnected) {
+                                buildString {
+                                    append("Connected")
+                                    if (userData.pixivSession.phpSessId.isNotEmpty()) append(" · R-18")
+                                    if (userData.pixivSession.fanboxSessId.isNotEmpty()) append(" · FANBOX")
+                                }
+                            } else "Not connected · Sign in for R-18 & FANBOX",
+                            color = Theme.textSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    if (userData.pixivSession.isConnected) {
+                        TextButton(onClick = { UserStore.shared.disconnectPixiv() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
+                    } else {
+                        TextButton(onClick = onConnectPixiv) { Text("Connect", color = Color(0xFF0096FA)) }
+                    }
+                }
+                if (userData.pixivSession.isConnected) {
+                    SettingSwitch("Mix Pixiv & FANBOX into For You", userData.pixivSession.mixIntoForYou) { v ->
+                        UserStore.shared.updatePixivSession(userData.pixivSession.copy(mixIntoForYou = v))
                     }
                 }
                 HorizontalDivider(color = Theme.borderSubtle)

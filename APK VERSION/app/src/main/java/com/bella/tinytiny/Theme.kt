@@ -349,6 +349,44 @@ fun BrandLogoOnlyFans(size: Dp = 26.dp, active: Boolean = false) {
 }
 
 @Composable
+fun BrandLogoPixiv(size: Dp = 26.dp, active: Boolean = false, connected: Boolean = false) {
+    val shape = RoundedCornerShape((size.value * 0.28f).dp)
+    Box(modifier = Modifier.size(size)) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(shape)
+                .background(Brush.linearGradient(listOf(Color(0xFF0096FA), Color(0xFF006FD6))))
+                .border(
+                    width = if (active) 1.6.dp else 0.8.dp,
+                    color = if (active) Color.White else Color.White.copy(alpha = 0.28f),
+                    shape = shape
+                )
+                .alpha(if (active) 1f else 0.90f),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "P",
+                color = Color.White,
+                fontSize = (size.value * 0.56f).sp,
+                fontWeight = FontWeight.Black
+            )
+        }
+        if (connected) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 1.dp, y = 1.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF34C759))
+                    .border(1.dp, Color.Black, CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
 fun ShimmerPlaceholder(modifier: Modifier = Modifier) {
     val transition = rememberInfiniteTransition(label = "shimmer")
     val alpha = transition.animateFloat(

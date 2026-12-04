@@ -59,7 +59,8 @@ enum class HomeChannel {
     FOLLOWING, FOR_YOU,
     X_FOR_YOU, X_FOLLOWING, X_BOOKMARKS, X_LIKES, X_IMAGES,
     REDDIT_HOME, REDDIT_POPULAR, REDDIT_SAVED, REDDIT_UPVOTED,
-    RULE34, RULE34_VIDEOS, RULE34_ANIMATED, RULE34_IMAGES, RULE34_SAVED,
+    RULE34, RULE34_R34VIDEO, RULE34_VIDEOS, RULE34_ANIMATED, RULE34_IMAGES, RULE34_SAVED,
+    PIXIV_FOR_YOU, PIXIV_FOLLOWING, PIXIV_RANKING, PIXIV_FANBOX, PIXIV_BOOKMARKS, PIXIV_UGOIRA,
     IG_REELS, IG_FOLLOWING, IG_SAVED,
     OF_FOR_YOU, OF_TRENDING, OF_LATEST, OF_DMS,
     LONG_ALL, LONG_EPORNER, LONG_XVIDEOS, LONG_PORNHUB, LONG_XHAMSTER, LONG_SPANKBANG, LONG_EROME,
@@ -292,10 +293,17 @@ fun GoonedMainShell() {
     val redditSavedModel = remember { FeedModel(FeedSource.RedditSaved) }
     val redditUpvotedModel = remember { FeedModel(FeedSource.RedditUpvoted) }
     val r34Model = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ALL)) }
+    val r34VideoModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO)) }
     val r34VideosModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }
     val r34AnimatedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }
     val r34ImagesModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }
     val r34SavedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.SAVED)) }
+    val pixivForYouModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FOR_YOU)) }
+    val pixivFollowingModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FOLLOWING)) }
+    val pixivRankingModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.RANKING)) }
+    val pixivFanboxModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FANBOX)) }
+    val pixivBookmarksModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }
+    val pixivUgoiraModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.UGOIRA)) }
     val igReelsModel = remember { FeedModel(FeedSource.IGReels) }
     val igFollowingModel = remember { FeedModel(FeedSource.IGFollowing) }
     val igSavedModel = remember { FeedModel(FeedSource.IGSaved) }
@@ -317,6 +325,7 @@ fun GoonedMainShell() {
     var lastXChannel by remember { mutableStateOf(HomeChannel.X_FOR_YOU) }
     var lastRedditChannel by remember { mutableStateOf(HomeChannel.REDDIT_HOME) }
     var lastR34Channel by remember { mutableStateOf(HomeChannel.RULE34) }
+    var lastPixivChannel by remember { mutableStateOf(HomeChannel.PIXIV_FOR_YOU) }
     var lastIGChannel by remember { mutableStateOf(HomeChannel.IG_REELS) }
     var lastOFChannel by remember { mutableStateOf(HomeChannel.OF_FOR_YOU) }
     var lastLongChannel by remember { mutableStateOf(HomeChannel.LONG_ALL) }
@@ -332,6 +341,7 @@ fun GoonedMainShell() {
     var showXLogin by remember { mutableStateOf(false) }
     var showIGLogin by remember { mutableStateOf(false) }
     var showRedditLogin by remember { mutableStateOf(false) }
+    var showPixivLogin by remember { mutableStateOf(false) }
     var showR34Key by remember { mutableStateOf(false) }
     var pendingFeedAfterLogin by remember { mutableStateOf<FeedSource?>(null) }
 
@@ -370,10 +380,17 @@ fun GoonedMainShell() {
         HomeChannel.REDDIT_SAVED -> redditSavedModel
         HomeChannel.REDDIT_UPVOTED -> redditUpvotedModel
         HomeChannel.RULE34 -> r34Model
+        HomeChannel.RULE34_R34VIDEO -> r34VideoModel
         HomeChannel.RULE34_VIDEOS -> r34VideosModel
         HomeChannel.RULE34_ANIMATED -> r34AnimatedModel
         HomeChannel.RULE34_IMAGES -> r34ImagesModel
         HomeChannel.RULE34_SAVED -> r34SavedModel
+        HomeChannel.PIXIV_FOR_YOU -> pixivForYouModel
+        HomeChannel.PIXIV_FOLLOWING -> pixivFollowingModel
+        HomeChannel.PIXIV_RANKING -> pixivRankingModel
+        HomeChannel.PIXIV_FANBOX -> pixivFanboxModel
+        HomeChannel.PIXIV_BOOKMARKS -> pixivBookmarksModel
+        HomeChannel.PIXIV_UGOIRA -> pixivUgoiraModel
         HomeChannel.IG_REELS -> igReelsModel
         HomeChannel.IG_FOLLOWING -> igFollowingModel
         HomeChannel.IG_SAVED -> igSavedModel
@@ -431,7 +448,7 @@ fun GoonedMainShell() {
         }
     }
 
-    val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showIGLogin || showRedditLogin || showR34Key ||
+    val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showIGLogin || showRedditLogin || showPixivLogin || showR34Key ||
         showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     BackHandler(enabled = hasAnyOverlayOrBack) {
@@ -439,6 +456,7 @@ fun GoonedMainShell() {
             showXLogin -> showXLogin = false
             showIGLogin -> showIGLogin = false
             showRedditLogin -> showRedditLogin = false
+            showPixivLogin -> showPixivLogin = false
             showR34Key -> showR34Key = false
             showSettingsModal -> showSettingsModal = false
             showR34GridMode -> showR34GridMode = false
@@ -460,7 +478,8 @@ fun GoonedMainShell() {
         activeChannel = target
         when (target) {
             HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES -> lastXChannel = target
-            HomeChannel.RULE34, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED -> lastR34Channel = target
+            HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED -> lastR34Channel = target
+            HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA -> lastPixivChannel = target
             HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED -> lastIGChannel = target
             HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS -> lastOFChannel = target
             HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG -> lastLongChannel = target
@@ -499,6 +518,7 @@ fun GoonedMainShell() {
             is FeedSource.Rule34 -> if (src.tag.isEmpty()) {
                 when (src.subTab) {
                     Rule34SubTab.ALL -> switchToChannel(HomeChannel.RULE34, r34Model, forceReload)
+                    Rule34SubTab.R34_VIDEO -> switchToChannel(HomeChannel.RULE34_R34VIDEO, r34VideoModel, forceReload)
                     Rule34SubTab.VIDEOS -> switchToChannel(HomeChannel.RULE34_VIDEOS, r34VideosModel, forceReload)
                     Rule34SubTab.ANIMATED -> switchToChannel(HomeChannel.RULE34_ANIMATED, r34AnimatedModel, forceReload)
                     Rule34SubTab.IMAGES -> switchToChannel(HomeChannel.RULE34_IMAGES, r34ImagesModel, forceReload)
@@ -508,6 +528,14 @@ fun GoonedMainShell() {
                 pushBack(activeTab)
                 activeChannel = HomeChannel.CUSTOM
                 customModel.switchSource(src)
+            }
+            is FeedSource.PixivSub -> when (src.subTab) {
+                PixivSubTab.FOR_YOU -> switchToChannel(HomeChannel.PIXIV_FOR_YOU, pixivForYouModel, forceReload)
+                PixivSubTab.FOLLOWING -> switchToChannel(HomeChannel.PIXIV_FOLLOWING, pixivFollowingModel, forceReload)
+                PixivSubTab.RANKING -> switchToChannel(HomeChannel.PIXIV_RANKING, pixivRankingModel, forceReload)
+                PixivSubTab.FANBOX -> switchToChannel(HomeChannel.PIXIV_FANBOX, pixivFanboxModel, forceReload)
+                PixivSubTab.BOOKMARKS -> switchToChannel(HomeChannel.PIXIV_BOOKMARKS, pixivBookmarksModel, forceReload)
+                PixivSubTab.UGOIRA -> switchToChannel(HomeChannel.PIXIV_UGOIRA, pixivUgoiraModel, forceReload)
             }
             is FeedSource.LongVideos -> when (src.site) {
                 LongVideoSite.ALL -> switchToChannel(HomeChannel.LONG_ALL, longAllModel, forceReload)
@@ -589,7 +617,8 @@ fun GoonedMainShell() {
 
     val isXGroup = activeChannel in setOf(HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES)
     val isRedditGroup = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)
-    val isRule34Group = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
+    val isRule34Group = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
+    val isPixivGroup = activeChannel in setOf(HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA)
     val isIGGroup = activeChannel in setOf(HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED)
     val isOFGroup = activeChannel in setOf(HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS)
     val isLongGroup = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
@@ -612,6 +641,7 @@ fun GoonedMainShell() {
             HomeChannel.X_FOR_YOU,
             HomeChannel.REDDIT_HOME,
             HomeChannel.RULE34,
+            HomeChannel.PIXIV_FOR_YOU,
             HomeChannel.IG_REELS,
             HomeChannel.OF_FOR_YOU,
             HomeChannel.LONG_ALL,
@@ -643,6 +673,7 @@ fun GoonedMainShell() {
                                     isXGroup -> HomeChannel.X_FOR_YOU
                                     isRedditGroup -> HomeChannel.REDDIT_HOME
                                     isRule34Group -> HomeChannel.RULE34
+                                    isPixivGroup -> HomeChannel.PIXIV_FOR_YOU
                                     isIGGroup -> HomeChannel.IG_REELS
                                     isOFGroup -> HomeChannel.OF_FOR_YOU
                                     isLongGroup -> HomeChannel.LONG_ALL
@@ -658,6 +689,7 @@ fun GoonedMainShell() {
                                             HomeChannel.X_FOR_YOU -> selectXOrLogin(FeedSource.XForYou)
                                             HomeChannel.REDDIT_HOME -> selectRedditOrLogin(FeedSource.RedditHome)
                                             HomeChannel.RULE34 -> selectFeed(FeedSource.Rule34(""))
+                                            HomeChannel.PIXIV_FOR_YOU -> selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU))
                                             HomeChannel.IG_REELS -> selectIGOrLogin(FeedSource.IGReels)
                                             HomeChannel.OF_FOR_YOU -> selectFeed(FeedSource.OFForYou)
                                             HomeChannel.LONG_ALL -> selectFeed(FeedSource.LongVideos(LongVideoSite.ALL))
@@ -676,7 +708,7 @@ fun GoonedMainShell() {
             key(activeChannel) {
                 FeedView(
                     model = activeModel,
-                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showIGLogin && !showRedditLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
+                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showIGLogin && !showRedditLogin && !showPixivLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
                     targetPostId = slotPostIDs[activeChannel],
                     onCurrentPostChanged = { slotPostIDs[activeChannel] = it },
                     onOpenCategories = { activeTab = GoonedDockTab.BROWSE },
@@ -688,13 +720,14 @@ fun GoonedMainShell() {
                     onSelectOFCreator = { id, h -> selectFeed(FeedSource.OFCreator(id, h, null)) },
                     onConnectX = { pendingFeedAfterLogin = if (activeModel.source.value.isXFeed) activeModel.source.value else FeedSource.XForYou; showXLogin = true },
                     onConnectIG = { pendingFeedAfterLogin = if (activeModel.source.value.isIGFeed) activeModel.source.value else FeedSource.IGReels; showIGLogin = true },
-                    onConnectReddit = { pendingFeedAfterLogin = if (activeModel.source.value.isRedditPersonalFeed) activeModel.source.value else FeedSource.RedditHome; showRedditLogin = true }
+                    onConnectReddit = { pendingFeedAfterLogin = if (activeModel.source.value.isRedditPersonalFeed) activeModel.source.value else FeedSource.RedditHome; showRedditLogin = true },
+                    onConnectPixiv = { pendingFeedAfterLogin = if (activeModel.source.value.isPixivFeed) activeModel.source.value else FeedSource.PixivSub(PixivSubTab.FOR_YOU); showPixivLogin = true }
                 )
             }
         }
 
         // Top Channel Rail & Single Centered Glass Sub-Channel Pill
-        if (activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape) {
+        if (activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape && !showR34GridMode && creatorGridSource == null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -758,6 +791,7 @@ fun GoonedMainShell() {
                             }
                             ChannelIconTab(active = isRule34Group, onClick = {
                                 val subTab = when (lastR34Channel) {
+                                    HomeChannel.RULE34_R34VIDEO -> Rule34SubTab.R34_VIDEO
                                     HomeChannel.RULE34_VIDEOS -> Rule34SubTab.VIDEOS
                                     HomeChannel.RULE34_ANIMATED -> Rule34SubTab.ANIMATED
                                     HomeChannel.RULE34_IMAGES -> Rule34SubTab.IMAGES
@@ -767,6 +801,19 @@ fun GoonedMainShell() {
                                 selectFeed(FeedSource.Rule34("", subTab))
                             }) {
                                 BrandLogoRule34(26.dp, active = isRule34Group)
+                            }
+                            ChannelIconTab(active = isPixivGroup, onClick = {
+                                val subTab = when (lastPixivChannel) {
+                                    HomeChannel.PIXIV_FOLLOWING -> PixivSubTab.FOLLOWING
+                                    HomeChannel.PIXIV_RANKING -> PixivSubTab.RANKING
+                                    HomeChannel.PIXIV_FANBOX -> PixivSubTab.FANBOX
+                                    HomeChannel.PIXIV_BOOKMARKS -> PixivSubTab.BOOKMARKS
+                                    HomeChannel.PIXIV_UGOIRA -> PixivSubTab.UGOIRA
+                                    else -> PixivSubTab.FOR_YOU
+                                }
+                                selectFeed(FeedSource.PixivSub(subTab))
+                            }) {
+                                BrandLogoPixiv(26.dp, active = isPixivGroup, connected = userData.pixivSession.isConnected)
                             }
                             ChannelIconTab(active = isIGGroup, onClick = {
                                 val target = when (lastIGChannel) {
@@ -828,13 +875,22 @@ fun GoonedMainShell() {
                         Triple("Saved", activeChannel == HomeChannel.REDDIT_SAVED, { selectRedditOrLogin(FeedSource.RedditSaved) }),
                         Triple("Upvoted", activeChannel == HomeChannel.REDDIT_UPVOTED, { selectRedditOrLogin(FeedSource.RedditUpvoted) })
                     )
-                    // R3: Rule34 Sub-Channel Switcher matching X/Reddit/OF/Long
+                    // R3: Rule34 Sub-Channel Switcher (6 tabs, scrollable inside frosted capsule)
                     isRule34Group -> listOf(
                         Triple("All", activeChannel == HomeChannel.RULE34, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ALL)) }),
+                        Triple("R34Video", activeChannel == HomeChannel.RULE34_R34VIDEO, { selectFeed(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO)) }),
                         Triple("Videos", activeChannel == HomeChannel.RULE34_VIDEOS, { selectFeed(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }),
                         Triple("Animated", activeChannel == HomeChannel.RULE34_ANIMATED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }),
                         Triple("Images", activeChannel == HomeChannel.RULE34_IMAGES, { selectFeed(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }),
-                        Triple("Saved Tags", activeChannel == HomeChannel.RULE34_SAVED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.SAVED)) })
+                        Triple("Saved", activeChannel == HomeChannel.RULE34_SAVED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.SAVED)) })
+                    )
+                    isPixivGroup -> listOf(
+                        Triple("For You", activeChannel == HomeChannel.PIXIV_FOR_YOU, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU)) }),
+                        Triple("Following", activeChannel == HomeChannel.PIXIV_FOLLOWING, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOLLOWING)) }),
+                        Triple("Ranking", activeChannel == HomeChannel.PIXIV_RANKING, { selectFeed(FeedSource.PixivSub(PixivSubTab.RANKING)) }),
+                        Triple("FANBOX", activeChannel == HomeChannel.PIXIV_FANBOX, { selectFeed(FeedSource.PixivSub(PixivSubTab.FANBOX)) }),
+                        Triple("Bookmarks", activeChannel == HomeChannel.PIXIV_BOOKMARKS, { selectFeed(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }),
+                        Triple("Ugoira", activeChannel == HomeChannel.PIXIV_UGOIRA, { selectFeed(FeedSource.PixivSub(PixivSubTab.UGOIRA)) })
                     )
                     isIGGroup -> listOf(
                         Triple("Reels", activeChannel == HomeChannel.IG_REELS, { selectIGOrLogin(FeedSource.IGReels) }),
@@ -879,7 +935,9 @@ fun GoonedMainShell() {
                                     lbl,
                                     color = if (isAct) Color.White else Color.White.copy(0.68f),
                                     fontSize = 11.5.sp,
-                                    fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium
+                                    fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -945,6 +1003,32 @@ fun GoonedMainShell() {
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) { Text(aiLbl, color = if (aiMode == "hide") Color(0xFF9EE493) else Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                    }
+                }
+
+                // Pixiv Connect Banner when unconnected
+                if (isPixivGroup && !userData.pixivSession.isConnected && !hasAnyOverlayOrBack) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .padding(top = 4.dp, start = 14.dp, end = 14.dp)
+                            .liquidGlassCapsule(tinted, active = false)
+                            .clickable {
+                                pendingFeedAfterLogin = activeModel.source.value
+                                showPixivLogin = true
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        BrandLogoPixiv(18.dp, active = true)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "Connect Pixiv & FANBOX for R-18 feeds",
+                            color = Color.White,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Connect", color = Color(0xFF38BDF8), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
 
@@ -1016,6 +1100,7 @@ fun GoonedMainShell() {
                 val defaultScope = when {
                     isOFGroup -> BrowseScope.ONLYFANS
                     isRule34Group -> BrowseScope.RULE34
+                    isPixivGroup -> BrowseScope.PIXIV
                     isXGroup -> BrowseScope.X
                     isRedditGroup -> BrowseScope.REDDIT
                     isIGGroup -> BrowseScope.IG
@@ -1114,34 +1199,38 @@ fun GoonedMainShell() {
             }
         }
 
-        // R7: Main Rule34 Grid View preserving scroll position on Back!
+        // R7: Main Rule34 Grid View preserving scroll position on Back! (Full-bleed opaque black behind status bar)
         if (showR34GridMode && isRule34Group) {
-            CreatorProfileGridView(
-                source = activeModel.source.value,
-                externalModel = activeModel,
-                gridState = r34GridState,
-                onClose = { showR34GridMode = false },
-                onSelectPost = { post, _, _, _ ->
-                    slotPostIDs[activeChannel] = post.id
-                    showR34GridMode = false
-                    activeTab = GoonedDockTab.HOME
-                }
-            )
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                CreatorProfileGridView(
+                    source = activeModel.source.value,
+                    externalModel = activeModel,
+                    gridState = r34GridState,
+                    onClose = { showR34GridMode = false },
+                    onSelectPost = { post, _, _, _ ->
+                        slotPostIDs[activeChannel] = post.id
+                        showR34GridMode = false
+                        activeTab = GoonedDockTab.HOME
+                    }
+                )
+            }
         }
 
         creatorGridSource?.let { gridSrc ->
-            CreatorProfileGridView(
-                source = gridSrc,
-                onClose = { creatorGridSource = null },
-                onSelectPost = { post, loadedItems, cursor, canLoadMore ->
-                    pushBack(activeTab, gridSrc)
-                    customModel.switchSource(gridSrc, loadedItems, cursor, canLoadMore)
-                    slotPostIDs[HomeChannel.CUSTOM] = post.id
-                    activeChannel = HomeChannel.CUSTOM
-                    creatorGridSource = null
-                    activeTab = GoonedDockTab.HOME
-                }
-            )
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                CreatorProfileGridView(
+                    source = gridSrc,
+                    onClose = { creatorGridSource = null },
+                    onSelectPost = { post, loadedItems, cursor, canLoadMore ->
+                        pushBack(activeTab, gridSrc)
+                        customModel.switchSource(gridSrc, loadedItems, cursor, canLoadMore)
+                        slotPostIDs[HomeChannel.CUSTOM] = post.id
+                        activeChannel = HomeChannel.CUSTOM
+                        creatorGridSource = null
+                        activeTab = GoonedDockTab.HOME
+                    }
+                )
+            }
         }
 
         // U5: 10-Second Cold-Start Taste Picker when totalSignals == 0 (or after Reset Taste)
@@ -1159,6 +1248,7 @@ fun GoonedMainShell() {
                 onConnectX = { showSettingsModal = false; pendingFeedAfterLogin = null; showXLogin = true },
                 onConnectIG = { showSettingsModal = false; pendingFeedAfterLogin = null; showIGLogin = true },
                 onConnectReddit = { showSettingsModal = false; pendingFeedAfterLogin = null; showRedditLogin = true },
+                onConnectPixiv = { showSettingsModal = false; pendingFeedAfterLogin = null; showPixivLogin = true },
                 onSetupR34Key = { showSettingsModal = false; showR34Key = true }
             )
         }
@@ -1190,6 +1280,16 @@ fun GoonedMainShell() {
                     pendingFeedAfterLogin = null
                 },
                 onDismiss = { showRedditLogin = false }
+            )
+        }
+        if (showPixivLogin) {
+            PixivLoginSheet(
+                onConnected = {
+                    showPixivLogin = false
+                    selectFeed(pendingFeedAfterLogin ?: FeedSource.PixivSub(PixivSubTab.FOR_YOU), forceReload = true)
+                    pendingFeedAfterLogin = null
+                },
+                onDismiss = { showPixivLogin = false }
             )
         }
         if (showR34Key) {

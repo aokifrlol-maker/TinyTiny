@@ -244,6 +244,10 @@ struct Gif: Codable, Identifiable, Hashable {
         id.hasPrefix("lv_")
     }
 
+    var isPixivPost: Bool {
+        id.hasPrefix("pixiv_") || id.hasPrefix("fanbox_") || (sourceUrl?.contains("pixiv.net") == true) || (sourceUrl?.contains("fanbox.cc") == true)
+    }
+
     var isAnimatedGif: Bool {
         if mediaType == "gif" { return true }
         let u = (mediaUrl ?? "").lowercased().split(separator: "?").first.map(String.init) ?? ""
@@ -301,7 +305,7 @@ struct Gif: Codable, Identifiable, Hashable {
             return true
         }
         // Some CDN video URLs don't end in .mp4 (e.g. X/IG/Reddit v.redd.it without ext)
-        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/")
+        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/") || lower.contains("/v1/pixiv/ugoira") || lower.contains("pixiv/ugoira")
     }
 
     private static func isRenderableImageURLString(_ s: String) -> Bool {

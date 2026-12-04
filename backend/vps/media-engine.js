@@ -177,6 +177,11 @@ function smartMediaHeaders(rawUrl, explicitRef, inferReferer) {
         ref = "https://rule34video.com/";
       } else if (host.includes("eporner.com")) {
         ref = "https://www.eporner.com/";
+      } else if (host.includes("pximg.net") || host.includes("pixiv.net")) {
+        ref = "https://www.pixiv.net/";
+      } else if (host.includes("fanbox.cc")) {
+        ref = "https://www.fanbox.cc/";
+        origin = "https://www.fanbox.cc";
       } else {
         ref = inferReferer(rawUrl) || "";
       }

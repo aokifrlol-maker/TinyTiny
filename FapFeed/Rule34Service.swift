@@ -184,6 +184,7 @@ struct Rule34TagSuggestion: Codable, Identifiable, Hashable {
 
 enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
     case all
+    case r34Video = "r34video"
     case videos
     case animated
     case images
@@ -194,6 +195,7 @@ enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
     var title: String {
         switch self {
         case .all: return "All"
+        case .r34Video: return "R34Video"
         case .videos: return "Videos"
         case .animated: return "Animated"
         case .images: return "Images"
@@ -204,6 +206,7 @@ enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
     var icon: String {
         switch self {
         case .all: return "sparkles"
+        case .r34Video: return "film.fill"
         case .videos: return "play.rectangle.fill"
         case .animated: return "waveform.path"
         case .images: return "photo.fill"
@@ -396,6 +399,22 @@ actor Rule34API {
                 for v in vidPosts where seen.insert(v.id).inserted { merged.append(v) }
                 return GoonedFeedResponse(posts: merged, after: merged.isEmpty ? nil : "\(page + 1)")
             }
+
+        case .r34Video:
+            let vidPosts = await Rule34VideoAPI.shared.fetchFeed(
+                query: cleanQuery.isEmpty ? nil : cleanQuery,
+                sort: sort,
+                page: page + 1
+            )
+            let prewarmSlice = Array(vidPosts.prefix(3))
+            if !prewarmSlice.isEmpty {
+                Task.detached(priority: .utility) {
+                    for post in prewarmSlice {
+                        _ = await Rule34VideoAPI.shared.resolveVideo(for: post, hd: true)
+                    }
+                }
+            }
+            return GoonedFeedResponse(posts: vidPosts, after: vidPosts.isEmpty ? nil : "\(page + 1)")
 
         case .videos:
             // Primary: rule34video.com HD MP4s + rule34.xxx .mp4 videos

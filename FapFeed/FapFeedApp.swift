@@ -215,6 +215,7 @@ enum HomeChannel: Hashable {
     case xForYou, xFollowing, xBookmarks, xImages
     case redditHome, redditPopular, redditSaved, redditUpvoted
     case rule34
+    case pixiv
     case igReels, igFollowing, igSaved
     case ofForYou, ofTrending, ofLatest, ofDMs
     case longAll, longEporner, longXVideos, longPornhub, longXHamster, longSpankBang, longErome
@@ -285,6 +286,7 @@ private final class FeedModelRegistry: ObservableObject {
     lazy var redditSavedModel = FeedModel(source: .redditSaved)
     lazy var redditUpvotedModel = FeedModel(source: .redditUpvoted)
     lazy var r34Model = FeedModel(source: .rule34(""))
+    lazy var pixivModel = FeedModel(source: .pixivSub(.forYou, ""))
     lazy var igReelsModel = FeedModel(source: .igReels)
     lazy var igFollowingModel = FeedModel(source: .igFollowing)
     lazy var igSavedModel = FeedModel(source: .igSaved)
@@ -319,6 +321,7 @@ struct GoonedMainShell: View {
     private var redditSavedModel: FeedModel { feeds.redditSavedModel }
     private var redditUpvotedModel: FeedModel { feeds.redditUpvotedModel }
     private var r34Model: FeedModel { feeds.r34Model }
+    private var pixivModel: FeedModel { feeds.pixivModel }
     private var igReelsModel: FeedModel { feeds.igReelsModel }
     private var igFollowingModel: FeedModel { feeds.igFollowingModel }
     private var igSavedModel: FeedModel { feeds.igSavedModel }
@@ -358,6 +361,7 @@ struct GoonedMainShell: View {
     @State private var r34Sort: String = "hot"
     @State private var r34GridMode: Bool = false
     @State private var showR34FilterBar: Bool = false
+    @State private var pixivSubChannel: PixivSubChannel = .forYou
     @State private var showColdStartPicker: Bool = false
     @State private var slotPostIDs: [HomeChannel: String] = [:]
     @State private var customBackStack: [CustomBackHistoryItem] = []
@@ -366,6 +370,7 @@ struct GoonedMainShell: View {
     @State private var showXLoginSheet = false
     @State private var showIGLoginSheet = false
     @State private var showRedditLoginSheet = false
+    @State private var showPixivLoginSheet = false
     @State private var showR34KeySheet = false
     @State private var pendingFeedAfterLogin: FeedSource? = nil
     @State private var creatorGridSource: FeedSource? = nil
@@ -406,6 +411,7 @@ struct GoonedMainShell: View {
         case .redditSaved: return redditSavedModel
         case .redditUpvoted: return redditUpvotedModel
         case .rule34: return r34Model
+        case .pixiv: return pixivModel
         case .igReels: return igReelsModel
         case .igFollowing: return igFollowingModel
         case .igSaved: return igSavedModel
@@ -440,7 +446,7 @@ struct GoonedMainShell: View {
             // 1. Main Full-Screen Feed Scroller (persistent per-channel models + instant horizontal swipe)
             FeedView(
                 model: activeModel,
-                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showIGLoginSheet && !showRedditLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
+                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showIGLoginSheet && !showRedditLoginSheet && !showPixivLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
                 currentID: currentPostIDBinding,
                 onOpenCategories: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
@@ -476,6 +482,10 @@ struct GoonedMainShell: View {
                 onConnectReddit: {
                     pendingFeedAfterLogin = activeModel.source.isRedditPersonalFeed ? activeModel.source : .redditHome
                     showRedditLoginSheet = true
+                },
+                onConnectPixiv: {
+                    pendingFeedAfterLogin = activeModel.source.isPixivFeed ? activeModel.source : .pixivSub(pixivSubChannel, "")
+                    showPixivLoginSheet = true
                 }
             )
             .id(activeChannel)
@@ -486,6 +496,7 @@ struct GoonedMainShell: View {
                         && !showXLoginSheet
                         && !showIGLoginSheet
                         && !showRedditLoginSheet
+                        && !showPixivLoginSheet
                         && !showR34KeySheet
                         && creatorGridSource == nil,
                     onSwipeLeft: { handleHorizontalFeedSwipe(dx: -100) },
@@ -498,13 +509,16 @@ struct GoonedMainShell: View {
 
             // R7: Persistent Rule34 Gallery Grid View (opacity-toggled so scroll position is preserved on Back!)
             if activeChannel == .rule34 && activeTab == .home {
-                Rule34MainGridView(model: r34Model) { tappedPost in
-                    slotPostIDs[.rule34] = tappedPost.id
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        r34GridMode = false
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    Rule34MainGridView(model: r34Model) { tappedPost in
+                        slotPostIDs[.rule34] = tappedPost.id
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            r34GridMode = false
+                        }
                     }
+                    .padding(.top, showR34FilterBar ? 235 : 108)
                 }
-                .padding(.top, showR34FilterBar ? 235 : 108)
                 .opacity(r34GridMode ? 1 : 0)
                 .allowsHitTesting(r34GridMode)
             }
@@ -551,6 +565,7 @@ struct GoonedMainShell: View {
                        !showXLoginSheet,
                        !showIGLoginSheet,
                        !showRedditLoginSheet,
+                       !showPixivLoginSheet,
                        !showR34KeySheet,
                        creatorGridSource == nil,
                        let ann = license.activeAnnouncement {
@@ -641,6 +656,7 @@ struct GoonedMainShell: View {
                     case .igReels, .igFollowing, .igSaved: return .ig
                     case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return .of
                     case .rule34: return .rule34
+                    case .pixiv: return .pixiv
                     case .longAll, .longEporner, .longXVideos, .longPornhub, .longXHamster, .longSpankBang: return .long
                     default: return .all
                     }
@@ -749,6 +765,11 @@ struct GoonedMainShell: View {
                         pendingFeedAfterLogin = nil
                         showRedditLoginSheet = true
                     },
+                    onConnectPixiv: {
+                        showSettingsModal = false
+                        pendingFeedAfterLogin = nil
+                        showPixivLoginSheet = true
+                    },
                     onSetupR34Key: {
                         showSettingsModal = false
                         showR34KeySheet = true
@@ -819,6 +840,14 @@ struct GoonedMainShell: View {
             }
             .environmentObject(store)
         }
+        .sheet(isPresented: $showPixivLoginSheet) {
+            PixivLoginSheet {
+                let target = pendingFeedAfterLogin ?? .pixivSub(pixivSubChannel, "")
+                pendingFeedAfterLogin = nil
+                selectFeed(target, forceReload: true)
+            }
+            .environmentObject(store)
+        }
         .sheet(isPresented: $showR34KeySheet) {
             Rule34KeySheet()
                 .environmentObject(store)
@@ -854,6 +883,9 @@ struct GoonedMainShell: View {
             }
             ofForYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.ofForYou])
             r34Model.refreshTailForUpdatedTaste(currentID: slotPostIDs[.rule34])
+            if store.data.pixivSession.isConnected {
+                pixivModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.pixiv])
+            }
             longEromeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longErome])
             longAllModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longAll])
         }
@@ -862,6 +894,7 @@ struct GoonedMainShell: View {
             xForYouModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.xForYou], purgeUpcomingOF: false)
             ofForYouModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.ofForYou], purgeUpcomingOF: false)
             r34Model.purgeSuppressedItems(afterCurrentID: slotPostIDs[.rule34], purgeUpcomingOF: false)
+            pixivModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.pixiv], purgeUpcomingOF: false)
             longEromeModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.longErome], purgeUpcomingOF: false)
             longAllModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.longAll], purgeUpcomingOF: false)
         }
@@ -950,7 +983,7 @@ struct GoonedMainShell: View {
 
     private func isCreatorProfileSource(_ src: FeedSource) -> Bool {
         switch src {
-        case .user, .xUser, .igUser, .ofCreator, .subreddit:
+        case .user, .xUser, .igUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator:
             return true
         case .rule34(let tag):
             return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1061,6 +1094,17 @@ struct GoonedMainShell: View {
             r34Query = q
             slotPostIDs[.rule34] = nil
             r34Model.switchSource(.rule34Sub(sub, q))
+        case .pixivSub(let sub, let q):
+            customBackStack.removeAll()
+            activeChannel = .pixiv
+            pixivSubChannel = sub
+            if pixivModel.source != .pixivSub(sub, q) {
+                slotPostIDs[.pixiv] = nil
+                pixivModel.switchSource(.pixivSub(sub, q))
+            } else if forceReload {
+                slotPostIDs[.pixiv] = nil
+                Task { await pixivModel.refresh(rotateCursor: true) }
+            }
         case .igReels:
             customBackStack.removeAll()
             activeChannel = .igReels
@@ -1191,10 +1235,11 @@ struct GoonedMainShell: View {
         case .xForYou, .xFollowing, .xBookmarks, .xImages: return 2
         case .redditHome, .redditPopular, .redditSaved, .redditUpvoted: return 3
         case .rule34: return 4
-        case .igReels, .igFollowing, .igSaved: return 5
-        case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return 6
-        case .longAll, .longEporner, .longXVideos, .longPornhub, .longXHamster, .longSpankBang: return 7
-        case .longErome: return 8
+        case .pixiv: return 5
+        case .igReels, .igFollowing, .igSaved: return 6
+        case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return 7
+        case .longAll, .longEporner, .longXVideos, .longPornhub, .longXHamster, .longSpankBang: return 8
+        case .longErome: return 9
         }
     }
 
@@ -1202,7 +1247,7 @@ struct GoonedMainShell: View {
         if let pid = slotPostIDs[activeChannel], MediaMetaRegistry.albumItems(for: pid).count > 1 {
             return
         }
-        let channels: [FeedSource] = [.following, .forYou, .xForYou, .redditHome, .rule34(""), .igReels, .ofForYou, .longVideos(.all), .longVideos(.erome)]
+        let channels: [FeedSource] = [.following, .forYou, .xForYou, .redditHome, .rule34(""), .pixivSub(pixivSubChannel, ""), .igReels, .ofForYou, .longVideos(.all), .longVideos(.erome)]
         let cur = homeChannelIndex
         // Swipe left (dx < 0) moves forward: Following -> For You -> X -> Reddit -> R34 -> IG -> OF -> Long Videos
         // Swipe right (dx > 0) moves backward
@@ -1270,6 +1315,8 @@ struct GoonedMainShell: View {
                 forYouSessionModeBar
             } else if activeChannel == .rule34 {
                 rule34SubChannelBar
+            } else if activeChannel == .pixiv {
+                pixivSubChannelBar
             } else if isXChannel {
                 subChannelBar([
                     (.xForYou, "For You", .xForYou),
@@ -1369,7 +1416,13 @@ struct GoonedMainShell: View {
                             BrandLogoRule34(active: activeChannel == .rule34)
                         }
 
-                        brandChannelButton(id: 5, active: isIGChannel) {
+                        brandChannelButton(id: 5, active: activeChannel == .pixiv) {
+                            selectFeed(.pixivSub(pixivSubChannel, ""), forceReload: activeChannel == .pixiv)
+                        } label: {
+                            BrandLogoPixiv(active: activeChannel == .pixiv, connected: store.data.pixivSession.isConnected)
+                        }
+
+                        brandChannelButton(id: 6, active: isIGChannel) {
                             if isIGChannel && store.data.igSession.isConnected {
                                 selectFeed(activeModel.source, forceReload: true)
                             } else {
@@ -1380,7 +1433,7 @@ struct GoonedMainShell: View {
                             BrandLogoInstagram(active: isIGChannel, connected: store.data.igSession.isConnected)
                         }
 
-                        brandChannelButton(id: 6, active: isOFChannel) {
+                        brandChannelButton(id: 7, active: isOFChannel) {
                             if isOFChannel {
                                 selectFeed(activeModel.source, forceReload: true)
                             } else {
@@ -1397,7 +1450,7 @@ struct GoonedMainShell: View {
                             BrandLogoOnlyFans(active: isOFChannel)
                         }
 
-                        brandChannelButton(id: 7, active: isLongChannel) {
+                        brandChannelButton(id: 8, active: isLongChannel) {
                             if isLongChannel {
                                 selectFeed(activeModel.source, forceReload: true)
                             } else {
@@ -1416,7 +1469,7 @@ struct GoonedMainShell: View {
                             BrandLogoLongVideos(active: isLongChannel)
                         }
 
-                        brandChannelButton(id: 8, active: activeChannel == .longErome) {
+                        brandChannelButton(id: 9, active: activeChannel == .longErome) {
                             selectFeed(.longVideos(.erome), forceReload: activeChannel == .longErome)
                         } label: {
                             BrandLogoErome(active: activeChannel == .longErome)
@@ -1520,12 +1573,12 @@ struct GoonedMainShell: View {
         .liquidGlassCapsule(tinted: tinted)
     }
 
-    /// R3 / R6 / R7: Rule34 Sub-Channel Switcher (All · Videos · Animated · Images · Saved) + Feed↔Grid & Tag Search toggles.
+    /// R3 / R6 / R7: Rule34 Sub-Channel Switcher (All · R34Video · Videos · Animated · Images · Saved) + Feed↔Grid & Tag Search toggles.
     private var rule34SubChannelBar: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         ForEach(Rule34SubChannel.allCases) { sub in
                             let active = r34SubChannel == sub
                             Button {
@@ -1535,18 +1588,25 @@ struct GoonedMainShell: View {
                                 r34Model.switchSource(.rule34Sub(sub, r34Query))
                             } label: {
                                 Text(sub.title)
-                                    .font(.system(size: 12, weight: active ? .bold : .medium))
-                                    .foregroundStyle(active ? .white : .white.opacity(0.60))
+                                    .font(.system(size: 12.5, weight: active ? .bold : .medium))
+                                    .foregroundStyle(active ? .white : .white.opacity(0.62))
+                                    .padding(.horizontal, active ? 10 : 2)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        Capsule().fill(active ? Color.white.opacity(0.18) : Color.clear)
+                                    )
                                     .fixedSize()
                             }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
                 }
+                .frame(maxWidth: .infinity)
                 .liquidGlassCapsule(tinted: tinted)
 
-                // R6: In-section Tag Search & Filter toggle
+                // R6: In-section Tag Search & Filter toggle (pinned neatly on right)
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -1556,11 +1616,12 @@ struct GoonedMainShell: View {
                     Image(systemName: showR34FilterBar || !r34Query.isEmpty ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(showR34FilterBar || !r34Query.isEmpty ? Theme.accentBright : .white)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 32, height: 32)
                         .liquidGlassCircle(tinted: tinted)
                 }
+                .fixedSize()
 
-                // R7: Feed <-> Grid toggle right on main Rule34 screen
+                // R7: Feed <-> Grid toggle pinned neatly on right
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -1570,9 +1631,10 @@ struct GoonedMainShell: View {
                     Image(systemName: r34GridMode ? "rectangle.portrait.fill" : "square.grid.2x2.fill")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(r34GridMode ? Theme.accentBright : .white)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 32, height: 32)
                         .liquidGlassCircle(tinted: tinted)
                 }
+                .fixedSize()
             }
             .padding(.horizontal, 14)
 
@@ -1589,6 +1651,58 @@ struct GoonedMainShell: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
+    }
+
+    /// Pixiv & FANBOX Sub-Channel Switcher (For You · Following · Ranking · FANBOX · Bookmarks · Ugoira) + Connect pill if unconnected.
+    private var pixivSubChannelBar: some View {
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 14) {
+                    ForEach(PixivSubChannel.allCases) { sub in
+                        let active = pixivSubChannel == sub
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            pixivSubChannel = sub
+                            slotPostIDs[.pixiv] = nil
+                            pixivModel.switchSource(.pixivSub(sub, ""))
+                        } label: {
+                            Text(sub.title)
+                                .font(.system(size: 12.5, weight: active ? .bold : .medium))
+                                .foregroundStyle(active ? .white : .white.opacity(0.62))
+                                .padding(.horizontal, active ? 10 : 2)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule().fill(active ? Color(red: 0.0, green: 0.588, blue: 0.98).opacity(0.32) : Color.clear)
+                                )
+                                .fixedSize()
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            }
+            .frame(maxWidth: .infinity)
+            .liquidGlassCapsule(tinted: tinted)
+
+            if !store.data.pixivSession.isConnected {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    pendingFeedAfterLogin = .pixivSub(pixivSubChannel, "")
+                    showPixivLoginSheet = true
+                } label: {
+                    Text("Connect")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Color(red: 0.0, green: 0.588, blue: 0.98), in: Capsule())
+                }
+                .buttonStyle(ScalePressButtonStyle())
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 14)
     }
 
     private func subChannelBar(
@@ -1781,6 +1895,44 @@ struct BrandLogoRule34: View {
             )
             .opacity(active ? 1.0 : 0.88)
             .frame(width: 26, height: 26)
+    }
+}
+
+struct BrandLogoPixiv: View {
+    var active: Bool
+    var connected: Bool
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(red: 0.0, green: 0.588, blue: 0.98), Color(red: 0.0, green: 0.44, blue: 0.85)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: 26, height: 26)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(active ? Color.white : Color.white.opacity(0.28), lineWidth: active ? 1.8 : 0.7)
+                )
+                .overlay(
+                    Text("P")
+                        .font(.system(size: 13.5, weight: .black, design: .rounded))
+                        .foregroundStyle(.white)
+                )
+
+            if connected {
+                Circle()
+                    .fill(Theme.accentBright)
+                    .frame(width: 6, height: 6)
+                    .overlay(Circle().stroke(Color.black, lineWidth: 1))
+                    .offset(x: 1, y: -1)
+            }
+        }
+        .opacity(active ? 1.0 : 0.90)
+        .frame(width: 26, height: 26)
     }
 }
 

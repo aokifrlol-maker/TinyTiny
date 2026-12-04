@@ -104,6 +104,13 @@ data class Gif(
     val isLongVideoPost: Boolean
         get() = id.startsWith("lv_")
 
+    val isPixivPost: Boolean
+        get() = id.startsWith("pixiv_") || id.startsWith("fanbox_") ||
+            (sourceUrl?.contains("pixiv.net") == true) || (sourceUrl?.contains("fanbox.cc") == true)
+
+    val isFanboxPost: Boolean
+        get() = id.startsWith("fanbox_") || (sourceUrl?.contains("fanbox.cc") == true)
+
     val longVideoSiteLabel: String?
         get() = when {
             !isLongVideoPost -> null
@@ -642,9 +649,15 @@ object MediaHeaders {
             host.contains("sb-cd") || host.contains("spankbang") -> "https://spankbang.com/"
             host.contains("redgifs.com") -> "https://www.redgifs.com/"
             host.contains("redd.it") || host.contains("reddit.com") || host.contains("redditmedia.com") || host.contains("redditstatic.com") -> "https://www.reddit.com/"
+            host.contains("pximg.net") || host.contains("pixiv.net") -> "https://www.pixiv.net/"
+            host.contains("fanbox.cc") -> "https://www.fanbox.cc/"
             else -> Config.referer
         }
         h["Referer"] = referer
+        if (urlString.contains("/v1/pixiv/ugoira")) {
+            val sess = UserStore.shared.data.value.pixivSession.phpSessId
+            if (sess.isNotEmpty()) h["X-Pixiv-Session"] = sess
+        }
         return h
     }
 }

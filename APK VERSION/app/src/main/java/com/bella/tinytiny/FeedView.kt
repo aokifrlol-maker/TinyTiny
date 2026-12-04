@@ -96,7 +96,8 @@ fun FeedView(
     onSelectOFCreator: (String, String) -> Unit,
     onConnectX: () -> Unit,
     onConnectIG: () -> Unit,
-    onConnectReddit: () -> Unit = {}
+    onConnectReddit: () -> Unit = {},
+    onConnectPixiv: () -> Unit = {}
 ) {
     val items by model.items.collectAsState()
     val isLoading by model.isLoading.collectAsState()
@@ -125,7 +126,8 @@ fun FeedView(
             onOpenCategories = onOpenCategories,
             onConnectX = onConnectX,
             onConnectIG = onConnectIG,
-            onConnectReddit = onConnectReddit
+            onConnectReddit = onConnectReddit,
+            onConnectPixiv = onConnectPixiv
         )
         return
     }
@@ -249,7 +251,8 @@ fun FeedView(
                     onOpenCategories = onOpenCategories,
                     onConnectX = onConnectX,
                     onConnectIG = onConnectIG,
-                    onConnectReddit = onConnectReddit
+                    onConnectReddit = onConnectReddit,
+                    onConnectPixiv = onConnectPixiv
                 )
             } else {
                 val gif = items[pageIdx]
@@ -1655,7 +1658,6 @@ private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Do
     var retryNonce by remember(urls) { mutableIntStateOf(0) }
     val rawUrl = urls.getOrNull(idx)
     val activeUrl = remember(rawUrl, privacyProxy) { rawUrl?.let { MediaRoutingPrefs.routeImageUrl(it) } }
-    val isTall = knownAspect != null && knownAspect > 0.0 && (1.0 / knownAspect) > 2.2
 
     if (failed || activeUrl == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1680,34 +1682,41 @@ private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Do
         rb.build()
     }
 
-    if (isTall && !fill) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState()),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            AsyncImage(
-                model = request,
-                contentDescription = null,
-                contentScale = ContentScale.FillWidth,
-                onError = {
-                    if (idx + 1 < urls.size) idx += 1 else failed = true
-                },
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
-    } else {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            AsyncImage(
-                model = request,
-                contentDescription = null,
-                contentScale = if (fill) ContentScale.Crop else ContentScale.Fit,
-                onError = {
-                    if (idx + 1 < urls.size) idx += 1 else failed = true
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val overflowsHeight = !fill &&
+            knownAspect != null &&
+            knownAspect > 0.0 &&
+            (maxWidth.value / knownAspect.toFloat()) > maxHeight.value * 1.08f
+
+        if (overflowsHeight) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                AsyncImage(
+                    model = request,
+                    contentDescription = null,
+                    contentScale = ContentScale.FillWidth,
+                    onError = {
+                        if (idx + 1 < urls.size) idx += 1 else failed = true
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        } else {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                AsyncImage(
+                    model = request,
+                    contentDescription = null,
+                    contentScale = if (fill) ContentScale.Crop else ContentScale.Fit,
+                    onError = {
+                        if (idx + 1 < urls.size) idx += 1 else failed = true
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         }
     }
 }
@@ -1719,7 +1728,8 @@ fun FeedStateView(
     onOpenCategories: () -> Unit,
     onConnectX: () -> Unit,
     onConnectIG: () -> Unit,
-    onConnectReddit: () -> Unit = {}
+    onConnectReddit: () -> Unit = {},
+    onConnectPixiv: () -> Unit = {}
 ) {
     val isLoading by model.isLoading.collectAsState()
     val errorText by model.errorText.collectAsState()
@@ -1771,6 +1781,15 @@ fun FeedStateView(
                 Text("Sign in once to browse your personal Reddit Home, Popular, Saved & Upvoted feeds without affecting your regular For You.", color = Theme.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
                 Button(onClick = onConnectReddit, colors = ButtonDefaults.buttonColors(containerColor = Theme.accent), shape = RoundedCornerShape(999.dp)) {
                     Text("Sign in with Reddit", fontWeight = FontWeight.Bold)
+                }
+            } else if (src.isPixivFeed && !userData.pixivSession.isConnected &&
+                (src == FeedSource.PixivSub(PixivSubTab.FOLLOWING) || src == FeedSource.PixivSub(PixivSubTab.BOOKMARKS))
+            ) {
+                BrandLogoPixiv(44.dp)
+                Text("Connect Pixiv & FANBOX", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Sign in once to unlock R-18 feeds, Following, Bookmarks, Ugoira MP4, and FANBOX creators.", color = Theme.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                Button(onClick = onConnectPixiv, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)), shape = RoundedCornerShape(999.dp)) {
+                    Text("Sign in with Pixiv", fontWeight = FontWeight.Bold)
                 }
             } else {
                 Icon(Icons.Default.WifiOff, contentDescription = null, tint = Theme.textSecondary, modifier = Modifier.size(36.dp))

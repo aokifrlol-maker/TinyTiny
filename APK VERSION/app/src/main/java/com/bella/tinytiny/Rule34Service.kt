@@ -39,10 +39,11 @@ import java.util.concurrent.TimeUnit
 
 enum class Rule34SubTab(val rawValue: String, val label: String) {
     ALL("all", "All"),
+    R34_VIDEO("r34video", "R34Video"),
     VIDEOS("videos", "Videos"),
     ANIMATED("animated", "Animated"),
     IMAGES("images", "Images"),
-    SAVED("saved", "Saved Tags")
+    SAVED("saved", "Saved")
 }
 
 @Serializable
@@ -243,6 +244,26 @@ object Rule34API {
             combinedBlocked.addAll(listOf("gay", "yaoi", "bara", "male_only", "males_only"))
         }
         val blocked = combinedBlocked.toList()
+
+        // Dedicated R34Video sub-channel: pure rule34video.com HD MP4 catalog + pre-resolve first 3 clips
+        if (subTab == Rule34SubTab.R34_VIDEO) {
+            val vQuery = userTags
+                .filterNot { it.startsWith("-") || it.startsWith("score:") || it.startsWith("sort:") || it.startsWith("user:") }
+                .joinToString(" ")
+            val r34vPosts = Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = sort, page = page + 1)
+            if (r34vPosts.isNotEmpty()) {
+                val toPre = r34vPosts.take(3)
+                launch(Dispatchers.IO) {
+                    for (item in toPre) {
+                        try { Rule34VideoAPI.resolvePlayableURLs(item) } catch (_: Throwable) {}
+                    }
+                }
+            }
+            return@coroutineScope GoonedFeedResponse(
+                posts = r34vPosts,
+                after = if (r34vPosts.isEmpty()) null else "${page + 1}"
+            )
+        }
 
         // R3: Handle Saved Tags sub-tab
         if (subTab == Rule34SubTab.SAVED && userTags.isEmpty()) {

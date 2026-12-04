@@ -100,6 +100,7 @@ struct UserData: Codable {
     var xSession = XAccountSession()
     var igSession = InstagramAccountSession()
     var redditSession = RedditAccountSession()
+    var pixivSession = PixivSession()
     var r34Credentials = Rule34Credentials()
     var algorithm = AlgorithmProfile()
     var removedLikedIDs: [String: Double] = [:]
@@ -110,7 +111,7 @@ struct UserData: Codable {
 
     enum CodingKeys: String, CodingKey {
         case liked, downloaded, followedSubreddits, followedUsers, followedXUsers, followedIGUsers, followedOFCreators
-        case recentFeeds, seenIDs, savedCursors, swipedTotal, settings, xSession, igSession, redditSession, r34Credentials, algorithm
+        case recentFeeds, seenIDs, savedCursors, swipedTotal, settings, xSession, igSession, redditSession, pixivSession, r34Credentials, algorithm
         case removedLikedIDs, removedDownloadedIDs, removedFollows
         case r34AiFilterMode, savedRule34Tags
     }
@@ -134,6 +135,7 @@ struct UserData: Codable {
         xSession = (try? c.decode(XAccountSession.self, forKey: .xSession)) ?? XAccountSession()
         igSession = (try? c.decode(InstagramAccountSession.self, forKey: .igSession)) ?? InstagramAccountSession()
         redditSession = (try? c.decode(RedditAccountSession.self, forKey: .redditSession)) ?? RedditAccountSession()
+        pixivSession = (try? c.decodeIfPresent(PixivSession.self, forKey: .pixivSession)) ?? PixivSession()
         r34Credentials = (try? c.decode(Rule34Credentials.self, forKey: .r34Credentials)) ?? Rule34Credentials()
         algorithm = (try? c.decode(AlgorithmProfile.self, forKey: .algorithm)) ?? AlgorithmProfile()
         removedLikedIDs = (try? c.decode([String: Double].self, forKey: .removedLikedIDs)) ?? [:]
@@ -167,6 +169,10 @@ final class UserStore: ObservableObject {
             if !oldValue.redditSession.isConnected && data.redditSession.isConnected {
                 data.removedFollows.removeValue(forKey: "session:reddit")
                 localAddedTimestamps["session:reddit"] = now
+            }
+            if !oldValue.pixivSession.isConnected && data.pixivSession.isConnected {
+                data.removedFollows.removeValue(forKey: "session:pixiv")
+                localAddedTimestamps["session:pixiv"] = now
             }
             MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
@@ -348,6 +354,7 @@ final class UserStore: ObservableObject {
             fresh.xSession = data.xSession
             fresh.igSession = data.igSession
             fresh.redditSession = data.redditSession
+            fresh.pixivSession = data.pixivSession
             fresh.r34Credentials = data.r34Credentials
         }
         if options.keepAlgorithm {
@@ -846,6 +853,32 @@ final class UserStore: ObservableObject {
         saveNow()
         LicenseManager.shared.scheduleCloudSync()
         Task { await RedditPersonalAPI.clearCookies() }
+    }
+
+    func updatePixivSession(_ session: PixivSession) {
+        let now = Date().timeIntervalSince1970
+        var next = data
+        next.pixivSession = session
+        if session.isConnected {
+            next.removedFollows.removeValue(forKey: "session:pixiv")
+            localAddedTimestamps["session:pixiv"] = now
+        }
+        data = next
+        saveNow()
+        LicenseManager.shared.scheduleCloudSync()
+    }
+
+    func disconnectPixiv() {
+        let now = Date().timeIntervalSince1970
+        var next = data
+        next.pixivSession = PixivSession()
+        next.removedFollows["session:pixiv"] = now
+        trimTombstones(&next.removedFollows)
+        localAddedTimestamps.removeValue(forKey: "session:pixiv")
+        data = next
+        saveNow()
+        LicenseManager.shared.scheduleCloudSync()
+        Task { await PixivAPI.clearCookies() }
     }
 
     // MARK: - Pick Up Where You Left Off (Swipe Tracking)
@@ -1833,7 +1866,7 @@ enum AdultContentClassifier {
         if post.isIGPost {
             return !containsSFWBlockedTerm(combinedText)
         }
-        if post.isOnlyFansPost || post.isLongVideoPost {
+        if post.isOnlyFansPost || post.isLongVideoPost || post.isPixivPost {
             return !containsSFWBlockedTerm(combinedText)
         }
 

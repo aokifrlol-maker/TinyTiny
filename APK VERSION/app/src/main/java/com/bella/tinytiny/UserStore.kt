@@ -110,6 +110,7 @@ data class UserData(
     var xSession: XAccountSession = XAccountSession(),
     var igSession: InstagramAccountSession = InstagramAccountSession(),
     var redditSession: RedditAccountSession = RedditAccountSession(),
+    var pixivSession: PixivSession = PixivSession(),
     var r34Credentials: Rule34Credentials = Rule34Credentials(),
     var algorithm: AlgorithmProfile = AlgorithmProfile(),
     var removedLikedIDs: Map<String, Double> = emptyMap(),
@@ -621,6 +622,33 @@ class UserStore private constructor() {
             cur.copy(redditSession = RedditAccountSession(), removedFollows = trimTombstones(nextRem))
         }
         RedditPersonalAPI.clearCookies()
+        saveNow()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun updatePixivSession(session: PixivSession) {
+        val now = System.currentTimeMillis() / 1000.0
+        data.update { cur ->
+            val nextRem = cur.removedFollows.toMutableMap()
+            if (session.isConnected) {
+                nextRem.remove("session:pixiv")
+                localAddedTimestamps["session:pixiv"] = now
+            }
+            cur.copy(pixivSession = session, removedFollows = nextRem)
+        }
+        saveNow()
+        LicenseManager.scheduleCloudSync()
+    }
+
+    fun disconnectPixiv() {
+        val now = System.currentTimeMillis() / 1000.0
+        data.update { cur ->
+            val nextRem = cur.removedFollows.toMutableMap()
+            nextRem["session:pixiv"] = now
+            localAddedTimestamps.remove("session:pixiv")
+            cur.copy(pixivSession = PixivSession(), removedFollows = trimTombstones(nextRem))
+        }
+        PixivAPI.clearCookies()
         saveNow()
         LicenseManager.scheduleCloudSync()
     }
@@ -1203,6 +1231,7 @@ class UserStore private constructor() {
             xSession = if (options.keepAccounts) cur.xSession else XAccountSession(),
             igSession = if (options.keepAccounts) cur.igSession else InstagramAccountSession(),
             redditSession = if (options.keepAccounts) cur.redditSession else RedditAccountSession(),
+            pixivSession = if (options.keepAccounts) cur.pixivSession else PixivSession(),
             r34Credentials = if (options.keepAccounts) cur.r34Credentials else Rule34Credentials(),
             algorithm = if (options.keepAlgorithm) cur.algorithm else AlgorithmProfile(),
             settings = cur.settings
