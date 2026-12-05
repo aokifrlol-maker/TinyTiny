@@ -2247,7 +2247,7 @@ struct GoonedSettingsModal: View {
     @State private var expandedSection: SettingsSection? = .accounts
 
     enum SettingsSection: String, Hashable {
-        case accounts, algorithm, playback, appearance, privacy, vault
+        case accounts, algorithm, playback, appearance, privacy, vault, igBot
     }
 
     private let delays = [3, 6, 10, 15]
@@ -3181,6 +3181,18 @@ struct GoonedSettingsModal: View {
                             }
                         }
 
+                        // 7. ADMIN-ONLY INSTAGRAM !goon BOT SECTION
+                        if license.isAdmin {
+                            settingsDropdown(
+                                .igBot,
+                                icon: "paperplane.circle.fill",
+                                title: "Instagram !goon Bot",
+                                summary: "Admin · DM Auto-Responder"
+                            ) {
+                                AdminIGBotSection()
+                            }
+                        }
+
                         // Version Status Footer
                         HStack(spacing: 8) {
                             Spacer()
@@ -3922,6 +3934,9 @@ struct CreatorProfileGridView: View {
     }
 
     private var isFollowed: Bool {
+        if let r34Tag = r34BookmarkTarget {
+            return store.isSavedRule34Tag(r34Tag)
+        }
         switch source {
         case .xUser(let u): return store.isFollowingXUser(u)
         case .igUser(let u): return store.isFollowingIGUser(u)
@@ -3933,6 +3948,7 @@ struct CreatorProfileGridView: View {
     }
 
     private var canFollow: Bool {
+        if r34BookmarkTarget != nil { return true }
         switch source {
         case .xUser, .igUser, .ofCreator, .user, .subreddit: return true
         default: return false
@@ -3941,6 +3957,10 @@ struct CreatorProfileGridView: View {
 
     private func toggleFollow() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if let r34Tag = r34BookmarkTarget {
+            store.toggleSavedRule34Tag(r34Tag)
+            return
+        }
         switch source {
         case .xUser(let u): store.toggleFollowXUser(u)
         case .igUser(let u): store.toggleFollowIGUser(u)
@@ -3990,19 +4010,6 @@ struct CreatorProfileGridView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
                                 .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: isFollowed)
-                        }
-                    } else if let r34Tag = r34BookmarkTarget {
-                        let isSaved = store.isSavedRule34Tag(r34Tag)
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            store.toggleSavedRule34Tag(r34Tag)
-                        } label: {
-                            Label(isSaved ? "Saved" : "Save Tag", systemImage: isSaved ? "bookmark.fill" : "bookmark")
-                                .font(.system(size: 12.5, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: isSaved)
                         }
                     }
                 }
@@ -4787,5 +4794,493 @@ struct Rule34MainGridView: View {
         }
         .foregroundStyle(.white)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+// MARK: - Admin Instagram !goon Bot Control Section
+
+struct AdminIGBotSection: View {
+    @EnvironmentObject var store: UserStore
+    @ObservedObject private var license = LicenseManager.shared
+
+    @State private var isLoading = false
+    @State private var isSaving = false
+    @State private var isTesting = false
+
+    @State private var enabled = false
+    @State private var online = false
+    @State private var loggedInHandle = ""
+    @State private var commandsServed = 0
+    @State private var mediaSent = 0
+    @State private var lastError: String? = nil
+
+    @State private var deliveryMode = "direct"
+    @State private var mediaCount = 5
+
+    @State private var igUsername = ""
+    @State private var igPassword = ""
+    @State private var hasIgPassword = false
+
+    @State private var hasXAuth = false
+    @State private var xAuthToken = ""
+    @State private var xCt0 = ""
+
+    @State private var hasR34Key = false
+    @State private var r34UserId = ""
+    @State private var r34ApiKey = ""
+
+    @State private var testTag = "nsfw"
+    @State private var statusBanner: String? = nil
+    @State private var testResultText: String? = nil
+
+    private var baseURL: String { LicenseManager.defaultServerURL }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            statusHeaderBlock
+            Divider().overlay(Color.white.opacity(0.12))
+            burnerAccountBlock
+            Divider().overlay(Color.white.opacity(0.12))
+            deliveryModeBlock
+            Divider().overlay(Color.white.opacity(0.12))
+            mediaSourcesBlock
+            Divider().overlay(Color.white.opacity(0.12))
+            actionsAndTestBlock
+        }
+        .task {
+            await loadStatus()
+        }
+    }
+
+    private var statusHeaderBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable !goon Bot")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundStyle(.white)
+                    Text("Replies to IG DMs with X & Rule34 media")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                Spacer()
+                Toggle("", isOn: $enabled)
+                    .labelsHidden()
+                    .tint(Theme.accent)
+            }
+
+            HStack(spacing: 8) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(online ? Color.green : Color.white.opacity(0.4))
+                        .frame(width: 7, height: 7)
+                    Text(online ? "Online" : "Offline")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(online ? Color.green : .white.opacity(0.7))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .liquidGlassCapsule()
+
+                if !loggedInHandle.isEmpty {
+                    Text("@\(loggedInHandle)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Text("\(commandsServed) replies · \(mediaSent) sent")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+
+            if let err = lastError, !err.isEmpty {
+                Text("Last error: \(err)")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.48))
+                    .lineLimit(3)
+            }
+        }
+    }
+
+    private var burnerAccountBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Burner IG Account")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white.opacity(0.9))
+
+            TextField("IG Username", text: $igUsername)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(size: 13.5))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            SecureField(hasIgPassword ? "Saved ••••••••" : "IG Password", text: $igPassword)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .font(.system(size: 13.5))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private var deliveryModeBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Delivery Mode")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer()
+                Text("\(mediaCount) items")
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    deliveryMode = "direct"
+                } label: {
+                    Text("Direct Media (\(mediaCount) items)")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: deliveryMode == "direct")
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    deliveryMode = "link"
+                } label: {
+                    Text("Gallery Link")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: deliveryMode == "link")
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var mediaSourcesBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Media Sources")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                Spacer()
+                Text("\(hasXAuth ? "𝕏 OK" : "𝕏 —") · \(hasR34Key ? "R34 OK" : "R34 —")")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    let sess = store.data.xSession
+                    if !sess.authToken.isEmpty { xAuthToken = sess.authToken }
+                    if !sess.ct0.isEmpty { xCt0 = sess.ct0 }
+                    statusBanner = sess.isConnected ? "Filled from connected 𝕏 account" : "Connect 𝕏 in Accounts first"
+                } label: {
+                    Text("Use My Connected 𝕏")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let creds = store.data.r34Credentials
+                    r34UserId = creds.effectiveUserId
+                    r34ApiKey = creds.effectiveApiKey
+                    statusBanner = "Filled from connected Rule34 credentials"
+                } label: {
+                    Text("Use My Connected R34")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Group {
+                TextField("Rule34 User ID", text: $r34UserId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                SecureField(hasR34Key ? "Rule34 API Key (Saved ••••••••)" : "Rule34 API Key", text: $r34ApiKey)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                SecureField(hasXAuth ? "X auth_token (Saved ••••••••)" : "X auth_token", text: $xAuthToken)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                SecureField(hasXAuth ? "X ct0 (Saved ••••••••)" : "X ct0", text: $xCt0)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private var actionsAndTestBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    Task { await saveConfig() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isSaving {
+                            ProgressView().tint(.white).scaleEffect(0.8)
+                        }
+                        Text(isSaving ? "Saving..." : "Save & Apply")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: true)
+                }
+                .buttonStyle(.plain)
+                .disabled(isSaving)
+
+                Button {
+                    Task { await loadStatus() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .liquidGlassCircle(tinted: store.data.settings.tintedGlass)
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+            }
+
+            if let msg = statusBanner, !msg.isEmpty {
+                Text(msg)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+            }
+
+            HStack(spacing: 8) {
+                TextField("#tag (e.g. nsfw)", text: $testTag)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                Button {
+                    Task { await runDryTest() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isTesting {
+                            ProgressView().tint(.white).scaleEffect(0.75)
+                        }
+                        Text(isTesting ? "Testing" : "Test #tag")
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
+                }
+                .buttonStyle(.plain)
+                .disabled(isTesting)
+            }
+
+            if let res = testResultText, !res.isEmpty {
+                Text(res)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accentBright)
+            }
+        }
+    }
+
+    private func loadStatus() async {
+        let key = license.status.licenseKey
+        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot") else { return }
+        isLoading = true
+        defer { isLoading = false }
+
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue(key, forHTTPHeaderField: "X-License-Key")
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                statusBanner = "Could not load IG Bot status"
+                return
+            }
+            let cfg = (obj["config"] as? [String: Any]) ?? obj
+            let st = (obj["status"] as? [String: Any]) ?? obj
+
+            enabled = (cfg["enabled"] as? Bool) ?? enabled
+            deliveryMode = (cfg["deliveryMode"] as? String) ?? "direct"
+            mediaCount = (cfg["resultsPerCommand"] as? Int) ?? (cfg["mediaCount"] as? Int) ?? 5
+
+            if let igObj = cfg["ig"] as? [String: Any] {
+                igUsername = (igObj["username"] as? String) ?? ""
+                hasIgPassword = (igObj["hasPassword"] as? Bool) ?? false
+            } else {
+                igUsername = (cfg["igUsername"] as? String) ?? igUsername
+                hasIgPassword = (cfg["hasIgPassword"] as? Bool) ?? hasIgPassword
+            }
+
+            if let xObj = cfg["x"] as? [String: Any] {
+                hasXAuth = (xObj["hasAuth"] as? Bool) ?? false
+            } else {
+                hasXAuth = (cfg["hasXAuth"] as? Bool) ?? hasXAuth
+            }
+
+            if let r34Obj = cfg["rule34"] as? [String: Any] {
+                r34UserId = (r34Obj["userId"] as? String) ?? ""
+                hasR34Key = (r34Obj["hasApiKey"] as? Bool) ?? false
+            } else {
+                hasR34Key = (cfg["hasR34Key"] as? Bool) ?? hasR34Key
+            }
+
+            online = (st["running"] as? Bool) ?? (st["online"] as? Bool) ?? false
+            loggedInHandle = (st["loggedInAs"] as? String) ?? (st["loggedIn"] as? String) ?? ""
+            commandsServed = (st["commandsServed"] as? Int) ?? 0
+            mediaSent = (st["mediaSent"] as? Int) ?? 0
+            lastError = st["lastError"] as? String
+        } catch {
+            statusBanner = "Load failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func saveConfig() async {
+        let key = license.status.licenseKey
+        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot") else { return }
+        isSaving = true
+        defer { isSaving = false }
+
+        var igDict: [String: Any] = [
+            "username": igUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        let trimmedPass = igPassword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPass.isEmpty { igDict["password"] = trimmedPass }
+
+        var xDict: [String: Any] = [:]
+        let trimmedXAuth = xAuthToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedXCt0 = xCt0.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedXAuth.isEmpty { xDict["authToken"] = trimmedXAuth }
+        if !trimmedXCt0.isEmpty { xDict["ct0"] = trimmedXCt0 }
+
+        var r34Dict: [String: Any] = [
+            "userId": r34UserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        let trimmedR34Key = r34ApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedR34Key.isEmpty { r34Dict["apiKey"] = trimmedR34Key }
+
+        var payload: [String: Any] = [
+            "enabled": enabled,
+            "deliveryMode": deliveryMode,
+            "resultsPerCommand": mediaCount,
+            "mediaCount": mediaCount,
+            "ig": igDict,
+            "rule34": r34Dict
+        ]
+        if !xDict.isEmpty {
+            payload["x"] = xDict
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 15
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(key, forHTTPHeaderField: "X-License-Key")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (obj["ok"] as? Bool) == true else {
+                statusBanner = "Save failed"
+                return
+            }
+            igPassword = ""
+            xAuthToken = ""
+            xCt0 = ""
+            r34ApiKey = ""
+            statusBanner = "Saved & synced live!"
+            await loadStatus()
+        } catch {
+            statusBanner = "Save error: \(error.localizedDescription)"
+        }
+    }
+
+    private func runDryTest() async {
+        let key = license.status.licenseKey
+        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot/test") else { return }
+        isTesting = true
+        defer { isTesting = false }
+
+        let clean = testTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tagOnly = clean.hasPrefix("#") ? String(clean.dropFirst()) : (clean.isEmpty ? "nsfw" : clean)
+        let command = clean.hasPrefix("!") ? clean : "!goon #\(tagOnly)"
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(key, forHTTPHeaderField: "X-License-Key")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "command": command,
+            "tag": tagOnly
+        ])
+
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                testResultText = "Test failed (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))"
+                return
+            }
+            if (obj["ok"] as? Bool) == true {
+                let count = (obj["count"] as? Int) ?? 0
+                let items = (obj["items"] as? [[String: Any]]) ?? []
+                let r34Count = items.filter { ($0["source"] as? String)?.lowercased().contains("rule34") == true }.count
+                let xCount = items.filter { ($0["source"] as? String)?.lowercased() == "x" }.count
+                testResultText = "Found \(count) items (Rule34: \(r34Count) · 𝕏: \(xCount))"
+            } else {
+                testResultText = "Test error: \((obj["error"] as? String) ?? "unknown")"
+            }
+        } catch {
+            testResultText = "Test error: \(error.localizedDescription)"
+        }
     }
 }

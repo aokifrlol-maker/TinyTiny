@@ -362,6 +362,7 @@ struct GoonedMainShell: View {
     @State private var r34GridMode: Bool = false
     @State private var showR34FilterBar: Bool = false
     @State private var pixivSubChannel: PixivSubChannel = .forYou
+    @State private var followingPlatformFilter: FollowingPlatformFilter = .all
     @State private var showColdStartPicker: Bool = false
     @State private var slotPostIDs: [HomeChannel: String] = [:]
     @State private var customBackStack: [CustomBackHistoryItem] = []
@@ -1311,7 +1312,9 @@ struct GoonedMainShell: View {
             .padding(.top, 8)
 
             // Secondary sub-feed switcher directly beneath the centered channel
-            if activeChannel == .forYou {
+            if activeChannel == .following {
+                followingPlatformFilterBar
+            } else if activeChannel == .forYou {
                 forYouSessionModeBar
             } else if activeChannel == .rule34 {
                 rule34SubChannelBar
@@ -1545,6 +1548,70 @@ struct GoonedMainShell: View {
         }
         .buttonStyle(ScalePressButtonStyle())
         .id(id)
+    }
+
+    private var availableFollowingPlatforms: [FollowingPlatformFilter] {
+        var platforms: [FollowingPlatformFilter] = []
+        if !store.data.followedXUsers.isEmpty || store.data.xSession.isConnected {
+            platforms.append(.x)
+        }
+        if !store.data.followedSubreddits.isEmpty || !store.data.followedUsers.isEmpty || store.data.redditSession.isConnected {
+            platforms.append(.reddit)
+        }
+        if !store.data.savedRule34Tags.isEmpty {
+            platforms.append(.rule34)
+        }
+        if !store.data.followedIGUsers.isEmpty || store.data.igSession.isConnected {
+            platforms.append(.instagram)
+        }
+        if !store.data.followedOFCreators.isEmpty {
+            platforms.append(.onlyfans)
+        }
+        if store.data.pixivSession.isConnected {
+            platforms.append(.pixiv)
+        }
+        return platforms
+    }
+
+    /// Dynamic Following Platform Filter Bar — shows All + only platforms where the user follows creators or is connected.
+    @ViewBuilder
+    private var followingPlatformFilterBar: some View {
+        let platforms = availableFollowingPlatforms
+        if !platforms.isEmpty {
+            let options: [FollowingPlatformFilter] = [.all] + platforms
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(options) { filter in
+                        let active = followingPlatformFilter == filter
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            followingPlatformFilter = filter
+                            slotPostIDs[.following] = nil
+                            followingModel.setFollowingPlatformFilter(filter)
+                        } label: {
+                            Text(filter.label)
+                                .font(.system(size: filter == .all ? 12.5 : 13, weight: active ? .bold : .semibold, design: filter == .all ? .default : .rounded))
+                                .foregroundStyle(active ? .white : .white.opacity(0.66))
+                                .padding(.horizontal, filter == .all ? 12 : 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(active ? Color.white.opacity(0.22) : Color.clear)
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(active ? Color.white.opacity(0.45) : Color.clear, lineWidth: 1)
+                                        )
+                                )
+                        }
+                        .buttonStyle(ScalePressButtonStyle())
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .liquidGlassCapsule(tinted: tinted)
+            .padding(.horizontal, 14)
+        }
     }
 
     /// U3: Compact Session Mode / Vibe Switcher Pill in For You header (Incognito pauses learning).

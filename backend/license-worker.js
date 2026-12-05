@@ -3887,6 +3887,131 @@ export default {
       );
     }
 
+    if (request.method === "GET" && path.startsWith("/g/")) {
+      const id = path.slice(3).replace(/[^a-zA-Z0-9_-]/g, "");
+      if (!id || !env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return new Response("Expired or not found", { status: 404 });
+      const up = await vpsFetch(env, `/vps/gallery/${encodeURIComponent(id)}`);
+      if (!up.ok) return new Response("Gallery expired or not found", { status: 404 });
+      const data = await up.json().catch(() => null);
+      const gal = data?.gallery;
+      if (!gal) return new Response("Not found", { status: 404 });
+      const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      const cards = (gal.items || []).map((it) => {
+        const media = it.mediaType === "video"
+          ? `<video controls playsinline preload="metadata" poster="${esc(it.thumbUrl)}" src="${esc(it.url)}" style="width:100%;max-height:75vh;border-radius:14px;background:#000"></video>`
+          : `<img src="${esc(it.url)}" loading="lazy" style="width:100%;border-radius:14px;display:block">`;
+        return `<div style="background:#111;border:1px solid rgba(255,255,255,0.08);border-radius:18px;padding:12px;margin-bottom:16px">${media}<div style="margin-top:8px;font-size:12px;color:#a1a1a6">${esc(it.source?.toUpperCase())} · ${esc(it.title)}</div></div>`;
+      }).join("");
+      return new Response(
+        `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Private Drop</title></head><body style="margin:0;background:#000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px;max-width:560px;margin-inline:auto"><h2 style="font-size:18px;margin:4px 0 14px">${esc((gal.tags || []).map((t) => "#" + t).join(" "))}</h2>${cards}</body></html>`,
+        { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
+      );
+    }
+
+    if (path === "/v1/admin/ig-bot" || path === "/v1/admin/ig-bot/test") {
+      const dashAdmin = await requireAdminDashboardKey(request, env);
+      const licHeader = request.headers.get("X-License-Key") || "";
+      const licRec = licHeader ? await getLicense(env, licHeader) : null;
+      const isAuth = Boolean(dashAdmin) || isAdminApiAuthorized(request, env) || Boolean(licRec && licRec.isAdmin && !licRec.revoked);
+      if (!isAuth) return json({ ok: false, error: "unauthorized" }, 403);
+
+      const loadStored = async () => {
+        const raw = await kvGet(env, "config:ig_bot");
+        try { return raw ? JSON.parse(raw) : {}; } catch { return {}; }
+      };
+      const mask = (s) => (s && s.length > 4 ? `••••${s.slice(-4)}` : (s ? "••••" : ""));
+
+      if (request.method === "GET" && path === "/v1/admin/ig-bot") {
+        const cfg = await loadStored();
+        let vpsStatus = { running: false, enabled: Boolean(cfg.enabled) };
+        if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+          const sr = await vpsFetch(env, "/vps/ig-bot/status").catch(() => null);
+          if (sr && sr.ok) {
+            const sj = await sr.json().catch(() => null);
+            if (sj?.status) vpsStatus = sj.status;
+          }
+        }
+        return json({
+          ok: true,
+          config: {
+            enabled: Boolean(cfg.enabled),
+            deliveryMode: cfg.deliveryMode === "link" ? "link" : "direct",
+            commandPrefix: cfg.commandPrefix || "!goon",
+            resultsPerCommand: Number(cfg.resultsPerCommand || 5),
+            cooldownSec: Number(cfg.cooldownSec || 30),
+            pollIntervalSec: Number(cfg.pollIntervalSec || 12),
+            sources: { x: cfg.sources?.x !== false, rule34: cfg.sources?.rule34 !== false },
+            ig: { username: cfg.ig?.username || "", hasPassword: Boolean(cfg.ig?.password), passwordMasked: mask(cfg.ig?.password) },
+            x: { hasAuth: Boolean(cfg.x?.authToken && cfg.x?.ct0), authMasked: mask(cfg.x?.authToken), ct0Masked: mask(cfg.x?.ct0) },
+            rule34: { userId: cfg.rule34?.userId || "", hasApiKey: Boolean(cfg.rule34?.apiKey), apiKeyMasked: mask(cfg.rule34?.apiKey) },
+          },
+          status: vpsStatus,
+        });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/ig-bot") {
+        const body = await request.json().catch(() => ({}));
+        const cur = await loadStored();
+        const next = {
+          enabled: body.enabled !== undefined ? Boolean(body.enabled) : Boolean(cur.enabled),
+          deliveryMode: body.deliveryMode === "link" ? "link" : (body.deliveryMode === "direct" ? "direct" : (cur.deliveryMode || "direct")),
+          commandPrefix: String(body.commandPrefix || cur.commandPrefix || "!goon").trim() || "!goon",
+          resultsPerCommand: Math.min(Math.max(Number(body.resultsPerCommand ?? cur.resultsPerCommand ?? 5) || 5, 1), 8),
+          cooldownSec: Math.min(Math.max(Number(body.cooldownSec ?? cur.cooldownSec ?? 30) || 30, 5), 300),
+          pollIntervalSec: Math.min(Math.max(Number(body.pollIntervalSec ?? cur.pollIntervalSec ?? 12) || 12, 6), 60),
+          sources: {
+            x: body.sources?.x !== undefined ? Boolean(body.sources.x) : (cur.sources?.x !== false),
+            rule34: body.sources?.rule34 !== undefined ? Boolean(body.sources.rule34) : (cur.sources?.rule34 !== false),
+          },
+          ig: {
+            username: body.ig?.username !== undefined ? String(body.ig.username).replace(/^@/, "").trim() : (cur.ig?.username || ""),
+            password: (body.ig?.password && String(body.ig.password).trim()) ? String(body.ig.password).trim() : (cur.ig?.password || ""),
+          },
+          x: {
+            authToken: (body.x?.authToken && String(body.x.authToken).trim()) ? String(body.x.authToken).trim() : (cur.x?.authToken || ""),
+            ct0: (body.x?.ct0 && String(body.x.ct0).trim()) ? String(body.x.ct0).trim() : (cur.x?.ct0 || ""),
+          },
+          rule34: {
+            userId: body.rule34?.userId !== undefined ? String(body.rule34.userId).trim() : (cur.rule34?.userId || ""),
+            apiKey: (body.rule34?.apiKey && String(body.rule34.apiKey).trim()) ? String(body.rule34.apiKey).trim() : (cur.rule34?.apiKey || ""),
+          },
+          updatedAt: Math.floor(Date.now() / 1000),
+        };
+        await kvPut(env, "config:ig_bot", JSON.stringify(next));
+        let vpsStatus = null;
+        if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+          const sr = await vpsFetch(env, "/vps/ig-bot/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(next),
+          }).catch(() => null);
+          if (sr && sr.ok) {
+            const sj = await sr.json().catch(() => null);
+            vpsStatus = sj?.status || null;
+          }
+        }
+        return json({ ok: true, status: vpsStatus });
+      }
+
+      if (request.method === "POST" && path === "/v1/admin/ig-bot/test") {
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+        const body = await request.json().catch(() => ({}));
+        const cur = await loadStored();
+        // Ensure VPS has latest creds before dry-run test
+        await vpsFetch(env, "/vps/ig-bot/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(cur),
+        }).catch(() => null);
+        const up = await vpsFetch(env, "/vps/ig-bot/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: body.command || "!goon #nsfw", count: Number(cur.resultsPerCommand || 5) }),
+        });
+        return new Response(up.body, { status: up.status, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
+      }
+    }
+
     if (request.method === "POST" && path === "/v1/admin/deliver-builds") {
       if (!isAdminApiAuthorized(request, env)) {
         return json({ ok: false, error: "unauthorized" }, 403);
@@ -3972,9 +4097,9 @@ export default {
       const cfg = await getRemoteConfig(env);
       return json({
         ok: true,
-        latestVersion: "2.2.0",
+        latestVersion: "2.3.0",
         minVersion: cfg.minVersion || null,
-        releaseNotes: "Pixiv & Pixiv FANBOX (with Ugoira MP4, EN<->JP Algorithm Bridge, & For You mixing), Dedicated R34Video Sub-Channel + Redesigned R34 Bar, Image Centering Fix, & Multiview Overlay Fix.",
+        releaseNotes: "Pixiv & FANBOX fixed, instant <1s feed loading, R34Video WARP resolver, Following platform filter bar, Rule34 Follow button, & Instagram !goon Auto-Responder Bot.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
@@ -6132,6 +6257,7 @@ function renderAdminDashboardHTML() {
         <a href="#licenses">Licenses</a>
         <a href="#watchit">Watchit</a>
         <a href="#seedr">Seedr</a>
+      <a href="#ig-bot">IG Bot</a>
         <a href="#diagnostics">Diagnostics</a>
       </nav>
 
@@ -6304,6 +6430,58 @@ function renderAdminDashboardHTML() {
             <button type="button" class="btn btn-ghost" id="seedrResetBtn" title="Revert to Worker default environment secret">Reset Default</button>
           </div>
           <div id="seedrOut" class="hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Instagram !goon Auto-Responder Bot Section -->
+    <section id="ig-bot" class="band">
+      <div class="container reveal">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Instagram !goon Bot</h2>
+            <p class="section-desc">24/7 burner-account DM auto-responder. Users DM <code>!goon #tag</code> and the bot sends 5 videos or images directly from X &amp; Rule34.</p>
+          </div>
+          <div class="row-actions">
+            <label class="btn btn-ghost btn-sm" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
+              <input type="checkbox" id="igBotEnabled" style="accent-color:#ff2d55;width:16px;height:16px">
+              <span id="igBotToggleLabel">Bot Off</span>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm" id="igBotRefreshBtn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="telemetry-strip" id="igBotStats" style="margin-bottom:24px">
+          <div class="metric"><div class="metric-label">Status</div><div class="metric-value" id="igBotStateVal">Stopped</div><div class="metric-sub" id="igBotAcctSub">No burner account linked</div></div>
+          <div class="metric"><div class="metric-label">Commands Served</div><div class="metric-value" id="igBotCmdVal">0</div><div class="metric-sub" id="igBotLastCmd">Waiting for !goon #tag</div></div>
+          <div class="metric"><div class="metric-label">Delivery</div><div class="metric-value" id="igBotModeVal">Direct Media</div><div class="metric-sub">5 permanent videos/images</div></div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-label">Burner Instagram Login &amp; Source Credentials</div>
+          <div class="composer-row" style="margin-bottom:10px">
+            <input id="igBotUser" class="field" autocomplete="off" placeholder="Burner IG username" style="flex:1;min-width:170px">
+            <input id="igBotPass" class="field" type="password" autocomplete="new-password" placeholder="Burner IG password (leave blank to keep)" style="flex:1;min-width:200px">
+            <select id="igBotDelivery" class="field" style="min-width:170px">
+              <option value="direct">Direct Media (5 Videos/Images)</option>
+              <option value="link">Private Gallery Link (/g/...)</option>
+            </select>
+            <input id="igBotCount" class="field" type="number" min="1" max="8" value="5" style="width:90px" title="Items per command">
+          </div>
+          <div class="composer-row" style="margin-bottom:10px">
+            <input id="igBotXAuth" class="field" type="password" autocomplete="new-password" placeholder="X auth_token (leave blank to keep)" style="flex:1;min-width:180px">
+            <input id="igBotXCt0" class="field" type="password" autocomplete="new-password" placeholder="X ct0 (leave blank to keep)" style="flex:1;min-width:180px">
+          </div>
+          <div class="composer-row" style="margin-bottom:10px">
+            <input id="igBotR34Uid" class="field" autocomplete="off" placeholder="Rule34 User ID" style="flex:1;min-width:150px">
+            <input id="igBotR34Key" class="field" type="password" autocomplete="new-password" placeholder="Rule34 API Key (leave blank to keep)" style="flex:2;min-width:220px">
+            <button type="button" class="btn btn-primary" id="igBotSaveBtn">Save &amp; Sync Live</button>
+          </div>
+          <div class="composer-row">
+            <input id="igBotTestCmd" class="field" value="!goon #nsfw" placeholder="!goon #tag" style="flex:1;min-width:180px">
+            <button type="button" class="btn btn-ghost" id="igBotTestBtn">Test Dry Run</button>
+          </div>
+          <div id="igBotOut" class="hidden" style="margin-top:10px;font-size:13px;color:#a1a1a6"></div>
         </div>
       </div>
     </section>
@@ -7158,6 +7336,85 @@ const noteEl = document.getElementById("genNote");
 if (noteEl) noteEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); genKey(); } });
 const spEl = document.getElementById("seedrPass");
 if (spEl) spEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveSeedrAccount(); } });
+
+async function loadIgBot() {
+  try {
+    const r = await api("/v1/admin/ig-bot");
+    if (!r || !r.ok) return;
+    const c = r.config || {};
+    const s = r.status || {};
+    const enEl = document.getElementById("igBotEnabled");
+    if (enEl) enEl.checked = Boolean(c.enabled);
+    const lbl = document.getElementById("igBotToggleLabel");
+    if (lbl) lbl.textContent = c.enabled ? "Bot On" : "Bot Off";
+    const stVal = document.getElementById("igBotStateVal");
+    if (stVal) stVal.textContent = s.running ? "Running" : (c.enabled ? "Starting..." : "Stopped");
+    const acctSub = document.getElementById("igBotAcctSub");
+    if (acctSub) acctSub.textContent = s.lastError ? ("Err: " + s.lastError) : (s.loggedInAs ? ("@" + s.loggedInAs) : (c.ig?.username ? ("@" + c.ig.username) : "No burner account linked"));
+    const cmdVal = document.getElementById("igBotCmdVal");
+    if (cmdVal) cmdVal.textContent = String(s.commandsServed || 0);
+    const lastCmd = document.getElementById("igBotLastCmd");
+    if (lastCmd) lastCmd.textContent = s.lastCommand || "Waiting for !goon #tag";
+    const modeVal = document.getElementById("igBotModeVal");
+    if (modeVal) modeVal.textContent = c.deliveryMode === "link" ? "Gallery Link" : "Direct Media";
+    const uEl = document.getElementById("igBotUser");
+    if (uEl && !uEl.value) uEl.value = c.ig?.username || "";
+    const delEl = document.getElementById("igBotDelivery");
+    if (delEl) delEl.value = c.deliveryMode === "link" ? "link" : "direct";
+    const cntEl = document.getElementById("igBotCount");
+    if (cntEl) cntEl.value = String(c.resultsPerCommand || 5);
+    const r34u = document.getElementById("igBotR34Uid");
+    if (r34u && !r34u.value) r34u.value = c.rule34?.userId || "";
+  } catch {}
+}
+
+async function saveIgBot() {
+  const out = document.getElementById("igBotOut");
+  if (out) { out.classList.remove("hidden"); out.textContent = "Saving & syncing live to VPS..."; }
+  const payload = {
+    enabled: Boolean(document.getElementById("igBotEnabled")?.checked),
+    deliveryMode: document.getElementById("igBotDelivery")?.value || "direct",
+    resultsPerCommand: Number(document.getElementById("igBotCount")?.value || 5),
+    ig: {
+      username: document.getElementById("igBotUser")?.value || "",
+      password: document.getElementById("igBotPass")?.value || "",
+    },
+    x: {
+      authToken: document.getElementById("igBotXAuth")?.value || "",
+      ct0: document.getElementById("igBotXCt0")?.value || "",
+    },
+    rule34: {
+      userId: document.getElementById("igBotR34Uid")?.value || "",
+      apiKey: document.getElementById("igBotR34Key")?.value || "",
+    },
+  };
+  try {
+    const r = await api("/v1/admin/ig-bot", { method: "POST", body: JSON.stringify(payload) });
+    if (out) out.textContent = r?.ok ? "Saved & synced live to VPS!" : ("Save failed: " + (r?.error || "unknown"));
+    ["igBotPass", "igBotXAuth", "igBotXCt0", "igBotR34Key"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
+    await loadIgBot();
+  } catch (e) {
+    if (out) out.textContent = "Error: " + String(e);
+  }
+}
+
+async function testIgBot() {
+  const out = document.getElementById("igBotOut");
+  const cmd = document.getElementById("igBotTestCmd")?.value || "!goon #nsfw";
+  if (out) { out.classList.remove("hidden"); out.textContent = "Testing " + cmd + "..."; }
+  try {
+    const r = await api("/v1/admin/ig-bot/test", { method: "POST", body: JSON.stringify({ command: cmd }) });
+    if (out) out.textContent = r?.ok ? ("Matched " + (r.count || 0) + " items (" + (r.tags || []).join(", ") + ")" + (r.galleryUrl ? (" · Preview: " + r.galleryUrl) : "")) : ("Test failed: " + (r?.error || "error"));
+  } catch (e) {
+    if (out) out.textContent = "Test error: " + String(e);
+  }
+}
+
+document.getElementById("igBotEnabled")?.addEventListener("change", saveIgBot);
+document.getElementById("igBotSaveBtn")?.addEventListener("click", saveIgBot);
+document.getElementById("igBotRefreshBtn")?.addEventListener("click", loadIgBot);
+document.getElementById("igBotTestBtn")?.addEventListener("click", testIgBot);
+if (adminKey()) { setTimeout(loadIgBot, 600); }
 
 // Track active nav section on scroll
 window.addEventListener("scroll", () => {

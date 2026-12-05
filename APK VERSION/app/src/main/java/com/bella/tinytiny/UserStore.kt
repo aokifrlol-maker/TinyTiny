@@ -163,9 +163,17 @@ class UserStore private constructor() {
             UserData()
         }
         suppressSaveDueToDecryptError = decryptFailed
-        seenList.addAll(loaded.seenIDs)
-        seenSet.addAll(loaded.seenIDs)
-        data.value = sanitizeLoadedData(loaded)
+        val cleanedSeen = loaded.seenIDs.filterNot { key ->
+            key.contains("tinytiny-license.aokifrlol.workers.dev/v1/media/proxy", ignoreCase = true) ||
+                key.contains("tinytiny-license.aokifrlol.workers.dev/v1/pixiv/ugoira", ignoreCase = true) ||
+                key.contains("35-194-63-161.sslip.io/vps/media/proxy", ignoreCase = true)
+        }
+        val purgedPoisonedSeen = cleanedSeen.size != loaded.seenIDs.size
+        val loadedClean = if (purgedPoisonedSeen) loaded.copy(seenIDs = cleanedSeen) else loaded
+        seenList.addAll(cleanedSeen)
+        seenSet.addAll(cleanedSeen)
+        data.value = sanitizeLoadedData(loadedClean)
+        if (purgedPoisonedSeen) scheduleSave()
         MediaRoutingPrefs.syncFrom(data.value.settings)
         scope.launch {
             sanitizeLearnedProfile()

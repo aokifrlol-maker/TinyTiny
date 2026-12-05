@@ -28,6 +28,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
@@ -316,9 +317,11 @@ object Rule34API {
 
         // R2 + R3: Include rule34video.com in VIDEOS (primary) and ALL (interleaved)
         val shouldIncludeR34Video = (subTab == Rule34SubTab.VIDEOS || (subTab == Rule34SubTab.ALL && !soundOnly && minScore == 0)) && aiFilterMode != "only"
-        val r34vDef = if (shouldIncludeR34Video) async {
+        val r34vDef: kotlinx.coroutines.Deferred<List<Gif>>? = if (shouldIncludeR34Video) async {
             val vQuery = cleanUserTagString.split(" ").filterNot { it.startsWith("-") || it.startsWith("score:") || it.startsWith("sort:") || it.startsWith("user:") }.joinToString(" ")
-            Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = sort, page = page + 1)
+            withTimeoutOrNull(2000L) {
+                Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = sort, page = page + 1)
+            } ?: emptyList()
         } else null
 
         if (credentials.isConnected) {

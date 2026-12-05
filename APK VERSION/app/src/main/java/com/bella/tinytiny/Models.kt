@@ -164,6 +164,7 @@ data class Gif(
 
     val canonicalDedupeKey: String
         get() {
+            if (isPixivPost) return "pixiv_$id"
             if (isIGPost) {
                 if (!permalink.isNullOrEmpty()) {
                     try {
@@ -178,8 +179,10 @@ data class Gif(
             MediaMetaRegistry.canonicalMediaFingerprint(this)?.let { return it }
             val media = muxedUrlHd ?: muxedUrl ?: mediaUrl ?: posterUrl
             if (!media.isNullOrEmpty()) {
+                if (media.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_$id"
+                val unwrapped = unwrapProxyUrl(media)
                 try {
-                    val u = URI(media)
+                    val u = URI(unwrapped)
                     val host = u.host
                     if (!host.isNullOrEmpty()) {
                         val norm = normalizedMediaDedupeKey(host, u.path ?: "")
@@ -189,8 +192,10 @@ data class Gif(
             }
             val poster = posterUrl ?: thumbnailUrl
             if (!poster.isNullOrEmpty()) {
+                if (poster.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_$id"
+                val unwrapped = unwrapProxyUrl(poster)
                 try {
-                    val u = URI(poster)
+                    val u = URI(unwrapped)
                     val host = u.host
                     if (!host.isNullOrEmpty()) {
                         val norm = normalizedMediaDedupeKey(host, u.path ?: "")
@@ -326,7 +331,25 @@ data class Gif(
                 lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") ||
                 lower.contains("eporner.com") || lower.contains("phncdn.com") ||
                 lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") ||
-                lower.contains("rule34video.com/get_file")
+                lower.contains("rule34video.com/get_file") || lower.contains("/v1/pixiv/ugoira")
+        }
+
+        fun unwrapProxyUrl(raw: String): String {
+            return try {
+                val parsed = android.net.Uri.parse(raw)
+                val path = parsed.path?.lowercase() ?: ""
+                if (path.contains("/v1/media/proxy") || path.contains("/v1/media/faststart") ||
+                    path.contains("/v1/media/reddit-mux") || path.contains("/vps/media/proxy") ||
+                    path.contains("/vps/media/faststart") || path.contains("/vps/media/reddit-mux")
+                ) {
+                    val inner = parsed.getQueryParameter("url") ?: parsed.getQueryParameter("video")
+                    if (!inner.isNullOrBlank()) inner else raw
+                } else {
+                    raw
+                }
+            } catch (_: Throwable) {
+                raw
+            }
         }
 
         fun isRenderableImageURLString(s: String): Boolean {
@@ -615,10 +638,12 @@ object MediaMetaRegistry {
     }
 
     fun canonicalMediaFingerprint(gif: Gif): String? {
+        if (gif.isPixivPost) return "pixiv_${gif.id}"
         fingerprintsById[gif.id]?.let { return it }
         val firstAlbum = albumItemsById[gif.id]?.firstOrNull()?.url ?: return null
+        if (firstAlbum.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_${gif.id}"
         return try {
-            val u = URI(firstAlbum)
+            val u = URI(Gif.unwrapProxyUrl(firstAlbum))
             "album_${u.host}_${u.path?.substringBeforeLast('.')}"
         } catch (_: Throwable) {
             null

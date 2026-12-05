@@ -944,6 +944,15 @@ fun GoonedMainShell() {
                     }
                 }
 
+                // Following Platform Filter Bar (All + only platforms where user follows >= 1 creator or has connected account)
+                if (activeChannel == HomeChannel.FOLLOWING && !hasAnyOverlayOrBack) {
+                    FollowingPlatformFilterBar(
+                        userData = userData,
+                        followingModel = followingModel,
+                        tinted = tinted
+                    )
+                }
+
                 // U3: Session Mode / Vibe Switcher pill in For You header
                 if (activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack) {
                     Row(
@@ -1363,5 +1372,77 @@ private fun DockButton(
             tint = if (active) Color.White else Color.White.copy(alpha = 0.65f),
             modifier = Modifier.size(20.dp)
         )
+    }
+}
+
+@Composable
+private fun FollowingPlatformFilterBar(
+    userData: UserData,
+    followingModel: FeedModel,
+    tinted: Boolean
+) {
+    val followingFilter by followingModel.followingPlatformFilter.collectAsState()
+    val hasX = userData.followedXUsers.isNotEmpty() || userData.xSession.isConnected
+    val hasReddit = userData.followedUsers.isNotEmpty() || userData.followedSubreddits.isNotEmpty() || userData.redditSession.isConnected
+    val hasR34 = userData.savedRule34Tags.isNotEmpty()
+    val hasIG = userData.followedIGUsers.isNotEmpty() || userData.igSession.isConnected
+    val hasOF = userData.followedOFCreators.isNotEmpty()
+    val hasPixiv = userData.pixivSession.isConnected
+    val hasAnyPlatform = hasX || hasReddit || hasR34 || hasIG || hasOF || hasPixiv
+    if (!hasAnyPlatform) return
+
+    val activeFilters = buildList {
+        add(FollowingPlatformFilter.ALL)
+        if (hasX) add(FollowingPlatformFilter.X)
+        if (hasReddit) add(FollowingPlatformFilter.REDDIT)
+        if (hasR34) add(FollowingPlatformFilter.RULE34)
+        if (hasIG) add(FollowingPlatformFilter.INSTAGRAM)
+        if (hasOF) add(FollowingPlatformFilter.ONLYFANS)
+        if (hasPixiv) add(FollowingPlatformFilter.PIXIV)
+    }
+    Row(
+        modifier = Modifier
+            .padding(horizontal = 14.dp, vertical = 2.dp)
+            .liquidGlassCapsule(tinted = tinted)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        activeFilters.forEach { pf ->
+            val isAct = followingFilter == pf
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (isAct) Color.White.copy(0.24f) else Color.Transparent)
+                    .then(
+                        if (isAct) Modifier.border(1.dp, Color.White.copy(0.55f), CircleShape)
+                        else Modifier
+                    )
+                    .clickable { followingModel.setFollowingPlatformFilter(pf) }
+                    .padding(
+                        horizontal = if (pf == FollowingPlatformFilter.ALL) 11.dp else 7.dp,
+                        vertical = 4.dp
+                    )
+            ) {
+                when (pf) {
+                    FollowingPlatformFilter.ALL -> Text(
+                        "All",
+                        color = if (isAct) Color.White else Color.White.copy(0.72f),
+                        fontSize = 11.5.sp,
+                        fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    FollowingPlatformFilter.X -> BrandLogoX(20.dp, active = isAct, connected = userData.xSession.isConnected)
+                    FollowingPlatformFilter.REDDIT -> BrandLogoReddit(20.dp, active = isAct, connected = userData.redditSession.isConnected)
+                    FollowingPlatformFilter.RULE34 -> BrandLogoRule34(20.dp, active = isAct)
+                    FollowingPlatformFilter.INSTAGRAM -> BrandLogoInstagram(20.dp, active = isAct, connected = userData.igSession.isConnected)
+                    FollowingPlatformFilter.ONLYFANS -> BrandLogoOnlyFans(20.dp, active = isAct)
+                    FollowingPlatformFilter.PIXIV -> BrandLogoPixiv(20.dp, active = isAct, connected = userData.pixivSession.isConnected)
+                }
+            }
+        }
     }
 }

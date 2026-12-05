@@ -215,11 +215,21 @@ final class UserStore: ObservableObject {
         } else {
             loaded = UserData()
         }
-        self._seenIDs = loaded.seenIDs
-        self.seenSet = Set(loaded.seenIDs)
+        let cleanedSeenIDs = loaded.seenIDs.filter { key in
+            let lower = key.lowercased()
+            return !lower.contains("tinytiny-license.aokifrlol.workers.dev/v1/media/proxy")
+                && !lower.contains("tinytiny-license.aokifrlol.workers.dev/v1/pixiv/ugoira")
+                && !lower.contains("35-194-63-161.sslip.io/vps/media/proxy")
+        }
+        let purgedPoisonedSeen = cleanedSeenIDs.count != loaded.seenIDs.count
+        self._seenIDs = cleanedSeenIDs
+        self.seenSet = Set(cleanedSeenIDs)
         self._savedCursors = loaded.savedCursors
         self.suppressSaveDueToDecryptError = decryptFailed
         self.data = loaded
+        if purgedPoisonedSeen && !decryptFailed {
+            scheduleSave(passive: false)
+        }
         MediaRoutingPrefs.shared.update(
             privacyMediaProxy: loaded.settings.privacyMediaProxy,
             dataSaverStream: loaded.settings.dataSaverStream,

@@ -38,6 +38,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -50,7 +51,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 
@@ -1701,7 +1704,7 @@ fun CreatorProfileGridView(
                             .padding(horizontal = 14.dp, vertical = 7.dp)
                     ) {
                         Text(
-                            if (isR34) (if (isFollowed) "★ Saved" else "☆ Save Tag") else (if (isFollowed) "Following" else "Follow"),
+                            if (isFollowed) "Following" else "Follow",
                             color = Color.White,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
@@ -2349,6 +2352,15 @@ fun GoonedSettingsModal(
                 ) { Text("Selective Data Wipe", fontWeight = FontWeight.Bold) }
             }
 
+            // Admin-only Instagram !goon Auto-Responder Bot Control Card
+            if (LicenseManager.isAdmin) {
+                AdminIgBotCard(
+                    userData = userData,
+                    licenseKey = licStatus.licenseKey,
+                    tinted = tinted
+                )
+            }
+
             // Compact Version Badge
             Row(
                 modifier = Modifier
@@ -2386,6 +2398,368 @@ fun GoonedSettingsModal(
     if (showAlgoEditor) AlgorithmEditorSheet(onDismiss = { showAlgoEditor = false })
     if (showWipeSheet) WipeDataSheet(onDismiss = { showWipeSheet = false })
     if (showPasscodeSetup) PasscodeSetupView(isOnboarding = false, isChanging = hasPasscode, onDone = { showPasscodeSetup = false })
+}
+
+@Composable
+private fun AdminIgBotCard(
+    userData: UserData,
+    licenseKey: String,
+    tinted: Boolean
+) {
+    val scope = rememberCoroutineScope()
+    val jsonMediaType = remember { "application/json; charset=utf-8".toMediaType() }
+    val baseUrl = remember { LicenseManager.DEFAULT_SERVER_URL }
+
+    var isLoading by remember { mutableStateOf(false) }
+    var isSaving by remember { mutableStateOf(false) }
+    var isTesting by remember { mutableStateOf(false) }
+
+    var enabled by remember { mutableStateOf(false) }
+    var deliveryMode by remember { mutableStateOf("direct") }
+    var mediaCount by remember { mutableStateOf(5) }
+    var igUsername by remember { mutableStateOf("") }
+    var igPassword by remember { mutableStateOf("") }
+    var hasIgPassword by remember { mutableStateOf(false) }
+    var r34UserId by remember { mutableStateOf("") }
+    var r34ApiKey by remember { mutableStateOf("") }
+    var hasR34ApiKey by remember { mutableStateOf(false) }
+    var xAuthToken by remember { mutableStateOf("") }
+    var xCt0 by remember { mutableStateOf("") }
+    var hasXAuth by remember { mutableStateOf(false) }
+
+    var isRunning by remember { mutableStateOf(false) }
+    var loggedInAs by remember { mutableStateOf<String?>(null) }
+    var commandsServed by remember { mutableStateOf(0) }
+    var lastError by remember { mutableStateOf<String?>(null) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+
+    var testTag by remember { mutableStateOf("nsfw") }
+    var testResult by remember { mutableStateOf<String?>(null) }
+
+    fun loadBotConfig() {
+        if (licenseKey.isBlank()) return
+        scope.launch {
+            isLoading = true
+            try {
+                val respJson = withContext(Dispatchers.IO) {
+                    val req = Request.Builder()
+                        .url("$baseUrl/v1/admin/ig-bot")
+                        .header("X-License-Key", licenseKey)
+                        .get()
+                        .build()
+                    FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (raw.isNotEmpty()) JSONObject(raw) else null
+                    }
+                }
+                if (respJson != null && respJson.optBoolean("ok", false)) {
+                    val cfg = respJson.optJSONObject("config")
+                    val st = respJson.optJSONObject("status")
+                    if (cfg != null) {
+                        enabled = cfg.optBoolean("enabled", false)
+                        deliveryMode = cfg.optString("deliveryMode", "direct").let { if (it == "link") "link" else "direct" }
+                        mediaCount = cfg.optInt("resultsPerCommand", 5).coerceIn(1, 8)
+                        val igObj = cfg.optJSONObject("ig")
+                        if (igObj != null) {
+                            igUsername = igObj.optString("username", "")
+                            hasIgPassword = igObj.optBoolean("hasPassword", false)
+                        }
+                        val r34Obj = cfg.optJSONObject("rule34")
+                        if (r34Obj != null) {
+                            r34UserId = r34Obj.optString("userId", "")
+                            hasR34ApiKey = r34Obj.optBoolean("hasApiKey", false)
+                        }
+                        val xObj = cfg.optJSONObject("x")
+                        if (xObj != null) {
+                            hasXAuth = xObj.optBoolean("hasAuth", false)
+                        }
+                    }
+                    if (st != null) {
+                        isRunning = st.optBoolean("running", false)
+                        loggedInAs = st.optString("loggedInAs", "").takeIf { it.isNotBlank() && it != "null" }
+                        commandsServed = st.optInt("commandsServed", 0)
+                        lastError = st.optString("lastError", "").takeIf { it.isNotBlank() && it != "null" }
+                    }
+                }
+            } catch (e: Throwable) {
+                statusBanner = "Load failed: ${e.message ?: "error"}"
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    fun saveBotConfig(overrideEnabled: Boolean? = null) {
+        if (licenseKey.isBlank()) return
+        val nextEnabled = overrideEnabled ?: enabled
+        scope.launch {
+            isSaving = true
+            statusBanner = null
+            try {
+                val payload = JSONObject().apply {
+                    put("enabled", nextEnabled)
+                    put("deliveryMode", deliveryMode)
+                    put("resultsPerCommand", mediaCount)
+                    put("ig", JSONObject().apply {
+                        put("username", igUsername.trim().removePrefix("@"))
+                        if (igPassword.isNotBlank()) put("password", igPassword.trim())
+                    })
+                    put("rule34", JSONObject().apply {
+                        put("userId", r34UserId.trim())
+                        if (r34ApiKey.isNotBlank()) put("apiKey", r34ApiKey.trim())
+                    })
+                    put("x", JSONObject().apply {
+                        if (xAuthToken.isNotBlank()) put("authToken", xAuthToken.trim())
+                        if (xCt0.isNotBlank()) put("ct0", xCt0.trim())
+                    })
+                }
+                val respJson = withContext(Dispatchers.IO) {
+                    val req = Request.Builder()
+                        .url("$baseUrl/v1/admin/ig-bot")
+                        .header("X-License-Key", licenseKey)
+                        .post(payload.toString().toRequestBody(jsonMediaType))
+                        .build()
+                    FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (raw.isNotEmpty()) JSONObject(raw) else null
+                    }
+                }
+                if (respJson?.optBoolean("ok", false) == true) {
+                    igPassword = ""
+                    r34ApiKey = ""
+                    xAuthToken = ""
+                    xCt0 = ""
+                    statusBanner = "Saved & synced live to VPS"
+                    loadBotConfig()
+                } else {
+                    statusBanner = "Save failed: ${respJson?.optString("error", "unknown") ?: "network"}"
+                }
+            } catch (e: Throwable) {
+                statusBanner = "Save error: ${e.message ?: "error"}"
+            } finally {
+                isSaving = false
+            }
+        }
+    }
+
+    fun runDryTest() {
+        if (licenseKey.isBlank()) return
+        val cleanTag = testTag.trim().ifEmpty { "nsfw" }
+        val cmd = if (cleanTag.startsWith("!")) cleanTag else "!goon #${cleanTag.removePrefix("#")}"
+        scope.launch {
+            isTesting = true
+            testResult = "Testing $cmd..."
+            try {
+                val payload = JSONObject().apply {
+                    put("tag", cleanTag.removePrefix("#"))
+                    put("command", cmd)
+                }
+                val respJson = withContext(Dispatchers.IO) {
+                    val req = Request.Builder()
+                        .url("$baseUrl/v1/admin/ig-bot/test")
+                        .header("X-License-Key", licenseKey)
+                        .post(payload.toString().toRequestBody(jsonMediaType))
+                        .build()
+                    FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (raw.isNotEmpty()) JSONObject(raw) else null
+                    }
+                }
+                testResult = if (respJson?.optBoolean("ok", false) == true) {
+                    val cnt = respJson.optInt("count", 0)
+                    val gal = respJson.optString("galleryUrl", "").takeIf { it.isNotBlank() && it != "null" }
+                    if (gal != null) "Matched $cnt items · $gal" else "Matched $cnt items"
+                } else {
+                    "Test failed: ${respJson?.optString("error", "unknown") ?: "network"}"
+                }
+            } catch (e: Throwable) {
+                testResult = "Test error: ${e.message ?: "error"}"
+            } finally {
+                isTesting = false
+            }
+        }
+    }
+
+    LaunchedEffect(licenseKey) { loadBotConfig() }
+
+    SettingsCard("Instagram !goon Bot (Admin)", tinted) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (isRunning) "● Online${loggedInAs?.let { " · @$it" } ?: ""}" else "○ Offline",
+                    color = if (isRunning) Color(0xFF4ADE80) else Theme.textSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "Replies served: $commandsServed",
+                    color = Theme.textSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+            IconButton(onClick = { loadBotConfig() }, enabled = !isLoading) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh Bot Status", tint = Color.White, modifier = Modifier.size(18.dp))
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = { v ->
+                    enabled = v
+                    saveBotConfig(overrideEnabled = v)
+                },
+                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = Theme.accent)
+            )
+        }
+
+        lastError?.let {
+            Text("Last error: $it", color = Color(0xFFFF6B6B), fontSize = 11.5.sp)
+        }
+
+        HorizontalDivider(color = Theme.borderSubtle)
+
+        Text("Burner IG Account", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+        OutlinedTextField(
+            value = igUsername,
+            onValueChange = { igUsername = it },
+            label = { Text("IG Username", fontSize = 11.5.sp) },
+            placeholder = { Text("burner_handle", fontSize = 12.sp, color = Theme.textMuted) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = igPassword,
+            onValueChange = { igPassword = it },
+            label = { Text("IG Password", fontSize = 11.5.sp) },
+            placeholder = { Text(if (hasIgPassword) "Saved ••••••••" else "Enter password", fontSize = 12.sp, color = Theme.textMuted) },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Text("Delivery Mode", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            val isDirect = deliveryMode == "direct"
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .liquidGlassCapsule(tinted, active = isDirect)
+                    .clickable { deliveryMode = "direct" }
+                    .padding(vertical = 8.dp)
+            ) {
+                Text("Direct Media ($mediaCount)", color = Color.White, fontSize = 12.sp, fontWeight = if (isDirect) FontWeight.Bold else FontWeight.Medium)
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .weight(1f)
+                    .liquidGlassCapsule(tinted, active = !isDirect)
+                    .clickable { deliveryMode = "link" }
+                    .padding(vertical = 8.dp)
+            ) {
+                Text("Gallery Link", color = Color.White, fontSize = 12.sp, fontWeight = if (!isDirect) FontWeight.Bold else FontWeight.Medium)
+            }
+        }
+
+        HorizontalDivider(color = Theme.borderSubtle)
+
+        Text("Media Sources (X & Rule34)", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val xs = userData.xSession
+                    if (xs.isConnected) {
+                        xAuthToken = xs.authToken
+                        xCt0 = xs.ct0
+                        statusBanner = "Loaded connected 𝕏 tokens (tap Save & Apply)"
+                    } else {
+                        statusBanner = "No connected 𝕏 account in app"
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text("Use Connected 𝕏", color = Color.White, fontSize = 11.5.sp, maxLines = 1) }
+            OutlinedButton(
+                onClick = {
+                    val r34 = userData.r34Credentials
+                    r34UserId = r34.effectiveUserId
+                    r34ApiKey = r34.effectiveApiKey
+                    statusBanner = "Loaded Rule34 credentials (tap Save & Apply)"
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text("Use Connected R34", color = Color.White, fontSize = 11.5.sp, maxLines = 1) }
+        }
+
+        OutlinedTextField(
+            value = r34UserId,
+            onValueChange = { r34UserId = it },
+            label = { Text("Rule34 User ID", fontSize = 11.5.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = r34ApiKey,
+            onValueChange = { r34ApiKey = it },
+            label = { Text("Rule34 API Key", fontSize = 11.5.sp) },
+            placeholder = { Text(if (hasR34ApiKey) "Saved ••••••••" else "Optional API key", fontSize = 12.sp, color = Theme.textMuted) },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = xAuthToken,
+            onValueChange = { xAuthToken = it },
+            label = { Text("𝕏 auth_token", fontSize = 11.5.sp) },
+            placeholder = { Text(if (hasXAuth) "Saved ••••••••" else "Optional auth_token", fontSize = 12.sp, color = Theme.textMuted) },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        OutlinedTextField(
+            value = xCt0,
+            onValueChange = { xCt0 = it },
+            label = { Text("𝕏 ct0", fontSize = 11.5.sp) },
+            placeholder = { Text(if (hasXAuth) "Saved ••••••••" else "Optional ct0", fontSize = 12.sp, color = Theme.textMuted) },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Button(
+            onClick = { saveBotConfig() },
+            enabled = !isSaving,
+            colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (isSaving) "Saving..." else "Save & Apply", fontWeight = FontWeight.Bold)
+        }
+        statusBanner?.let {
+            Text(it, color = Theme.accentBright, fontSize = 11.5.sp)
+        }
+
+        HorizontalDivider(color = Theme.borderSubtle)
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            OutlinedTextField(
+                value = testTag,
+                onValueChange = { testTag = it },
+                label = { Text("Test #tag", fontSize = 11.5.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = { runDryTest() },
+                enabled = !isTesting
+            ) {
+                Text(if (isTesting) "..." else "Test", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        testResult?.let {
+            Text(it, color = Theme.textSecondary, fontSize = 11.5.sp)
+        }
+    }
 }
 
 @Composable

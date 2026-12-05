@@ -85,13 +85,8 @@ object PixivAPI {
     ): GoonedFeedResponse = withContext(Dispatchers.IO) {
         val sess = UserStore.shared.data.value.pixivSession
         if (subTab == PixivSubTab.FANBOX) {
-            if (sess.fanboxSessId.isNotEmpty()) {
-                val primary = postFanbox(op = "supporting", creatorId = "", after = after, fanboxSessId = sess.fanboxSessId)
-                if (primary.posts.isNotEmpty() || after != null) return@withContext primary
-                val home = postFanbox(op = "following", creatorId = "", after = after, fanboxSessId = sess.fanboxSessId)
-                if (home.posts.isNotEmpty()) return@withContext home
-            }
-            return@withContext postFanbox(op = "discover", creatorId = "", after = after, fanboxSessId = sess.fanboxSessId)
+            val op = if (sess.fanboxSessId.isNotEmpty()) "supporting" else "discover"
+            return@withContext postFanbox(op = op, creatorId = "", after = after, fanboxSessId = sess.fanboxSessId)
         }
 
         val page = maxOf(1, after?.toIntOrNull() ?: 1)

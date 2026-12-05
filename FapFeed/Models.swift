@@ -136,6 +136,9 @@ struct Gif: Codable, Identifiable, Hashable {
     /// Stable, query-stripped identifier so repeating posts across rotating CDN tokens,
     /// Instagram `_userId` suffixes, or cross-posted URLs are always deduplicated.
     var canonicalDedupeKey: String {
+        if isPixivPost {
+            return "pixiv_\(id.lowercased())"
+        }
         if isIGPost {
             if let permalink,
                let url = URL(string: permalink),
@@ -151,14 +154,14 @@ struct Gif: Codable, Identifiable, Hashable {
         if let extraKey = MediaMetaRegistry.canonicalMediaFingerprint(for: self) {
             return extraKey
         }
-        if let media, let u = URL(string: media), let host = u.host {
-            let normalized = Self.normalizedMediaDedupeKey(host: host, path: u.path)
+        if let media, let u = URL(string: media) {
+            let normalized = Self.normalizedMediaDedupeKey(for: u)
             if !normalized.isEmpty {
                 return normalized
             }
         }
-        if let poster = posterUrl ?? thumbnailUrl, let u = URL(string: poster), let host = u.host {
-            let normalized = Self.normalizedMediaDedupeKey(host: host, path: u.path)
+        if let poster = posterUrl ?? thumbnailUrl, let u = URL(string: poster) {
+            let normalized = Self.normalizedMediaDedupeKey(for: u)
             if !normalized.isEmpty {
                 return normalized
             }
@@ -166,10 +169,40 @@ struct Gif: Codable, Identifiable, Hashable {
         return id.lowercased()
     }
 
-    private static func normalizedMediaDedupeKey(host: String, path: String) -> String {
+    private static func normalizedMediaDedupeKey(for url: URL, depth: Int = 0) -> String {
+        guard depth < 3, let host = url.host else { return "" }
         let lowerHost = host.lowercased()
-        let cleanPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let lowerPath = url.path.lowercased()
+        let cleanPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !cleanPath.isEmpty else { return "" }
+
+        // Unwrap Pixiv ugoira proxy endpoint by its numeric ?id= parameter
+        if lowerPath.hasSuffix("/v1/pixiv/ugoira") || lowerPath.hasSuffix("/vps/pixiv/ugoira") {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let idVal = comps.queryItems?.first(where: { $0.name == "id" })?.value,
+               !idVal.isEmpty {
+                return "pixiv_ugoira_\(idVal.lowercased())"
+            }
+            return ""
+        }
+
+        // Unwrap Worker/VPS media proxy, faststart, webm2mp4, and reddit-mux endpoints
+        if lowerPath.hasSuffix("/v1/media/proxy")
+            || lowerPath.hasSuffix("/vps/media/proxy")
+            || lowerPath.hasSuffix("/v1/media/faststart")
+            || lowerPath.hasSuffix("/vps/media/faststart")
+            || lowerPath.hasSuffix("/v1/media/webm2mp4")
+            || lowerPath.hasSuffix("/vps/media/webm2mp4")
+            || lowerPath.hasSuffix("/v1/media/reddit-mux")
+            || lowerPath.hasSuffix("/vps/media/reddit-mux") {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let innerRaw = comps.queryItems?.first(where: { $0.name == "url" || $0.name == "video" })?.value,
+               let innerURL = URL(string: innerRaw) {
+                let innerKey = normalizedMediaDedupeKey(for: innerURL, depth: depth + 1)
+                if !innerKey.isEmpty { return innerKey }
+            }
+            return ""
+        }
 
         // Twitter/X CDN: group all bitrates/codecs/thumbnails sharing the same numeric asset ID
         if lowerHost.contains("twimg.com") {

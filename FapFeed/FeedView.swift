@@ -1446,7 +1446,16 @@ struct FeedStateView: View {
                         .padding(.vertical, 12)
                         .liquidGlassCapsule(tinted: true, active: true)
                 }
-            } else if model.source.isPixivFeed && !store.data.pixivSession.isConnected {
+            } else if model.isSwitching || model.isLoading {
+                ProgressView()
+                    .tint(Theme.accent)
+                    .controlSize(.large)
+                if model.source.isXFeed || model.source.isIGFeed || model.source.isRule34Feed || model.source.isPixivFeed {
+                    Text("Loading \(model.source.displayTitle)...")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+            } else if model.source.requiresPixivAuth && !store.data.pixivSession.isConnected {
                 ZStack {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color(red: 0.0, green: 0.588, blue: 0.98))
@@ -1486,15 +1495,6 @@ struct FeedStateView: View {
                         .padding(.horizontal, 24)
                         .padding(.vertical, 11)
                         .liquidGlassCapsule(tinted: true, active: true)
-                }
-            } else if model.isSwitching || model.isLoading {
-                ProgressView()
-                    .tint(Theme.accent)
-                    .controlSize(.large)
-                if model.source.isXFeed || model.source.isIGFeed || model.source.isRule34Feed {
-                    Text("Loading \(model.source.displayTitle)...")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.6))
                 }
             } else {
                 Image(systemName: "arrow.triangle.2.circlepath")

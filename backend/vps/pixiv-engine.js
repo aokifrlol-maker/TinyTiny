@@ -584,7 +584,7 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
       }
     }
 
-    const cover = proxyImg(rawCover || images[0]);
+    const cover = rawCover ? proxyImg(rawCover) : (images[0] || null);
     const primaryMedia = videoUrl || images[0] || cover;
     if (!primaryMedia) return null;
 

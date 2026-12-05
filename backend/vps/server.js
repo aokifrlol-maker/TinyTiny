@@ -23,6 +23,15 @@ import {
   unifiedMultiSearch,
 } from "./media-engine.js";
 import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed } from "./pixiv-engine.js";
+import {
+  initIgBot,
+  getIgBotStatus,
+  updateIgBotConfig,
+  searchGoonItems,
+  createGalleryLink,
+  getGallery,
+  parseGoonCommand,
+} from "./ig-bot.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -357,6 +366,7 @@ app.get("/vps/stats", async (_req, res) => {
       redisKeys,
       ai: getAIStatus(),
       warp: await getWarpStatus(false),
+      igBot: getIgBotStatus(),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err?.message || err) });
@@ -1006,7 +1016,7 @@ app.get("/vps/scrape/rule34video", async (req, res) => {
 app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
   const pageUrl = String(req.query.url || "").trim();
   if (!isSafePublicUrl(pageUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
-  const cacheKey = `r34v:res:${crypto.createHash("sha256").update(pageUrl).digest("hex").slice(0, 20)}`;
+  const cacheKey = `r34v:res:v2:${crypto.createHash("sha256").update(pageUrl).digest("hex").slice(0, 20)}`;
 
   try {
     const cached = await redis.get(cacheKey).catch(() => null);
@@ -1015,19 +1025,62 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
       res.setHeader("X-Cache", "HIT");
       return res.send(cached);
     }
-    const { stdout } = await execFileAsync(
-      "yt-dlp",
-      ["--no-warnings", "--dump-single-json", "-f", "best[ext=mp4]/best", "--add-header", "Referer:https://rule34video.com/", pageUrl],
-      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }
-    );
-    const info = JSON.parse(stdout);
-    const payload = JSON.stringify({
-      ok: true,
-      mp4Url: info.url || "",
-      title: info.title || "",
-      duration: info.duration || 0,
-      thumbUrl: info.thumbnail || "",
-    });
+
+    // Fast path (~250ms): WARP-routed HTML KVS extraction (bypasses GCP IP 403 + skips yt-dlp startup)
+    let mp4Url = "";
+    let title = "";
+    let thumbUrl = "";
+    try {
+      const hr = await warpFetch(pageUrl, {
+        headers: {
+          "User-Agent": X_UA,
+          Referer: "https://rule34video.com/",
+          Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        },
+        timeoutMs: 8000,
+      });
+      if (hr.ok) {
+        const html = await hr.text();
+        const directMatches = [...html.matchAll(/https:\/\/rule34video\.com\/get_file\/[^"'<>\\\s]+/g)]
+          .map((m) => m[0].replace(/&amp;/g, "&"))
+          .filter((u) => u.includes(".mp4"));
+        // Prefer highest quality (1080p / 720p) if multiple get_file URLs exist
+        const hdMatch = directMatches.find((u) => u.includes("1080") || u.includes("720")) || directMatches[0];
+        if (hdMatch) {
+          mp4Url = hdMatch;
+        } else {
+          const alt = html.match(/video_alt_url\s*:\s*'([^']+)'/)?.[1];
+          const primary = html.match(/video_url\s*:\s*'([^']+)'/)?.[1];
+          const cand = [alt, primary].find((u) => u && u.startsWith("http") && !u.startsWith("function/"));
+          if (cand) mp4Url = cand.replace(/&amp;/g, "&");
+        }
+        title = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*[-|].*$/, "").trim() || "";
+        thumbUrl = html.match(/preview_url\s*:\s*'([^']+)'/)?.[1] || "";
+      }
+    } catch {}
+
+    // Fallback: yt-dlp routed through Cloudflare WARP SOCKS5
+    if (!mp4Url) {
+      const { stdout } = await execFileAsync(
+        "yt-dlp",
+        [
+          "--no-warnings", "--dump-single-json",
+          "--proxy", "socks5://127.0.0.1:40000",
+          "-f", "best[ext=mp4]/best",
+          "--add-header", "Referer:https://rule34video.com/",
+          pageUrl,
+        ],
+        { timeout: 22_000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      const info = JSON.parse(stdout);
+      mp4Url = info.url || "";
+      title = title || info.title || "";
+      thumbUrl = thumbUrl || info.thumbnail || "";
+    }
+
+    if (!mp4Url) return res.status(404).json({ ok: false, error: "r34v_no_mp4" });
+
+    const payload = JSON.stringify({ ok: true, mp4Url, title, duration: 0, thumbUrl });
     await redis.set(cacheKey, payload, "EX", 900).catch(() => {});
     res.setHeader("Content-Type", "application/json");
     res.setHeader("X-Cache", "MISS");
@@ -1856,8 +1909,46 @@ app.post("/vps/fanbox/feed", async (req, res) => {
   res.status(out.ok ? 200 : (out.status || 502)).json(out);
 });
 
+// InstaFix: Instagram `!goon #<tag>` Auto-Responder Bot Controls & Gallery
+app.get("/vps/ig-bot/status", (_req, res) => {
+  res.json({ ok: true, status: getIgBotStatus() });
+});
+
+app.post("/vps/ig-bot/config", async (req, res) => {
+  const status = await updateIgBotConfig(req.body || {});
+  res.json({ ok: true, status });
+});
+
+app.post("/vps/ig-bot/test", async (req, res) => {
+  try {
+    const cmdText = String(req.body?.command || "!goon #nsfw").trim();
+    const parsed = parseGoonCommand(cmdText) || { help: false, sourceFilter: "all", tags: ["nsfw"] };
+    const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 8);
+    const items = await searchGoonItems(parsed.tags, parsed.sourceFilter, count);
+    const galleryUrl = items.length ? await createGalleryLink(parsed.tags, items) : null;
+    res.json({ ok: true, tags: parsed.tags, sourceFilter: parsed.sourceFilter, count: items.length, galleryUrl, items });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/gallery/:id", async (req, res) => {
+  const gal = await getGallery(req.params.id);
+  if (!gal) return res.status(404).json({ ok: false, error: "not_found" });
+  res.json({ ok: true, gallery: gal });
+});
+
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});
 await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
+
+initIgBot({
+  redis,
+  warpFetch,
+  ramDir: RAM_DIR,
+  execFileAsync,
+  resolveXGqlOps,
+  X_MEDIA_FEATURES,
+});
 
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);

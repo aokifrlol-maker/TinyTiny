@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -94,6 +95,10 @@ enum class FeedSort(val rawValue: String, val label: String) {
     HOT("hot", "Hot"),
     NEW("new", "New"),
     TOP("top", "Top")
+}
+
+enum class FollowingPlatformFilter {
+    ALL, X, REDDIT, RULE34, INSTAGRAM, ONLYFANS, PIXIV
 }
 
 sealed class FeedSource {
@@ -194,9 +199,9 @@ sealed class FeedSource {
                     if (userPart != null) {
                         val artist = userPart.drop(5)
                         val extra = parts.filterNot { it.lowercase().startsWith("user:") }.joinToString(" ")
-                        if (extra.isEmpty()) "R34 @$artist" else "@$artist · $extra"
+                        if (extra.isEmpty()) "@$artist" else "@$artist · $extra"
                     } else {
-                        "R34: $trimmed"
+                        trimmed
                     }
                 }
             }
@@ -276,6 +281,7 @@ class FeedModel(
 
     val source = MutableStateFlow(initialSource)
     val sort = MutableStateFlow(FeedSort.HOT)
+    val followingPlatformFilter = MutableStateFlow(FollowingPlatformFilter.ALL)
     val items = MutableStateFlow<List<Gif>>(initialItems)
     val isLoading = MutableStateFlow(false)
     val isSwitching = MutableStateFlow(false)
@@ -443,6 +449,19 @@ class FeedModel(
         activeJob?.cancel()
         isLoading.value = false // CRITICAL FIX
         activeJob = scope.launch { refresh(keepSavedCursor = true) }
+    }
+
+    fun setFollowingPlatformFilter(filter: FollowingPlatformFilter) {
+        if (followingPlatformFilter.value == filter) return
+        followingPlatformFilter.value = filter
+        followingCursors.clear()
+        followingRoundRobin = 0
+        if (source.value is FeedSource.Following) {
+            loadGen++
+            activeJob?.cancel()
+            isLoading.value = false
+            activeJob = scope.launch { refresh(keepSavedCursor = false) }
+        }
     }
 
     fun shuffleItems() {
@@ -620,34 +639,22 @@ class FeedModel(
                     batch to seenLocal
                 }
                 val strictness = UserStore.shared.data.value.settings.visualAIStrictness
-                val aiFilteredBatch = if (strictness > 0 && !profileOrSearch && !src.isList && dedupedBatch.isNotEmpty()) {
-                    val taste = SmartTasteEngine.shared
-                    val blockSoloMale = if (strictness >= 2) true else taste.hasMaleOrDickSuppression
-                    VPSVisualAI.filterAndScore(
-                        posts = dedupedBatch,
-                        blockSoloMale = blockSoloMale,
-                        preferFemale = blockSoloMale,
-                        allowFemboy = taste.prefersFemboyOrTrans
-                    )
-                } else {
-                    dedupedBatch
-                }
                 val ranked = withContext(Dispatchers.Default) {
                     when {
                         src is FeedSource.ForYou -> {
                             // A5: Asynchronously re-rank unviewed queue tail after visual similarity finishes
-                            SmartTasteEngine.shared.precomputeVisualSimilarity(aiFilteredBatch) {
+                            SmartTasteEngine.shared.precomputeVisualSimilarity(dedupedBatch) {
                                 scope.launch { refreshTailForUpdatedTaste() }
                             }
-                            aiFilteredBatch
+                            dedupedBatch
                         }
                         src.isDiscoverySource -> {
-                            SmartTasteEngine.shared.precomputeVisualSimilarity(aiFilteredBatch) {
+                            SmartTasteEngine.shared.precomputeVisualSimilarity(dedupedBatch) {
                                 scope.launch { refreshTailForUpdatedTaste() }
                             }
-                            UserStore.shared.rankWithAlgorithm(aiFilteredBatch)
+                            UserStore.shared.rankWithAlgorithm(dedupedBatch)
                         }
-                        else -> aiFilteredBatch
+                        else -> dedupedBatch
                     }
                 }
                 if (gen != loadGen || source.value != src) return
@@ -657,6 +664,49 @@ class FeedModel(
                     items.value = items.value + ranked
                     added += ranked.size
                     saveDiskCache(items.value.takeLast(18), cursorKey(src, curSort))
+
+                    // Non-blocking background VPSVisualAI filtering on unseen tail (index > currentIndex + 1)
+                    if (strictness > 0 && !profileOrSearch && !src.isList) {
+                        val batchSnapshot = ranked.toList()
+                        val batchIdSet = batchSnapshot.mapTo(HashSet(batchSnapshot.size)) { it.id }
+                        val taste = SmartTasteEngine.shared
+                        val blockSoloMale = if (strictness >= 2) true else taste.hasMaleOrDickSuppression
+                        val allowFemboy = taste.prefersFemboyOrTrans
+                        scope.launch(Dispatchers.IO) {
+                            val aiFiltered = try {
+                                VPSVisualAI.filterAndScore(
+                                    posts = batchSnapshot,
+                                    blockSoloMale = blockSoloMale,
+                                    preferFemale = blockSoloMale,
+                                    allowFemboy = allowFemboy
+                                )
+                            } catch (_: Throwable) {
+                                return@launch
+                            }
+                            val keptRank = HashMap<String, Int>(aiFiltered.size)
+                            aiFiltered.forEachIndexed { i, g -> keptRank[g.id] = i }
+                            withContext(Dispatchers.Main.immediate) {
+                                if (gen != loadGen || source.value != src) return@withContext
+                                val cur = items.value
+                                val safeSplit = (lastAppearedIndex + 2).coerceIn(0, cur.size)
+                                if (safeSplit >= cur.size) return@withContext
+                                val head = cur.subList(0, safeSplit)
+                                val tail = cur.subList(safeSplit, cur.size)
+                                val filteredTail = tail.filter { g ->
+                                    g.id !in batchIdSet || g.id in keptRank
+                                }
+                                val reorderedTail = filteredTail.sortedWith { a, b ->
+                                    val ra = keptRank[a.id]
+                                    val rb = keptRank[b.id]
+                                    if (ra != null && rb != null) ra.compareTo(rb) else 0
+                                }
+                                if (reorderedTail.size != tail.size || reorderedTail.zip(tail).any { it.first.id != it.second.id }) {
+                                    items.value = head + reorderedTail
+                                }
+                            }
+                        }
+                    }
+
                     if ((src.isXFeed || src.isIGFeed) && (!profileOrSearch || added >= 8)) break
                 } else {
                     emptyPageStreak++
@@ -851,47 +901,84 @@ class FeedModel(
         GoonedFeedResponse(mixed, nextCursor)
     }
 
-    // Multi-source Following feed matching iOS (Reddit + X + IG + OnlyFans) — per-creator cursor keys!
+    // Multi-source Following feed (Reddit + X + Rule34 + IG + OnlyFans + Pixiv) with platform filter & parallel fetch
     private suspend fun fetchMultiFollowing(): GoonedFeedResponse = coroutineScope {
         val d = UserStore.shared.data.value
+        val filter = followingPlatformFilter.value
         val pools = mutableListOf<String>()
-        if (d.followedSubreddits.isNotEmpty() || d.followedUsers.isNotEmpty()) pools.add("reddit")
-        if (d.redditSession.isConnected) pools.add("reddit_personal")
-        if (d.xSession.isConnected) pools.add("x_following")
-        if (d.igSession.isConnected) pools.add("ig_following")
-        for (c in d.followedOFCreators) pools.add("of:${c.id}|${c.handle}")
-        if (d.xSession.isConnected) for (u in d.followedXUsers) pools.add("x_user:$u")
-        if (d.igSession.isConnected) for (u in d.followedIGUsers) pools.add("ig_user:$u")
+
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.REDDIT) {
+            if (d.followedSubreddits.isNotEmpty() || d.followedUsers.isNotEmpty()) pools.add("reddit")
+            if (d.redditSession.isConnected) pools.add("reddit_personal")
+        }
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.X) {
+            if (d.xSession.isConnected) pools.add("x_following")
+            if (d.xSession.isConnected) for (u in d.followedXUsers) pools.add("x_user:$u")
+        }
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.RULE34) {
+            for (tag in d.savedRule34Tags) {
+                if (tag.isNotBlank()) pools.add("r34:${tag.trim()}")
+            }
+        }
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.INSTAGRAM) {
+            if (d.igSession.isConnected) pools.add("ig_following")
+            if (d.igSession.isConnected) for (u in d.followedIGUsers) pools.add("ig_user:$u")
+        }
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.ONLYFANS) {
+            for (c in d.followedOFCreators) pools.add("of:${c.id}|${c.handle}")
+        }
+        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.PIXIV) {
+            if (d.pixivSession.isConnected) {
+                if (d.pixivSession.phpSessId.isNotEmpty()) pools.add("pixiv_following")
+                if (d.pixivSession.fanboxSessId.isNotEmpty()) pools.add("fanbox_following")
+            }
+        }
         if (pools.isEmpty()) return@coroutineScope GoonedFeedResponse()
 
-        val picks = (0 until minOf(2, pools.size)).map { i -> pools[(followingRoundRobin + i) % pools.size] }
+        val pickCount = minOf(4, pools.size)
+        val picks = (0 until pickCount).map { i -> pools[(followingRoundRobin + i) % pools.size] }
         followingRoundRobin += picks.size
 
         val tasks = picks.map { pool ->
             async {
                 val cur = followingCursors[pool]
-                try {
-                    val resp = when {
-                        pool == "reddit" -> GoonedAPI.following(d.followedSubreddits, d.followedUsers, cur)
-                        pool == "reddit_personal" -> RedditPersonalAPI.followingFeed(cur)
-                        pool == "x_following" -> XAPI.following(cur)
-                        pool == "ig_following" -> InstagramAPI.followingFeed(cur)
-                        pool.startsWith("of:") -> {
-                            val parts = pool.removePrefix("of:").split("|", limit = 2)
-                            OnlyFansAPI.fetchCreatorPosts(parts[0], parts.getOrElse(1) { parts[0] }, "hot", cur)
+                withTimeoutOrNull(4500L) {
+                    try {
+                        val resp = when {
+                            pool == "reddit" -> GoonedAPI.following(d.followedSubreddits, d.followedUsers, cur)
+                            pool == "reddit_personal" -> RedditPersonalAPI.followingFeed(cur)
+                            pool == "x_following" -> XAPI.following(cur)
+                            pool == "ig_following" -> InstagramAPI.followingFeed(cur)
+                            pool == "pixiv_following" -> PixivAPI.fetchSubTab(PixivSubTab.FOLLOWING, after = cur)
+                            pool == "fanbox_following" -> PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = cur)
+                            pool.startsWith("r34:") -> {
+                                val r34Tag = pool.removePrefix("r34:")
+                                Rule34API.fetchFeed(
+                                    tag = r34Tag,
+                                    sort = "hot",
+                                    after = cur,
+                                    credentials = d.r34Credentials,
+                                    subTab = Rule34SubTab.ALL,
+                                    aiFilterMode = d.r34AiFilterMode
+                                )
+                            }
+                            pool.startsWith("of:") -> {
+                                val parts = pool.removePrefix("of:").split("|", limit = 2)
+                                OnlyFansAPI.fetchCreatorPosts(parts[0], parts.getOrElse(1) { parts[0] }, "hot", cur)
+                            }
+                            pool.startsWith("x_user:") -> XAPI.userTweets(pool.removePrefix("x_user:"), cur)
+                            pool.startsWith("ig_user:") -> InstagramAPI.userReels(pool.removePrefix("ig_user:"), cur)
+                            else -> GoonedFeedResponse()
                         }
-                        pool.startsWith("x_user:") -> XAPI.userTweets(pool.removePrefix("x_user:"), cur)
-                        pool.startsWith("ig_user:") -> InstagramAPI.userReels(pool.removePrefix("ig_user:"), cur)
-                        else -> GoonedFeedResponse()
+                        resp.after?.let { followingCursors[pool] = it }
+                        resp.posts
+                    } catch (_: Throwable) {
+                        emptyList()
                     }
-                    resp.after?.let { followingCursors[pool] = it }
-                    resp.posts
-                } catch (_: Throwable) {
-                    emptyList()
-                }
+                } ?: emptyList()
             }
         }
-        val buckets = tasks.map { it.await() }.filter { it.isNotEmpty() }
+        val buckets = tasks.awaitAll().filter { it.isNotEmpty() }
         val out = mutableListOf<Gif>()
         val maxLen = buckets.maxOfOrNull { it.size } ?: 0
         for (i in 0 until maxLen) {
@@ -974,40 +1061,48 @@ class FeedModel(
         val r34Healthy = SourceHealthRouter.isHealthy("rule34video")
         val epornerHealthy = SourceHealthRouter.isHealthy("eporner")
 
-        val rDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy) async { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } } else null
+        val rDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy) async {
+            withTimeoutOrNull(2800L) { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } }
+        } else null
         val rTasteDef: kotlinx.coroutines.Deferred<List<Gif>>? = if (fy.includeReddit && redditHealthy) async {
-            val topSub = UserStore.shared.topAlgorithmSubreddits(4).randomOrNull()
-            if (topSub != null) {
-                val subKey = "fy_sub:$topSub"
-                val resp = try { GoonedAPI.subreddit(topSub, s.rawValue, after = tasteCursors[subKey], limit = 15) } catch (_: Throwable) { null }
-                resp?.after?.let { tasteCursors[subKey] = it }
-                resp?.posts ?: emptyList()
-            } else emptyList()
+            withTimeoutOrNull(2800L) {
+                val topSub = UserStore.shared.topAlgorithmSubreddits(4).randomOrNull()
+                if (topSub != null) {
+                    val subKey = "fy_sub:$topSub"
+                    val resp = try { GoonedAPI.subreddit(topSub, s.rawValue, after = tasteCursors[subKey], limit = 15) } catch (_: Throwable) { null }
+                    resp?.after?.let { tasteCursors[subKey] = it }
+                    resp?.posts ?: emptyList()
+                } else emptyList()
+            } ?: emptyList()
         } else null
         val ofDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeOnlyFans) async {
-            val seeds = SmartTasteEngine.shared.topOnlyFansSeedHandles(6)
-            val tags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
-            try { OnlyFansAPI.fetchForYou(mixOfCursor, seedCreatorIds = seeds, tasteTags = tags) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) {
+                val seeds = SmartTasteEngine.shared.topOnlyFansSeedHandles(6)
+                val tags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
+                try { OnlyFansAPI.fetchForYou(mixOfCursor, seedCreatorIds = seeds, tasteTags = tags) } catch (_: Throwable) { null }
+            }
         } else null
-        val r34Def: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeRule34 && r34Healthy) async { try { Rule34API.fetchFeed(null, s.rawValue, mixR34Cursor, d.r34Credentials) } catch (_: Throwable) { null } } else null
+        val r34Def: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeRule34 && r34Healthy) async {
+            withTimeoutOrNull(2800L) { try { Rule34API.fetchFeed(null, s.rawValue, mixR34Cursor, d.r34Credentials) } catch (_: Throwable) { null } }
+        } else null
         val xDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeX && d.xSession.isConnected && d.xSession.mixIntoForYou) async {
-            try { XAPI.forYou(mixXCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { XAPI.forYou(mixXCursor) } catch (_: Throwable) { null } }
         } else null
         val igDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeInstagram && d.igSession.isConnected && d.igSession.mixIntoForYou) async {
-            try { InstagramAPI.reelsFeed(mixIGCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { InstagramAPI.reelsFeed(mixIGCursor) } catch (_: Throwable) { null } }
         } else null
         val personalRedditDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy && d.redditSession.isConnected && d.redditSession.mixIntoForYou) async {
-            try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null } }
         } else null
         // A4: Wire includeLongVideos in For You
         val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos && epornerHealthy) async {
-            try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null } }
         } else null
         val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
-            try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null } }
         } else null
         val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
-            try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null } }
         } else null
 
         val rResp = rDef?.await()

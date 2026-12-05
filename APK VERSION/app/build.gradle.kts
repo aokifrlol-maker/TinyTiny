@@ -13,8 +13,8 @@ android {
         applicationId = "com.bella.tinytiny"
         minSdk = 26
         targetSdk = 35
-        versionCode = 26
-        versionName = "2.2.1"
+        versionCode = 27
+        versionName = "2.3.0"
 
         vectorDrawables {
             useSupportLibrary = true

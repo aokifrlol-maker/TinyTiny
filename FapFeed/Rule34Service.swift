@@ -352,6 +352,26 @@ actor Rule34API {
     }
 
     /// R3: Fetches a specific Rule34 sub-channel (All, Videos, Animated, Images, Saved Tags) with optional extra tag filter.
+    private func fetchRule34VideoWithTimeout(
+        query: String?,
+        sort: String,
+        page: Int,
+        seconds: Double = 2.0
+    ) async -> [Gif] {
+        await withTaskGroup(of: [Gif]?.self) { group in
+            group.addTask {
+                await Rule34VideoAPI.shared.fetchFeed(query: query, sort: sort, page: page)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? []
+        }
+    }
+
     func fetchSubChannel(
         subChannel: Rule34SubChannel,
         tag: String?,
@@ -370,9 +390,9 @@ actor Rule34API {
         switch subChannel {
         case .all:
             if cleanQuery.isEmpty {
-                // Blend Rule34.xxx + Rule34Video.com for a rich All feed!
+                // Blend Rule34.xxx + Rule34Video.com (capped at 2.0s so Rule34 All never stalls)
                 async let r34Task = fetchFeed(tag: nil, sort: sort, after: after, credentials: credentials)
-                async let vidTask = Rule34VideoAPI.shared.fetchFeed(query: nil, sort: sort, page: page + 1)
+                async let vidTask = fetchRule34VideoWithTimeout(query: nil, sort: sort, page: page + 1, seconds: 2.0)
                 let (r34Resp, vidPosts) = await (r34Task, vidTask)
                 var merged: [Gif] = []
                 var seen = Set<String>()
@@ -389,9 +409,9 @@ actor Rule34API {
                 for v in vidPosts where seen.insert(v.id).inserted { merged.append(v) }
                 return GoonedFeedResponse(posts: merged, after: merged.isEmpty ? nil : "\(page + 1)")
             } else {
-                // Specific search: run Rule34.xxx + Rule34Video search in parallel
+                // Specific search: run Rule34.xxx + Rule34Video search in parallel (2.0s cap on R34Video)
                 async let r34Task = fetchFeed(tag: cleanQuery, sort: sort, after: after, credentials: credentials)
-                async let vidTask = Rule34VideoAPI.shared.fetchFeed(query: cleanQuery, sort: sort, page: page + 1)
+                async let vidTask = fetchRule34VideoWithTimeout(query: cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
                 let (r34Resp, vidPosts) = await (r34Task, vidTask)
                 var merged: [Gif] = []
                 var seen = Set<String>()
@@ -417,9 +437,9 @@ actor Rule34API {
             return GoonedFeedResponse(posts: vidPosts, after: vidPosts.isEmpty ? nil : "\(page + 1)")
 
         case .videos:
-            // Primary: rule34video.com HD MP4s + rule34.xxx .mp4 videos
+            // Primary: rule34video.com HD MP4s (2.0s cap) + rule34.xxx .mp4 videos
             let mp4Query = cleanQuery.isEmpty ? "mp4" : "\(cleanQuery) mp4"
-            async let vidTask = Rule34VideoAPI.shared.fetchFeed(query: cleanQuery.isEmpty ? nil : cleanQuery, sort: sort, page: page + 1)
+            async let vidTask = fetchRule34VideoWithTimeout(query: cleanQuery.isEmpty ? nil : cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
             async let r34Mp4Task = fetchFeed(tag: mp4Query, sort: sort, after: after, credentials: credentials)
             let (vidPosts, r34Resp) = await (vidTask, r34Mp4Task)
             var merged: [Gif] = []
