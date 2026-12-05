@@ -1101,9 +1101,9 @@ struct GoonedMainShell: View {
             if pixivModel.source != .pixivSub(sub, q) {
                 slotPostIDs[.pixiv] = nil
                 pixivModel.switchSource(.pixivSub(sub, q))
-            } else if forceReload {
+            } else if forceReload || pixivModel.items.isEmpty {
                 slotPostIDs[.pixiv] = nil
-                Task { await pixivModel.refresh(rotateCursor: true) }
+                Task { await pixivModel.refresh(rotateCursor: forceReload) }
             }
         case .igReels:
             customBackStack.removeAll()

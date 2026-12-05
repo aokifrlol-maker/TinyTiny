@@ -1356,7 +1356,7 @@ object AdultContentClassifier {
         if (sub in sfwBlockedSubreddits) return false
         val combined = "${post.title ?: ""} ${post.author ?: ""} $sub"
         if (containsSFWBlockedTerm(combined)) return false
-        if (post.isRule34Post || post.isXPost || post.isIGPost || post.isOnlyFansPost || post.isLongVideoPost) return true
+        if (post.isRule34Post || post.isXPost || post.isIGPost || post.isOnlyFansPost || post.isLongVideoPost || post.isPixivPost || post.isFanboxPost) return true
         // Verify Reddit/Gooned posts are genuinely adult
         if (sub.contains("porn") || sub.contains("nsfw") || sub.contains("gonewild") ||
             sub.contains("hentai") || sub.contains("rule34") || sub.contains("xxx") ||

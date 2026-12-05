@@ -329,8 +329,8 @@ export async function handlePixivFeed(body, redis, warpFetch) {
     });
 
   try {
-    if (op === "ranking" || (!phpSessId && op !== "search" && op !== "user")) {
-      const mode = r18 ? "daily_r18" : "daily";
+    const fetchRanking = async (useR18) => {
+      const mode = useR18 ? "daily_r18" : "daily";
       const cacheKey = `px:rank:${mode}:p${page}`;
       let rawJson = null;
       const cached = await redis.get(cacheKey).catch(() => null);
@@ -338,12 +338,12 @@ export async function handlePixivFeed(body, redis, warpFetch) {
         rawJson = JSON.parse(cached);
       } else {
         const r = await warpFetch(`https://www.pixiv.net/ranking.php?mode=${mode}&content=illust&format=json&p=${page}`, { headers });
-        if (!r.ok) return { ok: false, status: r.status, error: `pixiv_rank_${r.status}` };
+        if (!r.ok) return null;
         rawJson = await r.json();
         await redis.set(cacheKey, JSON.stringify(rawJson), "EX", 180).catch(() => {});
       }
       const contents = Array.isArray(rawJson?.contents) ? rawJson.contents : [];
-      const posts = applyFilters(
+      return applyFilters(
         contents.map((c) =>
           normalizePixivIllust({
             id: c.illust_id,
@@ -362,24 +362,38 @@ export async function handlePixivFeed(body, redis, warpFetch) {
           })
         )
       );
-      return { ok: true, posts, nextPage: contents.length >= 20 ? String(page + 1) : null, isR18: r18 };
+    };
+
+    if (op === "ranking" || (!phpSessId && op !== "search" && op !== "user" && op !== "ugoira")) {
+      let posts = await fetchRanking(r18);
+      if ((!posts || posts.length === 0) && r18) {
+        posts = await fetchRanking(false);
+      }
+      if (!posts) return { ok: false, status: 502, error: "pixiv_rank_failed" };
+      return { ok: true, posts, nextPage: posts.length >= 10 ? String(page + 1) : null, isR18: r18 };
     }
 
     if (op === "recommended" || op === "ugoira") {
-      const modeParam = r18 ? "r18" : "all";
+      const modeParam = r18 ? "r18" : (op === "ugoira" ? "safe" : "all");
       const url = op === "ugoira"
-        ? `https://www.pixiv.net/ajax/search/artworks/${encodeURIComponent("うごイラ")}?word=${encodeURIComponent("うごイラ")}&order=popular_d&mode=${modeParam}&p=${page}&s_mode=s_tag&type=ugoira&lang=en`
-        : `https://www.pixiv.net/ajax/illust/discovery?mode=${modeParam}&max=40&lang=en`;
+        ? `https://www.pixiv.net/ajax/search/artworks/${encodeURIComponent("うごイラ")}?word=${encodeURIComponent("うごイラ")}&order=date_d&mode=${modeParam}&p=${page}&s_mode=s_tag&type=ugoira&lang=en`
+        : `https://www.pixiv.net/ajax/illust/discovery?mode=${modeParam}&limit=40&lang=en`;
       const r = await warpFetch(url, { headers });
-      if (!r.ok) return { ok: false, status: r.status, error: `pixiv_${op}_${r.status}` };
-      const j = await r.json();
-      const tt = j?.body?.tagTranslation || {};
-      const list = op === "ugoira"
-        ? (j?.body?.illustManga?.data || [])
-        : (j?.body?.thumbnails?.illust || []);
-      let posts = applyFilters(list.map((it) => normalizePixivIllust(it, tt)));
-      if (op === "ugoira") posts = posts.filter((p) => p.isUgoira);
-      return { ok: true, posts, nextPage: list.length >= 10 ? String(page + 1) : null, isR18: r18 };
+      let posts = [];
+      if (r.ok) {
+        const j = await r.json();
+        const tt = j?.body?.tagTranslation || {};
+        const list = op === "ugoira"
+          ? (j?.body?.illustManga?.data || [])
+          : (j?.body?.thumbnails?.illust || []);
+        posts = applyFilters(list.map((it) => normalizePixivIllust(it, tt)));
+        if (op === "ugoira") posts = posts.filter((p) => p.isUgoira);
+      }
+      if (posts.length === 0 && op === "recommended") {
+        // Fallback to R-18 ranking (or daily ranking) so Recommended never shows blank!
+        posts = (await fetchRanking(r18)) || (await fetchRanking(false)) || [];
+      }
+      return { ok: true, posts, nextPage: posts.length >= 8 ? String(page + 1) : null, isR18: r18 };
     }
 
     if (op === "following") {
@@ -540,7 +554,8 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
 
   const normalizeFanboxPost = (p) => {
     if (!p || !p.id) return null;
-    if (p.isRestricted && !p.coverImageUrl) return null;
+    const rawCover = p.cover?.url || p.coverImageUrl || null;
+    if (p.isRestricted && !rawCover) return null;
     const isRestricted = Boolean(p.isRestricted);
     const bodyObj = p.body || {};
     let videoUrl = null;
@@ -569,7 +584,7 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
       }
     }
 
-    const cover = proxyImg(p.coverImageUrl || images[0]);
+    const cover = proxyImg(rawCover || images[0]);
     const primaryMedia = videoUrl || images[0] || cover;
     if (!primaryMedia) return null;
 
@@ -599,16 +614,61 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
     };
   };
 
+  const fetchDiscoverPosts = async () => {
+    const page = Math.max(1, Number(body?.page || 1));
+    const cacheKey = `fb:disc:p${page}`;
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return JSON.parse(cached);
+
+    const cr = await warpFetch("https://api.fanbox.cc/creator.listRecommended", { headers });
+    if (!cr.ok) return { ok: false, status: cr.status, error: `fanbox_creators_${cr.status}` };
+    const cj = await cr.json();
+    const creators = (Array.isArray(cj?.body?.creators) ? cj.body.creators : (Array.isArray(cj?.body) ? cj.body : []))
+      .sort((a, b) => (b?.hasAdultContent ? 1 : 0) - (a?.hasAdultContent ? 1 : 0));
+    const sliceStart = ((page - 1) * 6) % Math.max(1, creators.length);
+    const chosen = creators.slice(sliceStart, sliceStart + 6).map((c) => c?.creatorId).filter(Boolean);
+
+    const allPosts = [];
+    await Promise.all(
+      chosen.map(async (cid) => {
+        try {
+          const pr = await warpFetch(`https://api.fanbox.cc/post.listCreator?creatorId=${encodeURIComponent(cid)}&limit=8`, { headers });
+          if (!pr.ok) return;
+          const pj = await pr.json();
+          const items = Array.isArray(pj?.body?.posts)
+            ? pj.body.posts
+            : (Array.isArray(pj?.body?.items) ? pj.body.items : (Array.isArray(pj?.body) ? pj.body : []));
+          for (const raw of items) {
+            const norm = normalizeFanboxPost(raw);
+            if (norm) allPosts.push(norm);
+          }
+        } catch {}
+      })
+    );
+    const out = {
+      ok: true,
+      posts: allPosts,
+      nextCursor: creators.length > sliceStart + 6 ? String(page + 1) : null,
+      nextPage: creators.length > sliceStart + 6 ? String(page + 1) : null,
+    };
+    if (allPosts.length > 0) {
+      await redis.set(cacheKey, JSON.stringify(out), "EX", 180).catch(() => {});
+    }
+    return out;
+  };
+
   try {
+    if (op === "discover" || (!fanboxSessId && op !== "creator")) {
+      return await fetchDiscoverPosts();
+    }
+
     let url = "";
     if (op === "supporting") {
-      if (!fanboxSessId) return { ok: false, status: 401, error: "fanbox_login_required" };
       const qs = new URLSearchParams({ limit: "20" });
       if (maxPublishedDatetime) qs.set("maxPublishedDatetime", maxPublishedDatetime);
       if (maxId) qs.set("maxId", maxId);
       url = `https://api.fanbox.cc/post.listSupporting?${qs.toString()}`;
     } else if (op === "following") {
-      if (!fanboxSessId) return { ok: false, status: 401, error: "fanbox_login_required" };
       const qs = new URLSearchParams({ limit: "20" });
       if (maxPublishedDatetime) qs.set("maxPublishedDatetime", maxPublishedDatetime);
       if (maxId) qs.set("maxId", maxId);
@@ -619,23 +679,26 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
       if (maxPublishedDatetime) qs.set("maxPublishedDatetime", maxPublishedDatetime);
       if (maxId) qs.set("maxId", maxId);
       url = `https://api.fanbox.cc/post.listCreator?${qs.toString()}`;
-    } else {
-      // discover: listHome if logged in, else creator.listRecommended fallback
-      const qs = new URLSearchParams({ limit: "20" });
-      if (maxPublishedDatetime) qs.set("maxPublishedDatetime", maxPublishedDatetime);
-      if (maxId) qs.set("maxId", maxId);
-      url = fanboxSessId
-        ? `https://api.fanbox.cc/post.listHome?${qs.toString()}`
-        : `https://api.fanbox.cc/post.listRecommended?${qs.toString()}`;
     }
 
     const r = await warpFetch(url, { headers });
-    if (!r.ok) return { ok: false, status: r.status, error: `fanbox_${op}_${r.status}` };
+    if (!r.ok) {
+      if (op === "following" || op === "supporting") {
+        return await fetchDiscoverPosts();
+      }
+      return { ok: false, status: r.status, error: `fanbox_${op}_${r.status}` };
+    }
     const j = await r.json();
-    const rawItems = Array.isArray(j?.body?.items) ? j.body.items : (Array.isArray(j?.body) ? j.body : []);
+    const rawItems = Array.isArray(j?.body?.posts)
+      ? j.body.posts
+      : (Array.isArray(j?.body?.items) ? j.body.items : (Array.isArray(j?.body) ? j.body : []));
     const posts = rawItems
       .map(normalizeFanboxPost)
       .filter((p) => p && (op === "creator" || !p.isRestricted));
+
+    if (posts.length === 0 && (op === "following" || op === "supporting")) {
+      return await fetchDiscoverPosts();
+    }
 
     let nextCursor = null;
     const nextUrl = j?.body?.nextUrl || null;

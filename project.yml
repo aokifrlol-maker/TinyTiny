@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.2.0"
-    CURRENT_PROJECT_VERSION: "220"
+    MARKETING_VERSION: "2.2.1"
+    CURRENT_PROJECT_VERSION: "221"
 targets:
   FapFeed:
     type: application
