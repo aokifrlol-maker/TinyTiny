@@ -777,10 +777,10 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
     const creatorFailCounts = new Map();
 
     const flushPoolToRedis = async () => {
-      const combined = [...verifiedPosts, ...existingPool].slice(0, 420);
-      if (combined.length < 3) return;
+      if (verifiedPosts.length === 0 && existingPool.length < 3) return;
+      // Interleave ONLY the newly verified posts, then APPEND after existingPool so page 1/2/3 offsets NEVER shift or repeat!
       const byCreator = new Map();
-      for (const vp of combined) {
+      for (const vp of verifiedPosts) {
         const k = String(vp.creatorId || "unknown");
         if (!byCreator.has(k)) byCreator.set(k, []);
         byCreator.get(k).push(vp);
@@ -788,18 +788,28 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       for (const list of byCreator.values()) {
         list.sort((a, b) => (b.nsfwScore || 0) - (a.nsfwScore || 0));
       }
-      const interleaved = [];
+      const newInterleaved = [];
       let added = true;
       while (added) {
         added = false;
         for (const list of byCreator.values()) {
           if (list.length > 0) {
-            interleaved.push(list.shift());
+            newInterleaved.push(list.shift());
             added = true;
           }
         }
       }
-      await redis.set(FANBOX_POOL_KEY, JSON.stringify(interleaved), "EX", 24 * 3600).catch(() => {});
+      const seenOut = new Set();
+      const stableMerged = [];
+      for (const item of [...existingPool, ...newInterleaved]) {
+        if (!item || !item.id || seenOut.has(item.id)) continue;
+        seenOut.add(item.id);
+        stableMerged.push(item);
+        if (stableMerged.length >= 420) break;
+      }
+      if (stableMerged.length >= 3) {
+        await redis.set(FANBOX_POOL_KEY, JSON.stringify(stableMerged), "EX", 24 * 3600).catch(() => {});
+      }
     };
 
     const evaluateCandidate = async (p, maxPerCreator, maxSlides = 2) => {
