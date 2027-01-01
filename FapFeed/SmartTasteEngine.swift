@@ -421,11 +421,8 @@ final class SmartTasteEngine: ObservableObject {
         if wordSet.contains(kw) { return true }
         let spaced = kw.replacingOccurrences(of: "_", with: " ")
         if spaced != kw {
-            let pattern = "\\b" + NSRegularExpression.escapedPattern(for: spaced) + "\\b"
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
-                return true
-            }
+            let padded = " " + text.lowercased().components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted).joined(separator: " ") + " "
+            return padded.contains(" " + spaced + " ")
         }
         return false
     }
@@ -629,6 +626,9 @@ final class SmartTasteEngine: ObservableObject {
                 guard let img else { continue }
                 let s = await VisualTasteAnalyzer.shared.evaluateCandidate(postId: pid, image: img)
                 await MainActor.run {
+                    if self.visualScoreMirror.count >= 4000 {
+                        for key in Array(self.visualScoreMirror.keys.prefix(500)) { self.visualScoreMirror.removeValue(forKey: key) }
+                    }
                     self.visualScoreMirror[pid] = s
                 }
                 updatedAny = true
@@ -800,6 +800,19 @@ final class SmartTasteEngine: ObservableObject {
         }
         if let sim = post.contentSimilarityKey, dislikedSimSet.insert(sim).inserted {
             state.dislikedSimilarityKeys.append(sim)
+        }
+
+        if state.dislikedIDs.count > 4000 {
+            state.dislikedIDs = Array(state.dislikedIDs.suffix(3500))
+            dislikedIDSet = Set(state.dislikedIDs)
+        }
+        if state.dislikedMediaKeys.count > 4000 {
+            state.dislikedMediaKeys = Array(state.dislikedMediaKeys.suffix(3500))
+            dislikedMediaSet = Set(state.dislikedMediaKeys)
+        }
+        if state.dislikedSimilarityKeys.count > 4000 {
+            state.dislikedSimilarityKeys = Array(state.dislikedSimilarityKeys.suffix(3500))
+            dislikedSimSet = Set(state.dislikedSimilarityKeys)
         }
 
         // Mute this specific creator from unrequested discovery feeds

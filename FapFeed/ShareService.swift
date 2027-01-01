@@ -3,6 +3,18 @@ import SwiftUI
 import CryptoKit
 import UniformTypeIdentifiers
 
+private final class ShareDownloadLimit: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    let limit: Int64
+    init(limit: Int64) { self.limit = limit }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+}
+
 // MARK: - Encrypted User-to-User Video & File Drop Sharing
 
 struct ShareDropPayload: Codable {
@@ -80,7 +92,9 @@ final class ShareService: ObservableObject {
     /// Encrypts an arbitrary local file (e.g., Offline Vault video, iPhone Files picker video/zip/image)
     /// and returns an E2EE Drop Link where the decryption key lives strictly inside the URL fragment `#k=`.
     func createEncryptedFileShareLink(fileURL: URL, title: String? = nil) async -> (link: String, code: String)? {
-        guard let bytes = try? Data(contentsOf: fileURL), !bytes.isEmpty else { return nil }
+        guard let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size <= 24 * 1024 * 1024,
+              let bytes = try? Data(contentsOf: fileURL, options: .mappedIfSafe), !bytes.isEmpty else { return nil }
         let key = CryptoBox.generateKey()
         let keyB64 = CryptoBox.exportKeyBase64URL(key)
 
@@ -115,9 +129,9 @@ final class ShareService: ObservableObject {
             if remote.absoluteString.contains("twimg.com") || remote.absoluteString.contains("x.com") {
                 req.setValue("https://x.com/", forHTTPHeaderField: "Referer")
             }
-            if let (data, resp) = try? await session.data(for: req),
-               (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-               !data.isEmpty, data.count <= 90 * 1024 * 1024 {
+            if let (temp, _) = try? await boundedDownload(req, limit: 24 * 1024 * 1024) {
+                defer { try? FileManager.default.removeItem(at: temp) }
+                guard let data = try? Data(contentsOf: temp, options: .mappedIfSafe), !data.isEmpty else { return nil }
                 let ext = remote.pathExtension.isEmpty ? (post.isImage ? "jpg" : "mp4") : remote.pathExtension
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent("tt_share_\(post.id).\(ext)")
@@ -174,7 +188,7 @@ final class ShareService: ObservableObject {
                         if !useRef && k.lowercased() == "referer" { continue }
                         dlReq.setValue(v, forHTTPHeaderField: k)
                     }
-                    if let (tmpURL, resp) = try? await watchitSession.download(for: dlReq),
+                    if let (tmpURL, resp) = try? await boundedDownload(dlReq, limit: maxBytes),
                        let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
                        let attrs = try? FileManager.default.attributesOfItem(atPath: tmpURL.path),
                        let fSize = (attrs[.size] as? NSNumber)?.int64Value,
@@ -284,8 +298,9 @@ final class ShareService: ObservableObject {
         let isIpLockedCdn = lowerPicked.contains("ip=") || lowerPicked.contains("phncdn.com") ||
             lowerPicked.contains("eporner.com") || lowerPicked.contains("xhcdn.com") ||
             lowerPicked.contains("sb-cd.com") || lowerPicked.contains("xvideos-cdn.com")
-        if isIpLockedCdn { return nil }
-        guard let apiURL = URL(string: "\(base)/v1/admin/watchit") else { return nil }
+        let ingest = isIpLockedCdn || lowerPicked.contains(".m3u8")
+        let route = ingest ? "/v1/admin/watchit/ingest" : "/v1/admin/watchit"
+        guard let apiURL = URL(string: base + route) else { return nil }
         var req = URLRequest(url: apiURL)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -294,6 +309,7 @@ final class ShareService: ObservableObject {
             "key": licKey,
             "deviceId": devId,
             "videoUrl": picked.absoluteString,
+            "url": picked.absoluteString,
             "pageUrl": post.permalink ?? "",
             "sourceUrl": post.sourceUrl ?? "",
             "title": title,
@@ -301,12 +317,39 @@ final class ShareService: ObservableObject {
         ])
         guard let (data, resp) = try? await session.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let watchUrl = json["watchUrl"] as? String,
+              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        if ingest {
+            guard let job = json["jobId"] as? String, job.allSatisfy({ $0.isLetter || $0.isNumber }),
+                  let endpoint = URL(string: base + "/v1/admin/dashboard/watchit-job/" + job) else { return nil }
+            var poll = URLRequest(url: endpoint)
+            poll.setValue(licKey, forHTTPHeaderField: "X-Admin-Key")
+            for _ in 0..<120 {
+                do { try await Task.sleep(nanoseconds: 2_500_000_000) } catch { return nil }
+                guard let (payload, response) = try? await session.data(for: poll),
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let result = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else { return nil }
+                if result["status"] as? String == "error" { return nil }
+                if result["status"] as? String == "done" { json = result; break }
+                onProgress?(result["stage"] as? String ?? "Preparing video...")
+            }
+            guard json["status"] as? String == "done" else { return nil }
+        }
+        guard let watchUrl = json["watchUrl"] as? String,
               let downloadUrl = json["downloadUrl"] as? String else {
             return nil
         }
         return (watchUrl, downloadUrl)
+    }
+
+    private func boundedDownload(_ request: URLRequest, limit: Int64) async throws -> (URL, URLResponse) {
+        let delegate = ShareDownloadLimit(limit: limit)
+        let (temp, response) = try await watchitSession.download(for: request, delegate: delegate)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let size = try? temp.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0, Int64(size) <= limit else {
+            try? FileManager.default.removeItem(at: temp)
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        return (temp, response)
     }
 
     private func sealAndPublishPayload(

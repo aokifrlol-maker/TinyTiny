@@ -138,9 +138,8 @@ struct RootView: View {
                 pendingOpenURL = url
             }
         }
-        .onChange(of: app.isLocked) { _, locked in
-            if !locked, let pending = pendingOpenURL,
-               app.ageConfirmed && app.onboardingCompleted && app.licenseActivated && app.passcodeChoiceCompleted {
+        .onChange(of: app.ageConfirmed && app.onboardingCompleted && app.licenseActivated && app.passcodeChoiceCompleted && !app.isLocked) { _, ready in
+            if ready, let pending = pendingOpenURL {
                 pendingOpenURL = nil
                 handleUnlockedOpenURL(pending)
             }
@@ -368,7 +367,7 @@ struct GoonedMainShell: View {
     }
 
     private var isLongChannel: Bool {
-        activeChannel == .longAll || activeChannel == .longEporner || activeChannel == .longXVideos || activeChannel == .longPornhub || activeChannel == .longXHamster || activeChannel == .longSpankBang
+        activeChannel == .longAll || activeChannel == .longErome || activeChannel == .longEporner || activeChannel == .longXVideos || activeChannel == .longPornhub || activeChannel == .longXHamster || activeChannel == .longSpankBang
     }
 
     private var activeModel: FeedModel {
@@ -817,18 +816,10 @@ struct GoonedMainShell: View {
         .onChange(of: activeChannel) { _, _ in syncOrientationLock() }
         .onChange(of: activeTab) { _, _ in syncOrientationLock() }
         .onChange(of: customModel.source) { _, _ in syncOrientationLock() }
-        .onChange(of: store.data.algorithm.boostedTags) { _, _ in
-            forYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.forYou])
-            if store.data.xSession.isConnected {
-                xForYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.xForYou])
-            }
-            ofForYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.ofForYou])
-            r34Model.refreshTailForUpdatedTaste(currentID: slotPostIDs[.rule34])
-            if store.data.pixivSession.isConnected {
-                pixivModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.pixiv])
-            }
-            longEromeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longErome])
-            longAllModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longAll])
+        .task(id: store.data.algorithm.boostedTags) {
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard activeTab == .home else { return }
+            activeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[activeChannel])
         }
         .onChange(of: store.data.algorithm.blockedTags) { _, _ in
             forYouModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.forYou], purgeUpcomingOF: false)
