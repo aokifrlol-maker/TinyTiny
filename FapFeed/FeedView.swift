@@ -106,6 +106,11 @@ enum MediaHeaders {
             h["Referer"] = "https://www.pixiv.net/"
         } else if host.contains("fanbox.cc") {
             h["Referer"] = "https://www.fanbox.cc/"
+            h["Origin"] = "https://www.fanbox.cc"
+            let fbSess = PixivSessionCache.fanboxSessId
+            if !fbSess.isEmpty {
+                h["Cookie"] = "FANBOXSESSID=\(fbSess)"
+            }
         } else if host.contains("redd.it") || host.contains("reddit.com") || host.contains("redditmedia.com") || host.contains("redditstatic.com") {
             h["Referer"] = "https://www.reddit.com/"
         } else {

@@ -26,14 +26,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 
 @Serializable
 data class PixivSession(
@@ -69,13 +72,919 @@ enum class PixivSubTab(val key: String, val label: String) {
 }
 
 object PixivAPI {
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private const val PIXIV_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
     private val client = FapFeedApplication.sharedHttpClient
+    private val userAllIdsCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
+    private val jpCharRegex = Regex("[\\u3040-\\u30ff\\u4e00-\\u9faf]")
+    private val asciiTagRegex = Regex("^[a-zA-Z0-9_\\- ]+$")
+    private val nonSlugRegex = Regex("[^a-z0-9_]+")
+    private val splitSpaceRegex = Regex("\\s+")
+
+    private val EN_TO_JP_TAGS: Map<String, String> = mapOf(
+        "milf" to "熟女",
+        "mature" to "人妻",
+        "housewife" to "人妻",
+        "mom" to "母親",
+        "big_breasts" to "巨乳",
+        "boobs" to "巨乳",
+        "tits" to "巨乳",
+        "huge_breasts" to "爆乳",
+        "busty" to "巨乳",
+        "paizuri" to "パイズリ",
+        "titfuck" to "パイズリ",
+        "ass" to "お尻",
+        "big_ass" to "巨尻",
+        "booty" to "巨尻",
+        "thick" to "むちむち",
+        "thighs" to "太もも",
+        "curvy" to "むちむち",
+        "bbw" to "ぽっちゃり",
+        "petite" to "貧乳",
+        "flat_chest" to "貧乳",
+        "futanari" to "ふたなり",
+        "futa" to "ふたなり",
+        "femboy" to "男の娘",
+        "trap" to "男の娘",
+        "trans" to "ニューハーフ",
+        "yuri" to "百合",
+        "lesbian" to "百合",
+        "anal" to "アナル",
+        "blowjob" to "フェラ",
+        "oral" to "フェラ",
+        "deepthroat" to "イラマチオ",
+        "handjob" to "手コキ",
+        "footjob" to "足コキ",
+        "feet" to "足裏",
+        "creampie" to "中出し",
+        "cum" to "精液",
+        "bukkake" to "ぶっかけ",
+        "facial" to "顔射",
+        "ahegao" to "アヘ顔",
+        "orgasm" to "絶頂",
+        "masturbation" to "オナニー",
+        "solo" to "ソロ",
+        "threesome" to "3P",
+        "group" to "乱交",
+        "gangbang" to "輪姦",
+        "harem" to "ハーレム",
+        "bondage" to "拘束",
+        "bdsm" to "SM",
+        "tentacles" to "触手",
+        "monster" to "モンスター",
+        "elf" to "エルフ",
+        "catgirl" to "猫耳",
+        "neko" to "猫耳",
+        "bunny_girl" to "バニーガール",
+        "maid" to "メイド",
+        "nurse" to "ナース",
+        "teacher" to "女教師",
+        "office_lady" to "OL",
+        "swimsuit" to "水着",
+        "bikini" to "ビキニ",
+        "lingerie" to "下着",
+        "stockings" to "ストッキング",
+        "pantyhose" to "タイツ",
+        "cosplay" to "コスプレ",
+        "schoolgirl" to "制服",
+        "uniform" to "制服",
+        "gym" to "ブルマ",
+        "latex" to "ラテックス",
+        "pov" to "主観",
+        "doggy" to "後背位",
+        "cowgirl" to "騎乗位",
+        "missionary" to "正常位",
+        "pregnant" to "妊婦",
+        "lactation" to "母乳",
+        "hypnosis" to "催眠",
+        "mind_break" to "堕ち",
+        "netorare" to "NTR",
+        "ntr" to "NTR",
+        "cheating" to "浮気",
+        "public" to "露出",
+        "outdoor" to "野外",
+        "beach" to "ビーチ",
+        "bath" to "お風呂",
+        "onsen" to "温泉",
+        "blonde" to "金髪",
+        "redhead" to "赤髪",
+        "brunette" to "黒髪",
+        "silver_hair" to "銀髪",
+        "pink_hair" to "ピンク髪",
+        "dark_skin" to "褐色",
+        "tan" to "日焼け",
+        "gyaru" to "ギャル",
+        "goth" to "ゴスロリ",
+        "demon" to "悪魔",
+        "succubus" to "サキュバス",
+        "angel" to "天使",
+        "vampire" to "吸血鬼",
+        "witch" to "魔女",
+        "genshin" to "原神",
+        "pokemon" to "ポケモン",
+        "zelda" to "ゼルダの伝説",
+        "overwatch" to "オーバーウォッチ",
+        "naruto" to "NARUTO",
+        "one_piece" to "ワンピース",
+        "bleach" to "BLEACH",
+        "blue_archive" to "ブルーアーカイブ",
+        "azur_lane" to "アズールレーン",
+        "fate" to "FGO",
+        "nikke" to "NIKKE",
+        "honkai" to "崩壊スターレイル",
+        "hololive" to "ホロライブ",
+        "vtuber" to "バーチャルYouTuber",
+        "hentai" to "R-18",
+        "nsfw" to "R-18",
+        "ecchi" to "エッチ",
+        "uncensored" to "無修正",
+        "gif" to "うごイラ",
+        "animated" to "うごイラ",
+        "gay" to "ゲイ",
+        "yaoi" to "BL",
+        "bara" to "ゲイ",
+        "dick" to "ちんこ",
+        "cock" to "ちんこ"
+    )
+
+    private val JP_TO_EN_TAGS: Map<String, String> = buildMap {
+        for ((en, jp) in EN_TO_JP_TAGS) {
+            if (!containsKey(jp)) put(jp, en)
+        }
+        putAll(
+            mapOf(
+                "R-18" to "nsfw",
+                "R-18G" to "guro",
+                "AI生成" to "ai_generated",
+                "AIイラスト" to "ai_generated",
+                "StableDiffusion" to "ai_generated",
+                "NovelAI" to "ai_generated",
+                "うごイラ" to "animated",
+                "漫画" to "comic",
+                "マンガ" to "comic",
+                "女の子" to "female",
+                "美少女" to "female",
+                "男の子" to "male",
+                "ホモ" to "gay",
+                "腐向け" to "gay",
+                "男のみ" to "solo_male",
+                "ちんぽ" to "dick",
+                "ペニス" to "dick",
+                "爆乳" to "big_breasts",
+                "超乳" to "big_breasts",
+                "巨尻" to "big_ass",
+                "美脚" to "legs",
+                "黒タイツ" to "pantyhose",
+                "白タイツ" to "pantyhose",
+                "ニーソ" to "stockings",
+                "エロ" to "nsfw",
+                "セックス" to "sex",
+                "騎乗位" to "cowgirl",
+                "後背位" to "doggy",
+                "正常位" to "missionary",
+                "ふたなり" to "futanari"
+            )
+        )
+    }
+
+    private data class NormalizedPixivItem(
+        val gif: Gif,
+        val tags: List<String>,
+        val aiType: Int,
+        val isUgoira: Boolean
+    )
+
+    private data class NormalizedFanboxItem(
+        val gif: Gif,
+        val isRestricted: Boolean
+    )
+
+    private data class FanboxCursorResult(
+        val ok: Boolean,
+        val rawItems: List<JSONObject>,
+        val body: JSONObject?
+    )
 
     private fun aiFilterParam(): String = when (UserStore.shared.data.value.r34AiFilterMode) {
         "hide" -> "no_ai"
         "only" -> "only_ai"
         else -> "all"
+    }
+
+    private fun urlEncode(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    private fun JSONObject.optNonNullString(key: String): String {
+        if (isNull(key)) return ""
+        return optString(key, "").trim()
+    }
+
+    private fun pixivHeaders(phpSessId: String): Map<String, String> = buildMap {
+        put("User-Agent", PIXIV_UA)
+        put("Referer", "https://www.pixiv.net/")
+        put("Accept", "application/json")
+        put("Accept-Language", "en-US,en;q=0.9,ja;q=0.8")
+        if (phpSessId.isNotEmpty()) put("Cookie", "PHPSESSID=$phpSessId")
+    }
+
+    private fun fanboxHeaders(fanboxSessId: String): Map<String, String> = buildMap {
+        put("User-Agent", PIXIV_UA)
+        put("Origin", "https://www.fanbox.cc")
+        put("Referer", "https://www.fanbox.cc/")
+        put("Accept", "application/json, text/plain, */*")
+        if (fanboxSessId.isNotEmpty()) put("Cookie", "FANBOXSESSID=$fanboxSessId")
+    }
+
+    private fun fetchJson(url: String, headers: Map<String, String>): JSONObject? {
+        val builder = Request.Builder().url(url).get()
+        for ((k, v) in headers) builder.header(k, v)
+        return try {
+            client.newCall(builder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val raw = resp.body?.string() ?: return null
+                JSONObject(raw)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun translateQueryEnToJp(rawQuery: String): String {
+        val clean = rawQuery.trim()
+        if (clean.isEmpty()) return ""
+        if (jpCharRegex.containsMatchIn(clean)) return clean
+        val tokens = clean.lowercase()
+            .replace(",", " ")
+            .replace("+", " ")
+            .split(splitSpaceRegex)
+            .filter { it.isNotEmpty() }
+        return tokens.joinToString(" ") { tok ->
+            if (tok.startsWith("-")) {
+                val inner = tok.substring(1).replace('-', '_')
+                val jp = EN_TO_JP_TAGS[inner]
+                if (jp != null) "-$jp" else tok
+            } else {
+                val key = tok.replace('-', '_')
+                EN_TO_JP_TAGS[key] ?: tok
+            }
+        }
+    }
+
+    private fun normalizePixivTagsToEn(rawTags: List<String>, tagTranslations: JSONObject?): MutableList<String> {
+        val out = LinkedHashSet<String>()
+        for (raw in rawTags) {
+            val s = raw.trim()
+            if (s.isEmpty()) continue
+            val mapped = JP_TO_EN_TAGS[s]
+            if (mapped != null) {
+                out.add(mapped)
+            } else {
+                val enTrans = tagTranslations?.optJSONObject(s)?.optNonNullString("en") ?: ""
+                if (enTrans.isNotEmpty()) {
+                    val en = enTrans.lowercase().replace(nonSlugRegex, "_").trim('_')
+                    if (en.isNotEmpty()) out.add(en)
+                } else if (asciiTagRegex.matches(s)) {
+                    val clean = s.lowercase().replace(nonSlugRegex, "_").trim('_')
+                    if (clean.isNotEmpty()) out.add(clean)
+                }
+            }
+        }
+        return out.toMutableList()
+    }
+
+    private fun normalizePixivIllust(
+        item: JSONObject?,
+        tagTranslations: JSONObject? = null
+    ): NormalizedPixivItem? {
+        if (item == null) return null
+        val id = item.optNonNullString("id")
+            .ifEmpty { item.optNonNullString("illustId") }
+            .ifEmpty { item.optNonNullString("illust_id") }
+        if (id.isEmpty()) return null
+
+        val illustType = when {
+            item.has("illustType") && !item.isNull("illustType") -> item.optInt("illustType", 0)
+            item.has("illust_type") && !item.isNull("illust_type") -> item.optInt("illust_type", 0)
+            else -> 0
+        }
+        val isUgoira = illustType == 2
+        val aiType = when {
+            item.has("aiType") && !item.isNull("aiType") -> item.optInt("aiType", 0)
+            item.has("ai_type") && !item.isNull("ai_type") -> item.optInt("ai_type", 0)
+            else -> 0
+        }
+
+        val urlsObj = item.optJSONObject("urls")
+        val imageUrlsObj = item.optJSONObject("image_urls")
+        val rawThumb = item.optNonNullString("url")
+            .ifEmpty { urlsObj?.optNonNullString("regular") ?: "" }
+            .ifEmpty { urlsObj?.optNonNullString("small") ?: "" }
+            .ifEmpty { urlsObj?.optNonNullString("thumb") ?: "" }
+            .ifEmpty { imageUrlsObj?.optNonNullString("large") ?: "" }
+            .ifEmpty { imageUrlsObj?.optNonNullString("medium") ?: "" }
+
+        var highRes = (urlsObj?.optNonNullString("original") ?: "")
+            .ifEmpty { urlsObj?.optNonNullString("regular") ?: "" }
+            .ifEmpty { rawThumb }
+        if (highRes.contains("/c/250x250_80_a2/")) {
+            highRes = highRes.replace("/c/250x250_80_a2/", "/")
+        }
+        if (highRes.contains("/c/360x360_70/")) {
+            highRes = highRes.replace("/c/360x360_70/", "/")
+        }
+        if (highRes.contains("_square1200.")) {
+            highRes = highRes.replace("_square1200.", "_master1200.")
+        }
+
+        val bestImg = highRes.ifEmpty { rawThumb }
+        if (bestImg.isEmpty()) return null
+        val thumbUrl = rawThumb.ifEmpty { bestImg }
+
+        val rawTagStrings = mutableListOf<String>()
+        val tagsArr = item.optJSONArray("tags")
+        if (tagsArr != null) {
+            for (i in 0 until tagsArr.length()) {
+                val entry = tagsArr.opt(i)
+                when (entry) {
+                    is String -> if (entry.isNotBlank()) rawTagStrings.add(entry.trim())
+                    is JSONObject -> {
+                        val t = entry.optNonNullString("tag")
+                        if (t.isNotEmpty()) rawTagStrings.add(t)
+                    }
+                }
+            }
+        }
+        val tags = normalizePixivTagsToEn(rawTagStrings, tagTranslations)
+        if (aiType == 2 && "ai_generated" !in tags) tags.add("ai_generated")
+        if (isUgoira && "animated" !in tags) tags.add("animated")
+        if ("pixiv" !in tags) tags.add("pixiv")
+
+        val author = item.optNonNullString("userName")
+            .ifEmpty { item.optNonNullString("user_name") }
+            .ifEmpty { "pixiv_artist" }
+        val userId = item.optNonNullString("userId")
+            .ifEmpty { item.optNonNullString("user_id") }
+        val title = item.optNonNullString("title")
+        val width = item.optInt("width", 0).takeIf { it > 0 }
+        val height = item.optInt("height", 0).takeIf { it > 0 }
+        val upvotes = when {
+            item.has("bookmarkCount") && !item.isNull("bookmarkCount") -> item.optInt("bookmarkCount", 0)
+            item.has("likeCount") && !item.isNull("likeCount") -> item.optInt("likeCount", 0)
+            item.has("total_bookmarks") && !item.isNull("total_bookmarks") -> item.optInt("total_bookmarks", 0)
+            else -> 0
+        }
+        val createdUtc = item.optNonNullString("createDate")
+            .ifEmpty { item.optNonNullString("updateDate") }
+            .ifEmpty { item.optNonNullString("date") }
+            .takeIf { it.isNotEmpty() }
+
+        val fullId = "pixiv_$id"
+        val artworkUrl = "https://www.pixiv.net/artworks/$id"
+
+        if (tags.isNotEmpty()) {
+            MediaMetaRegistry.registerFullTags(fullId, tags.distinct())
+        }
+        MediaMetaRegistry.register(
+            postId = fullId,
+            tags = tags.filter { !MediaMetaRegistry.isStopTag(it) }.distinct().take(24),
+            creatorName = author,
+            creatorId = userId.takeIf { it.isNotEmpty() }
+        )
+        if (isUgoira) {
+            MediaMetaRegistry.registerQualityBadge(fullId, "UGOIRA")
+        }
+
+        // Ugoira returned as still image (mediaType = "image", isVideo = false, highRes URL)
+        val gif = Gif(
+            id = fullId,
+            title = title.ifEmpty { "Pixiv" },
+            author = author,
+            subreddit = "Pixiv",
+            upvotes = upvotes,
+            width = width,
+            height = height,
+            mediaType = "image",
+            mediaUrl = bestImg,
+            muxedUrl = null,
+            muxedUrlHd = null,
+            posterUrl = bestImg,
+            thumbnailUrl = thumbUrl,
+            sourceUrl = artworkUrl,
+            permalink = artworkUrl,
+            createdUtc = createdUtc
+        )
+        return NormalizedPixivItem(gif = gif, tags = tags, aiType = aiType, isUgoira = isUgoira)
+    }
+
+    private fun filterPixivItems(
+        items: List<NormalizedPixivItem>,
+        aiFilter: String,
+        blockMale: Boolean
+    ): List<NormalizedPixivItem> {
+        val seen = HashSet<String>()
+        val out = ArrayList<NormalizedPixivItem>(items.size)
+        for (it in items) {
+            if (!seen.add(it.gif.id)) continue
+            if (it.gif.mediaUrl.isNullOrEmpty()) continue
+            if (aiFilter == "no_ai" && (it.aiType == 2 || "ai_generated" in it.tags)) continue
+            if (aiFilter == "only_ai" && it.aiType != 2 && "ai_generated" !in it.tags) continue
+            if (blockMale && ("gay" in it.tags || "solo_male" in it.tags || "yaoi" in it.tags)) continue
+            out.add(it)
+        }
+        return out
+    }
+
+    private fun fetchRanking(
+        useR18: Boolean,
+        page: Int,
+        headers: Map<String, String>,
+        aiFilter: String,
+        blockMale: Boolean
+    ): List<Gif>? {
+        val mode = if (useR18) "daily_r18" else "daily"
+        val url = "https://www.pixiv.net/ranking.php?mode=$mode&content=illust&format=json&p=$page"
+        val root = fetchJson(url, headers) ?: return null
+        val contents = root.optJSONArray("contents") ?: JSONArray()
+        val rawList = ArrayList<NormalizedPixivItem>(contents.length())
+        for (i in 0 until contents.length()) {
+            val c = contents.optJSONObject(i) ?: continue
+            val mapped = JSONObject().apply {
+                put("id", c.optNonNullString("illust_id"))
+                put("title", c.optNonNullString("title"))
+                put("userName", c.optNonNullString("user_name"))
+                put("userId", c.optNonNullString("user_id"))
+                put("url", c.optNonNullString("url"))
+                put("width", c.optInt("width", 0))
+                put("height", c.optInt("height", 0))
+                put("tags", c.optJSONArray("tags") ?: JSONArray())
+                put("pageCount", c.optInt("illust_page_count", 1))
+                put("illustType", c.optInt("illust_type", 0))
+                val contentType = c.optJSONObject("illust_content_type")
+                put("aiType", if (contentType?.optBoolean("ai", false) == true) 2 else 1)
+                put("bookmarkCount", c.optInt("rating_count", 0))
+                put("createDate", c.optNonNullString("date"))
+            }
+            normalizePixivIllust(mapped, null)?.let { rawList.add(it) }
+        }
+        return filterPixivItems(rawList, aiFilter, blockMale).map { it.gif }
+    }
+
+    private fun parsePixivArray(
+        arr: JSONArray?,
+        tagTranslations: JSONObject?,
+        aiFilter: String,
+        blockMale: Boolean,
+        applyFilters: Boolean = true
+    ): List<NormalizedPixivItem> {
+        if (arr == null) return emptyList()
+        val rawList = ArrayList<NormalizedPixivItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            normalizePixivIllust(arr.optJSONObject(i), tagTranslations)?.let { rawList.add(it) }
+        }
+        return if (applyFilters) filterPixivItems(rawList, aiFilter, blockMale) else rawList
+    }
+
+    private fun fetchPixivDirect(
+        op: String,
+        phpSessId: String,
+        userId: String,
+        page: Int,
+        query: String = "",
+        targetUserId: String = "",
+        order: String = "date_d",
+        aiFilter: String = "all",
+        blockMale: Boolean = false
+    ): GoonedFeedResponse {
+        val cleanOp = op.lowercase().trim()
+        val cleanPhp = phpSessId.trim()
+        val effectiveUid = userId.trim().ifEmpty {
+            if (cleanPhp.contains("_")) cleanPhp.substringBefore("_") else ""
+        }
+        val safePage = maxOf(1, page)
+        val r18 = cleanPhp.isNotEmpty()
+        val headers = pixivHeaders(cleanPhp)
+
+        return try {
+            if (cleanOp == "ranking" || (cleanPhp.isEmpty() && cleanOp !in setOf("search", "user", "ugoira"))) {
+                var posts = fetchRanking(r18, safePage, headers, aiFilter, blockMale)
+                if ((posts == null || posts.isEmpty()) && r18) {
+                    posts = fetchRanking(false, safePage, headers, aiFilter, blockMale)
+                }
+                if (posts == null) return GoonedFeedResponse()
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if (posts.size >= 10) (safePage + 1).toString() else null
+                )
+            }
+
+            if (cleanOp == "recommended" || cleanOp == "ugoira") {
+                val modeParam = if (r18) "r18" else if (cleanOp == "ugoira") "safe" else "all"
+                val url = if (cleanOp == "ugoira") {
+                    val enc = urlEncode("うごイラ")
+                    "https://www.pixiv.net/ajax/search/artworks/$enc?word=$enc&order=date_d&mode=$modeParam&p=$safePage&s_mode=s_tag&type=ugoira&lang=en"
+                } else {
+                    "https://www.pixiv.net/ajax/illust/discovery?mode=$modeParam&limit=40&lang=en"
+                }
+                val root = fetchJson(url, headers)
+                var posts: List<Gif> = emptyList()
+                if (root != null) {
+                    val body = root.optJSONObject("body")
+                    val tt = body?.optJSONObject("tagTranslation")
+                    val list = if (cleanOp == "ugoira") {
+                        body?.optJSONObject("illustManga")?.optJSONArray("data")
+                    } else {
+                        body?.optJSONObject("thumbnails")?.optJSONArray("illust")
+                    }
+                    var items = parsePixivArray(list, tt, aiFilter, blockMale)
+                    if (cleanOp == "ugoira") items = items.filter { it.isUgoira }
+                    posts = items.map { it.gif }
+                }
+                if (posts.isEmpty() && cleanOp == "recommended") {
+                    posts = fetchRanking(r18, safePage, headers, aiFilter, blockMale)
+                        ?: fetchRanking(false, safePage, headers, aiFilter, blockMale)
+                        ?: emptyList()
+                }
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if (posts.size >= 8) (safePage + 1).toString() else null
+                )
+            }
+
+            if (cleanOp == "following") {
+                if (cleanPhp.isEmpty()) return GoonedFeedResponse()
+                val root = fetchJson(
+                    "https://www.pixiv.net/ajax/follow_latest/illust?p=$safePage&mode=r18&lang=en",
+                    headers
+                ) ?: return GoonedFeedResponse()
+                val body = root.optJSONObject("body")
+                val tt = body?.optJSONObject("tagTranslation")
+                val list = body?.optJSONObject("thumbnails")?.optJSONArray("illust")
+                val posts = parsePixivArray(list, tt, aiFilter, blockMale).map { it.gif }
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if ((list?.length() ?: 0) >= 10) (safePage + 1).toString() else null
+                )
+            }
+
+            if (cleanOp == "bookmarks") {
+                if (cleanPhp.isEmpty() || effectiveUid.isEmpty()) return GoonedFeedResponse()
+                val offset = (safePage - 1) * 32
+                val root = fetchJson(
+                    "https://www.pixiv.net/ajax/user/${urlEncode(effectiveUid)}/illusts/bookmarks?tag=&offset=$offset&limit=32&rest=show&lang=en",
+                    headers
+                ) ?: return GoonedFeedResponse()
+                val body = root.optJSONObject("body")
+                val list = body?.optJSONArray("works")
+                val total = body?.optInt("total", 0) ?: 0
+                val posts = parsePixivArray(list, null, aiFilter, blockMale, applyFilters = false)
+                    .distinctBy { it.gif.id }
+                    .map { it.gif }
+                val rawLen = list?.length() ?: 0
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if (offset + rawLen < total) (safePage + 1).toString() else null
+                )
+            }
+
+            if (cleanOp == "search") {
+                var jpQuery = translateQueryEnToJp(query.ifBlank { "R-18" })
+                if (blockMale && !jpQuery.contains("-BL")) jpQuery += " -BL -ゲイ -ホモ"
+                if (aiFilter == "no_ai" && !jpQuery.contains("-AI")) jpQuery += " -AI生成"
+                val modeParam = if (r18) "r18" else "safe"
+                val enc = urlEncode(jpQuery)
+                val url = "https://www.pixiv.net/ajax/search/artworks/$enc?word=$enc&order=${urlEncode(order)}&mode=$modeParam&p=$safePage&s_mode=s_tag&type=all&lang=en"
+                val root = fetchJson(url, headers) ?: return GoonedFeedResponse()
+                val body = root.optJSONObject("body")
+                val tt = body?.optJSONObject("tagTranslation")
+                val list = body?.optJSONObject("illustManga")?.optJSONArray("data")
+                val posts = parsePixivArray(list, tt, aiFilter, blockMale).map { it.gif }
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if ((list?.length() ?: 0) >= 10) (safePage + 1).toString() else null
+                )
+            }
+
+            if (cleanOp == "user") {
+                val targetUid = targetUserId.ifEmpty { effectiveUid }.filter { it.isDigit() }
+                if (targetUid.isEmpty()) return GoonedFeedResponse()
+                val now = System.currentTimeMillis()
+                val cached = userAllIdsCache[targetUid]
+                val allIds: List<String> = if (cached != null && now - cached.first < 300_000L) {
+                    cached.second
+                } else {
+                    val root = fetchJson(
+                        "https://www.pixiv.net/ajax/user/$targetUid/profile/all?lang=en",
+                        headers
+                    ) ?: return GoonedFeedResponse()
+                    val body = root.optJSONObject("body")
+                    val ids = ArrayList<String>()
+                    body?.optJSONObject("illusts")?.keys()?.forEach { ids.add(it) }
+                    body?.optJSONObject("manga")?.keys()?.forEach { ids.add(it) }
+                    val sorted = ids.distinct().sortedByDescending { it.toLongOrNull() ?: 0L }
+                    if (userAllIdsCache.size > 100) userAllIdsCache.clear()
+                    userAllIdsCache[targetUid] = now to sorted
+                    sorted
+                }
+
+                val pageSize = 24
+                val fromIdx = (safePage - 1) * pageSize
+                if (fromIdx >= allIds.size) return GoonedFeedResponse(posts = emptyList(), after = null)
+                val slice = allIds.subList(fromIdx, minOf(fromIdx + pageSize, allIds.size))
+                val qs = slice.joinToString("&") { "ids[]=${urlEncode(it)}" }
+                val dr = fetchJson(
+                    "https://www.pixiv.net/ajax/user/$targetUid/profile/illusts?$qs&work_category=illustManga&is_first_page=${if (safePage == 1) 1 else 0}&lang=en",
+                    headers
+                ) ?: return GoonedFeedResponse()
+                val works = dr.optJSONObject("body")?.optJSONObject("works") ?: JSONObject()
+                val posts = slice.mapNotNull { id ->
+                    normalizePixivIllust(works.optJSONObject(id), null)?.gif
+                }
+                val hasMore = safePage * pageSize < allIds.size
+                return GoonedFeedResponse(
+                    posts = posts,
+                    after = if (hasMore) (safePage + 1).toString() else null
+                )
+            }
+
+            GoonedFeedResponse()
+        } catch (_: Throwable) {
+            GoonedFeedResponse()
+        }
+    }
+
+    private fun extractJsonObjectList(root: JSONObject, vararg keys: String): List<JSONObject> {
+        val bodyObj = root.optJSONObject("body")
+        var arr: JSONArray? = null
+        if (bodyObj != null) {
+            for (k in keys) {
+                val candidate = bodyObj.optJSONArray(k)
+                if (candidate != null) {
+                    arr = candidate
+                    break
+                }
+            }
+        }
+        if (arr == null) {
+            arr = root.optJSONArray("body")
+        }
+        if (arr == null) return emptyList()
+        val out = ArrayList<JSONObject>(arr.length())
+        for (i in 0 until arr.length()) {
+            arr.optJSONObject(i)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun normalizeFanboxPost(p: JSONObject?): NormalizedFanboxItem? {
+        if (p == null) return null
+        val postId = p.optNonNullString("id")
+        if (postId.isEmpty()) return null
+
+        val rawCover = p.optJSONObject("cover")?.optNonNullString("url")
+            ?.ifEmpty { p.optNonNullString("coverImageUrl") }
+            ?: p.optNonNullString("coverImageUrl")
+        val isRestricted = p.optBoolean("isRestricted", false)
+        if (isRestricted && rawCover.isEmpty()) return null
+
+        val bodyObj = p.optJSONObject("body")
+        var videoUrl: String? = null
+        val images = mutableListOf<String>()
+
+        val filesArr = bodyObj?.optJSONArray("files")
+        if (filesArr != null) {
+            for (i in 0 until filesArr.length()) {
+                val f = filesArr.optJSONObject(i) ?: continue
+                val ext = f.optNonNullString("extension").lowercase()
+                val fUrl = f.optNonNullString("url")
+                if (ext in setOf("mp4", "mov", "webm") && fUrl.isNotEmpty() && videoUrl == null) {
+                    videoUrl = fUrl
+                }
+            }
+        }
+        val imagesArr = bodyObj?.optJSONArray("images")
+        if (imagesArr != null) {
+            for (i in 0 until imagesArr.length()) {
+                val img = imagesArr.optJSONObject(i) ?: continue
+                val u = img.optNonNullString("originalUrl")
+                    .ifEmpty { img.optNonNullString("thumbnailUrl") }
+                if (u.isNotEmpty()) images.add(u)
+            }
+        }
+        val imageMap = bodyObj?.optJSONObject("imageMap")
+        if (imageMap != null) {
+            val keys = imageMap.keys()
+            while (keys.hasNext()) {
+                val img = imageMap.optJSONObject(keys.next()) ?: continue
+                val u = img.optNonNullString("originalUrl")
+                    .ifEmpty { img.optNonNullString("thumbnailUrl") }
+                if (u.isNotEmpty()) images.add(u)
+            }
+        }
+
+        val cover = rawCover.ifEmpty { images.firstOrNull() ?: "" }
+        val primaryMedia = videoUrl ?: images.firstOrNull() ?: cover
+        if (primaryMedia.isEmpty()) return null
+
+        val rawTagStrings = mutableListOf<String>()
+        val tagsArr = p.optJSONArray("tags")
+        if (tagsArr != null) {
+            for (i in 0 until tagsArr.length()) {
+                val t = tagsArr.optString(i, "").trim()
+                if (t.isNotEmpty()) rawTagStrings.add(t)
+            }
+        }
+        val tags = normalizePixivTagsToEn(rawTagStrings, null)
+        if ("fanbox" !in tags) tags.add("fanbox")
+
+        val userObj = p.optJSONObject("user")
+        val cid = p.optNonNullString("creatorId")
+            .ifEmpty { userObj?.optNonNullString("userId") ?: "" }
+            .ifEmpty { "fanbox_creator" }
+        val author = (userObj?.optNonNullString("name") ?: "").ifEmpty { cid }
+        val title = p.optNonNullString("title")
+        val upvotes = p.optInt("likeCount", 0)
+        val createdUtc = p.optNonNullString("publishedDatetime").takeIf { it.isNotEmpty() }
+
+        val fullId = "fanbox_$postId"
+        val postUrl = "https://$cid.fanbox.cc/posts/$postId"
+        val isVideo = videoUrl != null
+        val poster = cover.ifEmpty { primaryMedia }
+
+        val albumItems = images.take(20).mapIndexed { idx, u ->
+            val itemIsVid = Gif.isPlayableVideoURLString(u) || (isVideo && (images.size == 1 || u == primaryMedia))
+            AlbumMediaItem(
+                id = "${fullId}_$idx",
+                url = u,
+                posterUrl = if (itemIsVid) poster else u,
+                isVideo = itemIsVid
+            )
+        }
+
+        if (tags.isNotEmpty()) {
+            MediaMetaRegistry.registerFullTags(fullId, tags.distinct())
+        }
+        MediaMetaRegistry.register(
+            postId = fullId,
+            tags = tags.filter { !MediaMetaRegistry.isStopTag(it) }.distinct().take(24),
+            creatorName = author,
+            creatorId = cid.takeIf { it.isNotEmpty() },
+            extraVideoURLs = if (isVideo) listOf(primaryMedia) else emptyList(),
+            albumItems = if (albumItems.size > 1) albumItems else emptyList()
+        )
+        MediaMetaRegistry.registerQualityBadge(fullId, "FANBOX")
+
+        val gif = Gif(
+            id = fullId,
+            title = title.ifEmpty { "FANBOX" },
+            author = author,
+            subreddit = "FANBOX",
+            upvotes = upvotes,
+            mediaType = if (isVideo) "video" else "image",
+            mediaUrl = primaryMedia,
+            muxedUrl = if (isVideo) primaryMedia else null,
+            muxedUrlHd = if (isVideo) primaryMedia else null,
+            posterUrl = poster,
+            thumbnailUrl = poster,
+            sourceUrl = postUrl,
+            permalink = postUrl,
+            createdUtc = createdUtc
+        )
+        return NormalizedFanboxItem(gif = gif, isRestricted = isRestricted)
+    }
+
+    private suspend fun fetchFanboxDiscover(
+        page: Int,
+        headers: Map<String, String>
+    ): GoonedFeedResponse {
+        val safePage = maxOf(1, page)
+        val root = fetchJson("https://api.fanbox.cc/creator.listRecommended", headers)
+            ?: return GoonedFeedResponse()
+        val creators = extractJsonObjectList(root, "creators")
+            .sortedByDescending { if (it.optBoolean("hasAdultContent", false)) 1 else 0 }
+        if (creators.isEmpty()) return GoonedFeedResponse()
+
+        val sliceStart = ((safePage - 1) * 6) % creators.size
+        val sliceEnd = minOf(sliceStart + 6, creators.size)
+        val chosen = creators.subList(sliceStart, sliceEnd)
+            .mapNotNull { it.optNonNullString("creatorId").takeIf { cid -> cid.isNotEmpty() } }
+
+        val nestedPosts = coroutineScope {
+            chosen.map { cid ->
+                async(Dispatchers.IO) {
+                    val pr = fetchJson(
+                        "https://api.fanbox.cc/post.listCreator?creatorId=${urlEncode(cid)}&limit=8",
+                        headers
+                    ) ?: return@async emptyList<Gif>()
+                    val items = extractJsonObjectList(pr, "posts", "items")
+                    items.mapNotNull { normalizeFanboxPost(it)?.gif }
+                }
+            }.awaitAll()
+        }
+
+        val allPosts = nestedPosts.flatten().distinctBy { it.id }
+        val nextCursor = if (creators.size > sliceStart + 6) (safePage + 1).toString() else null
+        return GoonedFeedResponse(posts = allPosts, after = nextCursor)
+    }
+
+    private fun fetchFanboxCursorEndpoint(
+        endpointPath: String,
+        creatorId: String,
+        maxPublishedDatetime: String,
+        maxId: String,
+        headers: Map<String, String>
+    ): FanboxCursorResult {
+        val params = mutableListOf("limit=20")
+        if (creatorId.isNotEmpty()) params.add("creatorId=${urlEncode(creatorId)}")
+        if (maxPublishedDatetime.isNotEmpty()) params.add("maxPublishedDatetime=${urlEncode(maxPublishedDatetime)}")
+        if (maxId.isNotEmpty()) params.add("maxId=${urlEncode(maxId)}")
+        val url = "https://api.fanbox.cc/$endpointPath?${params.joinToString("&")}"
+        val root = fetchJson(url, headers) ?: return FanboxCursorResult(false, emptyList(), null)
+        val items = extractJsonObjectList(root, "posts", "items")
+        return FanboxCursorResult(true, items, root.optJSONObject("body"))
+    }
+
+    private suspend fun fetchFanboxDirect(
+        op: String,
+        creatorId: String,
+        after: String?,
+        fanboxSessId: String
+    ): GoonedFeedResponse {
+        val cleanOp = op.lowercase().trim()
+        val cleanSess = fanboxSessId.trim()
+        val cleanCreator = creatorId.removePrefix("@").trim()
+        var maxPublishedDatetime = ""
+        var maxId = ""
+        var page = 1
+        if (!after.isNullOrBlank()) {
+            if (after.contains("|")) {
+                val parts = after.split("|", limit = 2)
+                maxPublishedDatetime = parts[0].trim()
+                maxId = parts[1].trim()
+            } else {
+                page = maxOf(1, after.toIntOrNull() ?: 1)
+            }
+        }
+        val headers = fanboxHeaders(cleanSess)
+
+        return try {
+            if (cleanOp == "discover" || cleanOp == "recommended" || (cleanSess.isEmpty() && cleanOp != "creator")) {
+                return fetchFanboxDiscover(page, headers)
+            }
+
+            var res: FanboxCursorResult? = null
+            if (cleanOp == "supporting" || cleanOp == "following") {
+                val primary = if (cleanOp == "supporting") "post.listSupporting" else "post.listHome"
+                val secondary = if (cleanOp == "supporting") "post.listHome" else "post.listSupporting"
+                res = fetchFanboxCursorEndpoint(primary, "", maxPublishedDatetime, maxId, headers)
+                if (!res.ok || res.rawItems.isEmpty()) {
+                    val alt = fetchFanboxCursorEndpoint(secondary, "", maxPublishedDatetime, maxId, headers)
+                    if (alt.ok && alt.rawItems.isNotEmpty()) res = alt
+                }
+            } else if (cleanOp == "creator") {
+                if (cleanCreator.isEmpty()) return GoonedFeedResponse()
+                res = fetchFanboxCursorEndpoint("post.listCreator", cleanCreator, maxPublishedDatetime, maxId, headers)
+            } else {
+                return fetchFanboxDiscover(page, headers)
+            }
+
+            if (res == null || !res.ok) {
+                if (cleanOp == "following" || cleanOp == "supporting") {
+                    return fetchFanboxDiscover(page, headers)
+                }
+                return GoonedFeedResponse()
+            }
+
+            val posts = res.rawItems
+                .mapNotNull { normalizeFanboxPost(it) }
+                .filter { cleanOp == "creator" || !it.isRestricted }
+                .map { it.gif }
+                .distinctBy { it.id }
+
+            if (posts.isEmpty() && (cleanOp == "following" || cleanOp == "supporting")) {
+                return fetchFanboxDiscover(page, headers)
+            }
+
+            var nextCursor: String? = null
+            val nextUrl = res.body?.optNonNullString("nextUrl") ?: ""
+            if (nextUrl.isNotEmpty()) {
+                runCatching {
+                    val uri = android.net.Uri.parse(nextUrl)
+                    val mp = uri.getQueryParameter("maxPublishedDatetime").orEmpty()
+                    val mi = uri.getQueryParameter("maxId").orEmpty()
+                    if (mp.isNotEmpty() && mi.isNotEmpty()) nextCursor = "$mp|$mi"
+                }
+            } else if (res.rawItems.size >= 15) {
+                val last = res.rawItems.last()
+                val pub = last.optNonNullString("publishedDatetime")
+                val lid = last.optNonNullString("id")
+                if (pub.isNotEmpty() && lid.isNotEmpty()) nextCursor = "$pub|$lid"
+            }
+
+            GoonedFeedResponse(posts = posts, after = nextCursor)
+        } catch (_: Throwable) {
+            GoonedFeedResponse()
+        }
     }
 
     suspend fun fetchSubTab(
@@ -86,235 +995,61 @@ object PixivAPI {
         val sess = UserStore.shared.data.value.pixivSession
         if (subTab == PixivSubTab.FANBOX) {
             val op = if (sess.fanboxSessId.isNotEmpty()) "supporting" else "discover"
-            return@withContext postFanbox(
+            return@withContext fetchFanboxDirect(
                 op = op,
                 creatorId = "",
                 after = after,
-                fanboxSessId = sess.fanboxSessId,
-                phpSessId = sess.phpSessId,
-                query = query
+                fanboxSessId = sess.fanboxSessId
             )
         }
 
         val page = maxOf(1, after?.toIntOrNull() ?: 1)
-        val payload = JSONObject().apply {
-            put("op", if (query.isBlank()) subTab.key else "search")
-            put("phpSessId", sess.phpSessId)
-            put("userId", sess.effectiveUserId)
-            put("page", page)
-            if (query.isNotBlank()) put("query", query.trim())
-            put("aiFilter", aiFilterParam())
-            put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
-        }
-        postPixiv(payload)
+        fetchPixivDirect(
+            op = if (query.isBlank()) subTab.key else "search",
+            phpSessId = sess.phpSessId,
+            userId = sess.effectiveUserId,
+            page = page,
+            query = query.trim(),
+            aiFilter = aiFilterParam(),
+            blockMale = SmartTasteEngine.shared.hasMaleOrDickSuppression
+        )
     }
 
     suspend fun search(query: String, after: String? = null): GoonedFeedResponse = withContext(Dispatchers.IO) {
         val sess = UserStore.shared.data.value.pixivSession
         val page = maxOf(1, after?.toIntOrNull() ?: 1)
-        val payload = JSONObject().apply {
-            put("op", "search")
-            put("phpSessId", sess.phpSessId)
-            put("userId", sess.effectiveUserId)
-            put("query", query.trim())
-            put("page", page)
-            put("order", "popular_d")
-            put("aiFilter", aiFilterParam())
-            put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
-        }
-        postPixiv(payload)
+        fetchPixivDirect(
+            op = "search",
+            phpSessId = sess.phpSessId,
+            userId = sess.effectiveUserId,
+            page = page,
+            query = query.trim(),
+            order = "popular_d",
+            aiFilter = aiFilterParam(),
+            blockMale = SmartTasteEngine.shared.hasMaleOrDickSuppression
+        )
     }
 
     suspend fun userWorks(userId: String, after: String? = null): GoonedFeedResponse = withContext(Dispatchers.IO) {
         val sess = UserStore.shared.data.value.pixivSession
         val page = maxOf(1, after?.toIntOrNull() ?: 1)
-        val payload = JSONObject().apply {
-            put("op", "user")
-            put("phpSessId", sess.phpSessId)
-            put("userId", sess.effectiveUserId)
-            put("targetUserId", userId.filter { it.isDigit() })
-            put("page", page)
-        }
-        postPixiv(payload)
+        fetchPixivDirect(
+            op = "user",
+            phpSessId = sess.phpSessId,
+            userId = sess.effectiveUserId,
+            page = page,
+            targetUserId = userId.filter { it.isDigit() }
+        )
     }
 
     suspend fun fanboxCreator(creatorId: String, after: String? = null): GoonedFeedResponse = withContext(Dispatchers.IO) {
         val sess = UserStore.shared.data.value.pixivSession
-        postFanbox(
+        fetchFanboxDirect(
             op = "creator",
             creatorId = creatorId.removePrefix("@").trim(),
             after = after,
-            fanboxSessId = sess.fanboxSessId,
-            phpSessId = sess.phpSessId
+            fanboxSessId = sess.fanboxSessId
         )
-    }
-
-    private fun postPixiv(payload: JSONObject): GoonedFeedResponse {
-        val url = "${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/pixiv"
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("Accept", "application/json")
-            .build()
-        return try {
-            client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string() ?: return GoonedFeedResponse()
-                if (!resp.isSuccessful) return GoonedFeedResponse()
-                parseFeedResponse(raw, isFanbox = false)
-            }
-        } catch (_: Throwable) {
-            GoonedFeedResponse()
-        }
-    }
-
-    private fun postFanbox(
-        op: String,
-        creatorId: String,
-        after: String?,
-        fanboxSessId: String,
-        phpSessId: String = "",
-        query: String = ""
-    ): GoonedFeedResponse {
-        val url = "${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/fanbox"
-        val payload = JSONObject().apply {
-            put("op", op)
-            if (fanboxSessId.isNotEmpty()) put("fanboxSessId", fanboxSessId)
-            if (phpSessId.isNotEmpty()) put("phpSessId", phpSessId)
-            if (creatorId.isNotEmpty()) put("creatorId", creatorId)
-            if (query.isNotBlank()) put("query", query.trim())
-            put("aiFilter", aiFilterParam())
-            put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
-            if (!after.isNullOrBlank()) {
-                if (after.contains("|")) {
-                    val cursorParts = after.split("|", limit = 2)
-                    put("maxPublishedDatetime", cursorParts[0])
-                    put("maxId", cursorParts[1])
-                } else {
-                    after.toIntOrNull()?.let { put("page", it) }
-                }
-            } else {
-                put("page", 1)
-            }
-        }
-        val req = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody(jsonMediaType))
-            .header("Accept", "application/json")
-            .build()
-        return try {
-            client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string() ?: return GoonedFeedResponse()
-                if (!resp.isSuccessful) return GoonedFeedResponse()
-                parseFeedResponse(raw, isFanbox = true)
-            }
-        } catch (_: Throwable) {
-            GoonedFeedResponse()
-        }
-    }
-
-    private fun cleanCursorValue(raw: String?): String? {
-        val t = raw?.trim() ?: return null
-        return if (t.isEmpty() || t == "0" || t.equals("false", ignoreCase = true) || t.equals("null", ignoreCase = true)) null else t
-    }
-
-    private fun parseFeedResponse(rawJson: String, isFanbox: Boolean): GoonedFeedResponse {
-        val root = try { JSONObject(rawJson) } catch (_: Throwable) { return GoonedFeedResponse() }
-        if (!root.optBoolean("ok", false)) return GoonedFeedResponse()
-        val arr = root.optJSONArray("posts") ?: JSONArray()
-        val nextCursor = cleanCursorValue(root.optString("nextCursor")) ?: cleanCursorValue(root.optString("nextPage"))
-
-        val posts = mutableListOf<Gif>()
-        val seen = mutableSetOf<String>()
-
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val id = obj.optString("id").trim()
-            if (id.isEmpty() || !seen.add(id)) continue
-
-            val mediaUrl = obj.optString("mediaUrl").trim().takeIf { it.isNotEmpty() } ?: continue
-            val mediaType = obj.optString("mediaType", "image").lowercase()
-            val isVideo = mediaType == "video"
-            val posterUrl = obj.optString("posterUrl").trim().takeIf { it.isNotEmpty() } ?: mediaUrl
-            val thumbUrl = obj.optString("thumbnailUrl").trim().takeIf { it.isNotEmpty() } ?: posterUrl
-            val title = obj.optString("title").trim()
-            val author = obj.optString("author").trim().takeIf { it.isNotEmpty() }
-            val authorId = obj.optString("authorId").trim().ifEmpty { obj.optString("creatorId").trim() }
-            val upvotes = obj.optInt("upvotes", 0)
-            val width = obj.optInt("width", 0).takeIf { it > 0 }
-            val height = obj.optInt("height", 0).takeIf { it > 0 }
-            val sourceUrl = obj.optString("sourceUrl").trim().takeIf { it.isNotEmpty() }
-            val permalink = obj.optString("permalink").trim().takeIf { it.isNotEmpty() } ?: sourceUrl
-            val createdUtc = obj.optString("createdUtc").trim().takeIf { it.isNotEmpty() && it != "null" }
-
-            val rawTags = mutableListOf<String>()
-            val tagsArr = obj.optJSONArray("tags")
-            if (tagsArr != null) {
-                for (t in 0 until tagsArr.length()) {
-                    val tagStr = tagsArr.optString(t).trim().lowercase()
-                    if (tagStr.isNotEmpty()) rawTags.add(tagStr)
-                }
-            }
-            if (isFanbox && "fanbox" !in rawTags) rawTags.add("fanbox")
-            if (!isFanbox && "pixiv" !in rawTags) rawTags.add("pixiv")
-
-            val albumItems = mutableListOf<AlbumMediaItem>()
-            val albumArr = obj.optJSONArray("albumUrls")
-            if (albumArr != null) {
-                for (a in 0 until albumArr.length()) {
-                    val u = albumArr.optString(a).trim()
-                    if (u.isNotEmpty()) {
-                        val itemIsVid = Gif.isPlayableVideoURLString(u) || (isVideo && (albumArr.length() == 1 || u == mediaUrl))
-                        albumItems.add(
-                            AlbumMediaItem(
-                                id = "${id}_$a",
-                                url = u,
-                                posterUrl = if (itemIsVid) posterUrl else u,
-                                isVideo = itemIsVid
-                            )
-                        )
-                    }
-                }
-            }
-
-            if (rawTags.isNotEmpty()) {
-                MediaMetaRegistry.registerFullTags(id, rawTags.distinct())
-            }
-            MediaMetaRegistry.register(
-                postId = id,
-                tags = rawTags.filter { !MediaMetaRegistry.isStopTag(it) }.distinct().take(24),
-                creatorName = author,
-                creatorId = authorId.takeIf { it.isNotEmpty() },
-                extraVideoURLs = if (isVideo) listOf(mediaUrl) else emptyList(),
-                albumItems = if (albumItems.size > 1) albumItems else emptyList()
-            )
-            if (obj.optBoolean("isUgoira", false)) {
-                MediaMetaRegistry.registerQualityBadge(id, "UGOIRA")
-            } else if (isFanbox) {
-                MediaMetaRegistry.registerQualityBadge(id, "FANBOX")
-            }
-
-            posts.add(
-                Gif(
-                    id = id,
-                    title = title.ifEmpty { if (isFanbox) "FANBOX" else "Pixiv" },
-                    author = author,
-                    subreddit = if (isFanbox) "FANBOX" else "Pixiv",
-                    upvotes = upvotes,
-                    width = width,
-                    height = height,
-                    mediaType = if (isVideo) "video" else "image",
-                    mediaUrl = mediaUrl,
-                    muxedUrl = if (isVideo) mediaUrl else null,
-                    muxedUrlHd = if (isVideo) mediaUrl else null,
-                    posterUrl = posterUrl,
-                    thumbnailUrl = thumbUrl,
-                    sourceUrl = sourceUrl,
-                    permalink = permalink,
-                    createdUtc = createdUtc
-                )
-            )
-        }
-        return GoonedFeedResponse(posts = posts, after = nextCursor)
     }
 
     fun clearCookies() {

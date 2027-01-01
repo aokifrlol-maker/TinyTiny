@@ -171,6 +171,10 @@ final class UserStore: ObservableObject {
                 dataSaverStream: data.settings.dataSaverStream,
                 autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
             )
+            PixivSessionCache.update(
+                phpSessId: data.pixivSession.phpSessId,
+                fanboxSessId: data.pixivSession.fanboxSessId
+            )
             let passive = nextSaveIsPassive
             nextSaveIsPassive = false
             scheduleSave(passive: passive)
@@ -226,6 +230,10 @@ final class UserStore: ObservableObject {
             privacyMediaProxy: loaded.settings.privacyMediaProxy,
             dataSaverStream: loaded.settings.dataSaverStream,
             autoDataSaverOnCellular: loaded.settings.autoDataSaverOnCellular
+        )
+        PixivSessionCache.update(
+            phpSessId: loaded.pixivSession.phpSessId,
+            fanboxSessId: loaded.pixivSession.fanboxSessId
         )
         sanitizeLearnedProfile()
         applyWallClockDecayIfNeeded()

@@ -659,6 +659,13 @@ object MediaHeaders {
             else -> Config.referer
         }
         h["Referer"] = referer
+        if (host.contains("fanbox.cc")) {
+            h["Origin"] = "https://www.fanbox.cc"
+            val fbSess = UserStore.shared.data.value.pixivSession.fanboxSessId
+            if (fbSess.isNotEmpty()) {
+                h["Cookie"] = "FANBOXSESSID=$fbSess"
+            }
+        }
         return h
     }
 }
