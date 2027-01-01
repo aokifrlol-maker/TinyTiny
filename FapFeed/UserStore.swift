@@ -166,15 +166,19 @@ final class UserStore: ObservableObject {
                 data.removedFollows.removeValue(forKey: "session:pixiv")
                 localAddedTimestamps["session:pixiv"] = now
             }
+            if oldValue.settings.privacyMediaProxy != data.settings.privacyMediaProxy || oldValue.settings.dataSaverStream != data.settings.dataSaverStream || oldValue.settings.autoDataSaverOnCellular != data.settings.autoDataSaverOnCellular {
             MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
                 dataSaverStream: data.settings.dataSaverStream,
                 autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
             )
+            }
+            if oldValue.pixivSession != data.pixivSession {
             PixivSessionCache.update(
                 phpSessId: data.pixivSession.phpSessId,
                 fanboxSessId: data.pixivSession.fanboxSessId
             )
+            }
             let passive = nextSaveIsPassive
             nextSaveIsPassive = false
             scheduleSave(passive: passive)
@@ -304,7 +308,7 @@ final class UserStore: ObservableObject {
         }
     }
 
-    var recentSeenIDs: [String] { Array(_seenIDs.suffix(120)) }
+    var recentSeenIDs: [String] { Array(_seenIDs.suffix(240)) }
 
     func markSeenBulk(_ ids: [String]) {
         var addedAny = false

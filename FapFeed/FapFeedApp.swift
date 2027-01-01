@@ -351,6 +351,7 @@ struct GoonedMainShell: View {
     @State private var pendingFeedAfterLogin: FeedSource? = nil
     @State private var creatorGridSource: FeedSource? = nil
     @State private var didPrewarm = false
+    @State private var lastTasteTags: [String]?
 
     private var tinted: Bool { store.data.settings.tintedGlass }
 
@@ -817,6 +818,10 @@ struct GoonedMainShell: View {
         .onChange(of: activeTab) { _, _ in syncOrientationLock() }
         .onChange(of: customModel.source) { _, _ in syncOrientationLock() }
         .task(id: store.data.algorithm.boostedTags) {
+            let tags = store.data.algorithm.boostedTags
+            guard let previous = lastTasteTags else { lastTasteTags = tags; return }
+            guard tags != previous else { return }
+            lastTasteTags = tags
             do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
             guard activeTab == .home else { return }
             activeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[activeChannel])

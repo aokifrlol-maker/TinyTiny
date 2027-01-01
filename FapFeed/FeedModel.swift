@@ -323,6 +323,7 @@ final class FeedModel: ObservableObject {
     private var mediaKeys = Set<String>()
     private var seenSimKeys = Set<String>()
     private var activeLoadTask: Task<Void, Never>?
+    private var rerankTask: Task<Void, Never>?
     private var emptyPageStreak = 0
     private var lastAppearedIndex = 0
     private var followingRoundRobin = 0
@@ -389,9 +390,10 @@ final class FeedModel: ObservableObject {
         let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) }
         let generation = loadGeneration
         let index = lastAppearedIndex
-        Task { [weak self] in
+        rerankTask?.cancel()
+        rerankTask = Task { [weak self] in
             let reranked = await store.rankForFeed(filteredTail, triggerVisualPrecompute: false)
-            guard let self, self.loadGeneration == generation, self.lastAppearedIndex == index,
+            guard !Task.isCancelled, let self, self.loadGeneration == generation, self.lastAppearedIndex == index,
                   self.items.count == head.count + tail.count, self.items.suffix(from: startIdx).elementsEqual(tail) else { return }
             self.items = head + reranked
         }
@@ -577,7 +579,6 @@ final class FeedModel: ObservableObject {
     func onItemAppear(_ g: Gif) {
         if let idx = items.firstIndex(where: { $0.id == g.id }) {
             lastAppearedIndex = max(lastAppearedIndex, idx)
-            VideoPreloader.shared.preload(gifs: Array(items.dropFirst(idx + 1).prefix(3)), hd: true)
         }
         if items.suffix(20).contains(where: { $0.id == g.id }) {
             Task { await loadMore() }
@@ -587,6 +588,15 @@ final class FeedModel: ObservableObject {
     func prefetchIfNeeded(currentID: String?) {
         if let currentID,
            let idx = items.firstIndex(where: { $0.id == currentID }) {
+            if items.count > 600 && idx > 400 && !isProfileOrSavedSource && isInfiniteSource {
+                let removed = idx - 150
+                items.removeFirst(removed)
+                ids = Set(items.map(\.id))
+                mediaKeys = Set(items.map(\.canonicalDedupeKey))
+                seenSimKeys = Set(items.compactMap(\.contentSimilarityKey))
+                lastAppearedIndex = 150
+                return
+            }
             lastAppearedIndex = max(lastAppearedIndex, idx)
             guard !isLoading, canLoadMore else { return }
             if items.count < 24 || idx >= max(0, items.count - 18) {
@@ -634,7 +644,6 @@ final class FeedModel: ObservableObject {
         errorText = nil
         if case .list = source { hasMore = false; isSwitching = false; return }
         await loadMore()
-        isSwitching = false
     }
 
     func removeDisliked(_ post: Gif, purgeUpcomingOF: Bool = false) {
@@ -787,10 +796,11 @@ final class FeedModel: ObservableObject {
 
                 if playablePosts.isEmpty && (resp.after == nil || resp.after?.isEmpty == true) {
                     if isInfiniteSource {
+                        emptyPageStreak += 1
+                        if emptyPageStreak >= 5 { hasMore = false; break }
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...12) * 25)
                         } else if source.isRule34Feed {
-                            emptyPageStreak += 1
                             if emptyPageStreak >= 4 {
                                 hasMore = false
                                 break
@@ -899,6 +909,7 @@ final class FeedModel: ObservableObject {
                     }
                 } else {
                     emptyPageStreak += 1
+                    if isInfiniteSource && emptyPageStreak >= 5 { hasMore = false; break }
                     if !isInfiniteSource {
                         if isProfileOrSaved {
                             if (resp.after == nil || resp.after?.isEmpty == true) || emptyPageStreak >= 5 {
@@ -955,6 +966,7 @@ final class FeedModel: ObservableObject {
                                 && ids.insert($0.id).inserted
                                 && mediaKeys.insert($0.canonicalDedupeKey).inserted
                             }
+                            guard generation == loadGeneration, !Task.isCancelled else { return }
                             if !extra.isEmpty {
                                 emptyPageStreak = 0
                                 items.append(contentsOf: extra)
