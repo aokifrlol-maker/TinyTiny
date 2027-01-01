@@ -869,6 +869,8 @@ object PixivAPI {
             val payload = JSONObject().apply {
                 put("op", "discover")
                 put("page", safePage)
+                put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
+                put("aiFilter", aiFilterParam())
             }
             val req = Request.Builder()
                 .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/fanbox")
@@ -1015,7 +1017,8 @@ object PixivAPI {
         val headers = fanboxHeaders(cleanSess)
 
         return try {
-            if (cleanOp == "discover" || cleanOp == "recommended" || (cleanSess.isEmpty() && cleanOp != "creator")) {
+            // Route main FANBOX tab directly to our pre-curated Strictly-NSFW VPS pool (bypassing SFW public post.listHome teasers)
+            if (cleanOp != "creator") {
                 return fetchFanboxDiscover(page, headers)
             }
 

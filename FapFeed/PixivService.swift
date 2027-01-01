@@ -1121,7 +1121,12 @@ enum PixivAPI {
             req.timeoutInterval = 18
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue("application/json", forHTTPHeaderField: "Accept")
-            let bodyObj: [String: Any] = ["op": "discover", "page": safePage]
+            let bodyObj: [String: Any] = [
+                "op": "discover",
+                "page": safePage,
+                "blockMale": ctx.blockMale,
+                "aiFilter": ctx.aiFilter
+            ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
             if let (data, resp) = try? await URLSession.shared.data(for: req),
                let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
@@ -1303,7 +1308,8 @@ enum PixivAPI {
             page = max(1, Int(after ?? "1") ?? 1)
         }
 
-        if op == "discover" || op == "recommended" || (ctx.fanboxSessId.isEmpty && op != "creator") {
+        // Route main FANBOX tab directly to our pre-curated Strictly-NSFW VPS pool (bypassing SFW public post.listHome teasers)
+        if op != "creator" {
             return await fetchFanboxDiscover(page: page, ctx: ctx)
         }
 

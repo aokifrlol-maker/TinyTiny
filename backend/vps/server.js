@@ -13,7 +13,7 @@ import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
 import { SocksProxyAgent } from "socks-proxy-agent";
-import { warmUpAI, getAIStatus, rankBatchWithAI } from "./ai-engine.js";
+import { warmUpAI, getAIStatus, rankBatchWithAI, scoreNsfwImage } from "./ai-engine.js";
 import {
   resolveMediaUrl,
   faststartMedia,
@@ -22,7 +22,7 @@ import {
   proxyMediaStream,
   unifiedMultiSearch,
 } from "./media-engine.js";
-import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed } from "./pixiv-engine.js";
+import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed, startFanboxNsfwPoolRefresher } from "./pixiv-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -2216,7 +2216,7 @@ app.get("/vps/pixiv/ugoira", async (req, res) => {
 });
 
 app.post("/vps/fanbox/feed", async (req, res) => {
-  const out = await handleFanboxFeed(req.body || {}, redis, pixivSafeFetch);
+  const out = await handleFanboxFeed(req.body || {}, redis, pixivSafeFetch, scoreNsfwImage, isSafePublicUrl);
   res.status(out.ok ? 200 : (out.status || 502)).json(out);
 });
 
@@ -2226,4 +2226,5 @@ await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);
   warmUpAI();
+  startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl);
 });

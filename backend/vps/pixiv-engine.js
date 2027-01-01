@@ -556,12 +556,223 @@ export async function transcodeUgoiraToMp4(illustId, phpSessId, ramDir, execFile
   return await job;
 }
 
-export async function handleFanboxFeed(body, redis, warpFetch) {
-  const op = String(body?.op || "supporting").toLowerCase().trim();
+// ============================================================================
+// 5-Layer Strictly-NSFW FANBOX Engine + Background Pre-Curated Redis Pool
+// ============================================================================
+
+const FANBOX_POOL_KEY = "fb:strict_nsfw:pool:v1";
+const FANBOX_BAD_CREATORS_KEY = "fb:bad_creators:v1";
+
+const FANBOX_NOISE_RE = /(お知らせ|進捗|告知|スケジュール|ありがとう|支援のお礼|雑談|日記|更新予定|募集|アンケート|ラフ集|ボツネーム|ネーム|線画|メイキング|講座|解説|チュートリアル|announcement|schedule|thank you|commission|poll|update log|tutorial|lineart|\bwip\b|\bsketch\b|work in progress|notice|maintenance)/i;
+const FANBOX_NSFW_TITLE_RE = /(r-?18|nsfw|hentai|lewd|nude|naked|uncensored|ecchi|sex|cum|paizuri|blowjob|ahegao|bondage|creampie|futanari|milf|boobs|pussy|dick|差分|無修正|全裸|裸|エロ|えっち|エッチ|セックス|中出し|フェラ|パイズリ|おっぱい|調教|種付け|交尾|催眠|凌辱|巨乳|爆乳|触手|アヘ顔|輪姦|痴漢|ぶっかけ|孕|ボテ腹|おまんこ|騎乗位|バック|正常位|絶頂|潮吹き|拘束|羞恥|露出|黒ギャル|人妻|ntr)/i;
+const FANBOX_EXPLICIT_FILE_RE = /(nude|naked|nsfw|r18|r-18|uncensored|sex|cum|lewd|ecchi|no_?cloth|bikini|lingerie|裸|全裸|無修正|差分|本番|中出し|事後|射精|フェラ|パイズリ|エロ|ver[2-9]|_[2-9]\.|_[1-9][0-9]\.)/i;
+const FANBOX_MALE_RE = /(yaoi|bara|bl\b|gay|ゲイ|ホモ|野郎|男同士|薔薇|男性向けではない|乙女)/i;
+const FANBOX_AI_RE = /(\bai\b|ai生成|novelai|stable\s*diffusion|nai\b)/i;
+
+const R18_KEMONO_QUERIES = [
+  "r18",
+  "R-18",
+  "差分",
+  "無修正",
+  "全裸",
+  "エロ",
+  "中出し",
+  "パイズリ",
+  "フェラ",
+  "nsfw",
+  "nude",
+  "uncensored",
+  "hentai",
+];
+
+let fanboxPoolRefreshInFlight = false;
+
+function isFanboxImagePath(p) {
+  return /\.(jpe?g|png|webp|gif)$/i.test(String(p || ""));
+}
+
+function scoreAttachmentFilename(att, idx, total) {
+  const name = String(att?.name || att?.path || "").toLowerCase();
+  let s = 0;
+  if (FANBOX_EXPLICIT_FILE_RE.test(name)) s += 10;
+  if (/(cover|thumb|preview|sample|teaser|banner|表紙|サムネ|告知)/i.test(name)) s -= 15;
+  // On FANBOX progression sets, later slides are almost always the more explicit variations
+  if (total >= 3 && idx >= Math.floor(total * 0.5)) s += 3;
+  return s;
+}
+
+export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl) {
+  if (fanboxPoolRefreshInFlight) return;
+  fanboxPoolRefreshInFlight = true;
+  try {
+    const kHeaders = {
+      "User-Agent": PIXIV_UA,
+      Accept: "text/css, application/json, */*",
+      Referer: "https://kemono.cr/",
+    };
+    const badCreators = new Set(await redis.smembers(FANBOX_BAD_CREATORS_KEY).catch(() => []));
+    const rawCandidates = [];
+    const seenIds = new Set();
+
+    // Layer 1: Pull from spaced R-18 queries + popular fanbox posts (gentle 350ms spacing to avoid Kemono 429)
+    const batchQueries = R18_KEMONO_QUERIES.slice(0, 7);
+    const urls = [
+      "https://kemono.cr/api/v1/posts/popular",
+      ...batchQueries.map((q) => `https://kemono.cr/api/v1/posts?q=${encodeURIComponent(q)}&o=0`),
+      `https://kemono.cr/api/v1/posts?q=r18&o=50`,
+      `https://kemono.cr/api/v1/posts?q=${encodeURIComponent("差分")}&o=50`,
+    ];
+
+    for (const u of urls) {
+      try {
+        const kr = await warpFetch(u, { headers: kHeaders, timeoutMs: 10000 });
+        if (kr.ok) {
+          const kj = await kr.json().catch(() => null);
+          const arr = Array.isArray(kj?.posts) ? kj.posts : (Array.isArray(kj) ? kj : []);
+          for (const p of arr) {
+            if (!p || !p.id || p.service !== "fanbox") continue;
+            const pid = `fanbox_${p.id}`;
+            if (seenIds.has(pid)) continue;
+            seenIds.add(pid);
+            rawCandidates.push(p);
+          }
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
+    const verifiedPosts = [];
+    const creatorFailCounts = new Map();
+
+    for (const p of rawCandidates) {
+      const cid = String(p.user || "").trim();
+      if (!cid || badCreators.has(cid)) continue;
+
+      const title = String(p.title || "").trim();
+      const sub = String(p.substring || "").trim();
+      const combinedText = `${title} ${sub}`;
+
+      // Layer 4: Strict Noise Filter (drop tutorials, sketches, schedules, polls, announcements)
+      if (FANBOX_NOISE_RE.test(title)) continue;
+
+      // Collect attachments separately from p.file (p.file is almost always the SFW clothed cover!)
+      const attImages = [];
+      if (Array.isArray(p.attachments)) {
+        for (const a of p.attachments) {
+          if (a?.path && isFanboxImagePath(a.path) && !attImages.some((x) => x.path === a.path)) {
+            attImages.push({ path: a.path, name: a.name || "" });
+          }
+        }
+      }
+      const coverPath = p.file?.path && isFanboxImagePath(p.file.path) ? p.file.path : null;
+      const hasExplicitTitle = FANBOX_NSFW_TITLE_RE.test(combinedText);
+
+      // Drop single-image posts unless they have strong explicit R-18 title markers
+      if (attImages.length === 0 && (!coverPath || !hasExplicitTitle)) continue;
+
+      // Layer 2: Smart Explicit-Slide Ordering — drop SFW teaser cover from slot 0 whenever attachments exist
+      const ordered = attImages.length > 0
+        ? attImages
+            .map((att, idx) => ({ att, idx, score: scoreAttachmentFilename(att, idx, attImages.length) }))
+            .sort((a, b) => b.score - a.score)
+            .map((x) => x.att.path)
+        : (coverPath ? [coverPath] : []);
+
+      if (!ordered.length) continue;
+
+      // Layer 3: VPS Visual NSFW Gate + Best-Slide Picker (checks up to 3 candidate slides, caches 7 days in Redis)
+      let bestPath = ordered[0];
+      let bestNsfwScore = 0;
+      let passedVisual = false;
+      const sampleSlides = ordered.slice(0, 3);
+
+      if (typeof scoreNsfwImage === "function") {
+        for (const fp of sampleSlides) {
+          const directUrl = `https://img.kemono.cr/thumbnail/data${fp}`;
+          const res = await scoreNsfwImage(directUrl, redis, isSafePublicUrl);
+          if (!res.ok || res.isSketch) continue;
+          const threshold = res.clipUsed ? 0.56 : (hasExplicitTitle ? 0.34 : 0.44);
+          if (res.nsfwScore > bestNsfwScore) {
+            bestNsfwScore = res.nsfwScore;
+            bestPath = fp;
+          }
+          if (res.nsfwScore >= threshold) {
+            passedVisual = true;
+          }
+        }
+      } else {
+        passedVisual = hasExplicitTitle && ordered.length >= 2;
+        bestNsfwScore = 0.7;
+      }
+
+      if (!passedVisual) {
+        const fails = (creatorFailCounts.get(cid) || 0) + 1;
+        creatorFailCounts.set(cid, fails);
+        if (fails >= 3) {
+          await redis.sadd(FANBOX_BAD_CREATORS_KEY, cid).catch(() => {});
+          await redis.expire(FANBOX_BAD_CREATORS_KEY, 7 * 86400).catch(() => {});
+        }
+        continue;
+      }
+
+      // Put the highest-NSFW-score slide at index 0!
+      const finalPaths = [bestPath, ...ordered.filter((x) => x !== bestPath)].slice(0, 18);
+      const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
+      const primaryMedia = toFastImg(finalPaths[0]);
+      const isMale = FANBOX_MALE_RE.test(combinedText);
+      const isAi = FANBOX_AI_RE.test(combinedText);
+
+      verifiedPosts.push({
+        id: `fanbox_${p.id}`,
+        postId: String(p.id),
+        title: title || "FANBOX R-18",
+        author: `creator_${cid}`,
+        creatorId: cid,
+        upvotes: Math.round(bestNsfwScore * 100),
+        mediaType: "image",
+        mediaUrl: primaryMedia,
+        posterUrl: primaryMedia,
+        thumbnailUrl: primaryMedia,
+        albumUrls: finalPaths.map(toFastImg),
+        sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        createdUtc: p.published || null,
+        tags: ["fanbox", "r18", "nsfw", ...(isMale ? ["gay", "solo_male"] : []), ...(isAi ? ["ai_generated"] : [])],
+        isRestricted: false,
+        feeRequired: 0,
+        nsfwScore: bestNsfwScore,
+      });
+
+      if (verifiedPosts.length >= 260) break;
+    }
+
+    if (verifiedPosts.length >= 10) {
+      // Sort highest NSFW confidence first with gentle freshness mix
+      verifiedPosts.sort((a, b) => (b.nsfwScore || 0) - (a.nsfwScore || 0));
+      await redis.set(FANBOX_POOL_KEY, JSON.stringify(verifiedPosts), "EX", 3600).catch(() => {});
+    }
+  } catch {} finally {
+    fanboxPoolRefreshInFlight = false;
+  }
+}
+
+export function startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl) {
+  setTimeout(() => {
+    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
+  }, 5000);
+  setInterval(() => {
+    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
+  }, 10 * 60 * 1000);
+}
+
+export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = null, isSafePublicUrl = null) {
+  const op = String(body?.op || "discover").toLowerCase().trim();
   const fanboxSessId = String(body?.fanboxSessId || "").trim();
   const creatorId = String(body?.creatorId || "").replace(/^@/, "").trim();
   const maxPublishedDatetime = String(body?.maxPublishedDatetime || "").trim();
   const maxId = String(body?.maxId || "").trim();
+  const blockMale = Boolean(body?.blockMale);
+  const aiFilter = String(body?.aiFilter || "all").toLowerCase();
 
   const headers = {
     "User-Agent": PIXIV_UA,
@@ -635,86 +846,78 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
 
   const fetchDiscoverPosts = async () => {
     const page = Math.max(1, Number(body?.page || 1));
-    const cacheKey = `fb:nsfw:disc:v3:p${page}`;
-    const cached = await redis.get(cacheKey).catch(() => null);
-    if (cached) return JSON.parse(cached);
+    const pageSize = 24;
 
-    // Pixiv's api.fanbox.cc/creator.listRecommended returns 0% adult creators (all SFW).
-    // Fetch real unpaywalled R-18 NSFW FANBOX posts with fast img.kemono.cr CDN (200ms HTTP 200).
-    const offset = (page - 1) * 50;
-    const kHeaders = {
-      "User-Agent": PIXIV_UA,
-      Accept: "text/css, application/json, */*",
-      Referer: "https://kemono.cr/",
-    };
-    const isImagePath = (p) => /\.(jpe?g|png|webp|gif)$/i.test(String(p || ""));
-    const normalizeKemonoFanbox = (p) => {
-      if (!p || !p.id || p.service !== "fanbox") return null;
-      const imagePaths = [];
-      if (p.file?.path && isImagePath(p.file.path)) imagePaths.push(p.file.path);
-      if (Array.isArray(p.attachments)) {
-        for (const a of p.attachments) {
-          if (a?.path && isImagePath(a.path) && !imagePaths.includes(a.path)) imagePaths.push(a.path);
-        }
-      }
-      if (!imagePaths.length) return null;
-      const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
-      const primaryMedia = toFastImg(imagePaths[0]);
-      const cid = String(p.user || "fanbox_creator");
-      const rawTitle = String(p.title || "").trim();
-      return {
-        id: `fanbox_${p.id}`,
-        postId: String(p.id),
-        title: rawTitle || "FANBOX R-18",
-        author: `creator_${cid}`,
-        creatorId: cid,
-        upvotes: 0,
-        mediaType: "image",
-        mediaUrl: primaryMedia,
-        posterUrl: primaryMedia,
-        thumbnailUrl: primaryMedia,
-        albumUrls: imagePaths.slice(0, 18).map(toFastImg),
-        sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
-        permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
-        createdUtc: p.published || null,
-        tags: ["fanbox", "r18", "nsfw"],
-        isRestricted: false,
-        feeRequired: 0,
-      };
-    };
-
-    const rawPosts = [];
-    const seen = new Set();
-    const urlsToFetch = page === 1
-      ? ["https://kemono.cr/api/v1/posts/popular", `https://kemono.cr/api/v1/posts?q=fanbox&o=${offset}`]
-      : [`https://kemono.cr/api/v1/posts?q=fanbox&o=${offset}`];
-
-    for (const u of urlsToFetch) {
+    // Layer 5: <20ms instant read from pre-curated Strictly-NSFW Redis pool!
+    let poolRaw = await redis.get(FANBOX_POOL_KEY).catch(() => null);
+    if (!poolRaw) {
+      // First-boot warm: trigger background build AND do a fast 1-query R-18 fallback right now
+      refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
+      const kHeaders = { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" };
+      const fastPosts = [];
       try {
-        const kr = await warpFetch(u, { headers: kHeaders, timeoutMs: 12000 });
-        if (!kr.ok) continue;
-        const kj = await kr.json();
-        const arr = Array.isArray(kj?.posts) ? kj.posts : (Array.isArray(kj) ? kj : []);
-        for (const item of arr) {
-          const norm = normalizeKemonoFanbox(item);
-          if (norm && !seen.has(norm.id)) {
-            seen.add(norm.id);
-            rawPosts.push(norm);
+        const kr = await warpFetch(`https://kemono.cr/api/v1/posts?q=r18&o=${(page - 1) * 50}`, { headers: kHeaders, timeoutMs: 8000 });
+        if (kr.ok) {
+          const kj = await kr.json().catch(() => null);
+          const arr = Array.isArray(kj?.posts) ? kj.posts : [];
+          for (const p of arr) {
+            if (!p || !p.id || p.service !== "fanbox") continue;
+            if (FANBOX_NOISE_RE.test(String(p.title || ""))) continue;
+            const attImgs = (Array.isArray(p.attachments) ? p.attachments : []).filter((a) => a?.path && isFanboxImagePath(a.path)).map((a) => a.path);
+            const imgs = attImgs.length ? attImgs : (p.file?.path && isFanboxImagePath(p.file.path) ? [p.file.path] : []);
+            if (!imgs.length) continue;
+            const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
+            const cid = String(p.user || "fanbox_creator");
+            fastPosts.push({
+              id: `fanbox_${p.id}`,
+              postId: String(p.id),
+              title: String(p.title || "").trim() || "FANBOX R-18",
+              author: `creator_${cid}`,
+              creatorId: cid,
+              upvotes: 0,
+              mediaType: "image",
+              mediaUrl: toFastImg(imgs[0]),
+              posterUrl: toFastImg(imgs[0]),
+              thumbnailUrl: toFastImg(imgs[0]),
+              albumUrls: imgs.slice(0, 18).map(toFastImg),
+              sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+              permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+              createdUtc: p.published || null,
+              tags: ["fanbox", "r18", "nsfw"],
+              isRestricted: false,
+              feeRequired: 0,
+            });
           }
         }
       } catch {}
+      return {
+        ok: true,
+        posts: fastPosts,
+        nextCursor: fastPosts.length >= 6 ? String(page + 1) : null,
+        nextPage: fastPosts.length >= 6 ? String(page + 1) : null,
+      };
     }
 
-    const out = {
-      ok: true,
-      posts: rawPosts,
-      nextCursor: rawPosts.length >= 10 ? String(page + 1) : null,
-      nextPage: rawPosts.length >= 10 ? String(page + 1) : null,
-    };
-    if (rawPosts.length > 0) {
-      await redis.set(cacheKey, JSON.stringify(out), "EX", 180).catch(() => {});
+    let pool = [];
+    try { pool = JSON.parse(poolRaw) || []; } catch {}
+    if (blockMale) {
+      pool = pool.filter((p) => !Array.isArray(p.tags) || (!p.tags.includes("gay") && !p.tags.includes("solo_male")));
     }
-    return out;
+    if (aiFilter === "no_ai" || aiFilter === "hide") {
+      pool = pool.filter((p) => !Array.isArray(p.tags) || !p.tags.includes("ai_generated"));
+    } else if (aiFilter === "only_ai" || aiFilter === "only") {
+      pool = pool.filter((p) => Array.isArray(p.tags) && p.tags.includes("ai_generated"));
+    }
+
+    const start = (page - 1) * pageSize;
+    const slice = pool.slice(start, start + pageSize);
+    const hasMore = start + pageSize < pool.length;
+    return {
+      ok: true,
+      posts: slice,
+      nextCursor: hasMore ? String(page + 1) : null,
+      nextPage: hasMore ? String(page + 1) : null,
+    };
   };
 
   try {
