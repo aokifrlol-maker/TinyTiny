@@ -1256,7 +1256,7 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
   const pageUrl = String(req.query.url || "").trim();
   const force = req.query.force === "1" || req.query.force === "true";
   if (!isSafePublicUrl(pageUrl)) return res.status(400).json({ ok: false, error: "invalid_url" });
-  const cacheKey = `r34v:res:v3:${crypto.createHash("sha256").update(pageUrl).digest("hex").slice(0, 20)}`;
+  const cacheKey = `r34v:res:v4:${crypto.createHash("sha256").update(pageUrl).digest("hex").slice(0, 20)}`;
 
   try {
     if (!force) {
@@ -1267,6 +1267,14 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
         return res.send(cached);
       }
     }
+
+    const wrapR34vProxy = (u) => {
+      if (!u) return u;
+      if (u.includes("rule34video.com/get_file/") || u.includes("boomio-cdn.com")) {
+        return `https://tinytiny-license.aokifrlol.workers.dev/v1/media/proxy?url=${encodeURIComponent(u)}`;
+      }
+      return u;
+    };
 
     // Fast path (~250ms): WARP-routed HTML KVS extraction (bypasses GCP IP 403 + skips yt-dlp startup)
     let mp4Url = "";
@@ -1287,20 +1295,22 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
         const directMatches = [...html.matchAll(/https:\/\/rule34video\.com\/get_file\/[^"'<>\\\s]+/g)]
           .map((m) => m[0].replace(/&amp;/g, "&"))
           .filter((u) => u.includes(".mp4"));
-        const uniqueDirect = [...new Set(directMatches)];
+        const withToken = [...new Set(directMatches.filter((u) => u.includes("v-acctoken=")))];
+        const uniqueDirect = withToken.length > 0 ? withToken : [...new Set(directMatches)];
         uniqueDirect.sort((a, b) => {
-          const score = (u) => (u.includes("2160") ? 4 : u.includes("1080") ? 3 : u.includes("720") ? 2 : u.includes("480") ? 1 : 0);
+          // Mobile-first quality ranking: 720p -> 1080p -> 480p -> 360p -> 2160p
+          const score = (u) => (u.includes("720") ? 5 : u.includes("1080") ? 4 : u.includes("480") ? 3 : u.includes("360") ? 2 : u.includes("2160") ? 1 : 2);
           return score(b) - score(a);
         });
         if (uniqueDirect.length) {
-          streams = uniqueDirect.slice(0, 4);
+          streams = uniqueDirect.slice(0, 4).map(wrapR34vProxy);
           mp4Url = streams[0];
         } else {
           const alt = html.match(/video_alt_url\s*:\s*'([^']+)'/)?.[1];
           const primary = html.match(/video_url\s*:\s*'([^']+)'/)?.[1];
           const cands = [alt, primary].filter((u) => u && u.startsWith("http") && !u.startsWith("function/")).map((u) => u.replace(/&amp;/g, "&"));
           if (cands.length) {
-            streams = [...new Set(cands)];
+            streams = [...new Set(cands)].map(wrapR34vProxy);
             mp4Url = streams[0];
           }
         }
@@ -1317,14 +1327,14 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
           "--no-warnings", "--dump-single-json",
           "--impersonate", "chrome",
           "--proxy", "socks5h://127.0.0.1:40000",
-          "-f", "best[ext=mp4]/best",
+          "-f", "best[height<=1080][ext=mp4]/best[ext=mp4]/best",
           "--add-header", "Referer:https://rule34video.com/",
           pageUrl,
         ],
         { timeout: 22_000, maxBuffer: 4 * 1024 * 1024 }
       );
       const info = JSON.parse(stdout);
-      mp4Url = info.url || "";
+      mp4Url = wrapR34vProxy(info.url || "");
       if (mp4Url) streams = [mp4Url];
       title = title || info.title || "";
       thumbUrl = thumbUrl || info.thumbnail || "";
@@ -2041,7 +2051,7 @@ app.get("/vps/search/all", async (req, res) => {
 // Phase 8: Zero-Log IP-Masking Media & Image Proxy + Live Proxy Test
 app.get("/vps/media/proxy", async (req, res) => {
   const rawUrl = String(req.query.url || "").trim();
-  await proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer);
+  await proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer, warpFetch);
 });
 
 app.get("/vps/media/proxy-test", async (_req, res) => {

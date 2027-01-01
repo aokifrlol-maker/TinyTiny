@@ -251,7 +251,7 @@ function rewriteHlsPlaylist(playlistText, baseUrl) {
     .join("\n");
 }
 
-export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer) {
+export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferReferer, warpFetch = null) {
   if (!isSafePublicUrl(rawUrl)) {
     return res.status(400).json({ ok: false, error: "invalid_url" });
   }
@@ -262,12 +262,16 @@ export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferR
   if (upstreamCookie && target.protocol === "https:" && (target.hostname === "fanbox.cc" || target.hostname.endsWith(".fanbox.cc"))) {
     fwdHeaders.Cookie = upstreamCookie;
   }
+  const needsWarp = typeof warpFetch === "function" && (
+    target.hostname.includes("rule34video.com") || target.hostname.includes("boomio-cdn.com")
+  );
+  const doFetch = (u, opts) => (needsWarp ? warpFetch(u, opts) : fetch(u, opts));
 
   const ctrl = new AbortController();
   const deadline = setTimeout(() => ctrl.abort(), 20000);
   res.on("close", () => { clearTimeout(deadline); ctrl.abort(); });
   try {
-    let upstream = await fetch(rawUrl, {
+    let upstream = await doFetch(rawUrl, {
       method: req.method === "HEAD" ? "HEAD" : "GET",
       headers: fwdHeaders,
       redirect: "follow",
@@ -279,7 +283,7 @@ export async function proxyMediaStream(req, res, rawUrl, isSafePublicUrl, inferR
       const noRef = { ...fwdHeaders };
       delete noRef.Referer;
       delete noRef.Origin;
-      upstream = await fetch(rawUrl, {
+      upstream = await doFetch(rawUrl, {
         method: req.method === "HEAD" ? "HEAD" : "GET",
         headers: noRef,
         redirect: "follow",

@@ -635,17 +635,27 @@ async function getTopFanboxCreators(redis, warpFetch) {
     }
   } catch {}
   try {
-    const r = await warpFetch("https://kemono.cr/api/v1/creators", {
-      headers: KEMONO_HEADERS,
-      timeoutMs: 20000,
-    });
-    if (r.ok) {
+    // Direct fetch downloads the 12.5MB creators list in ~1.2s (WARP SOCKS5 times out on large JSON!)
+    let r = null;
+    try {
+      r = await fetch("https://kemono.cr/api/v1/creators", {
+        headers: KEMONO_HEADERS,
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {}
+    if (!r || !r.ok) {
+      r = await warpFetch("https://kemono.cr/api/v1/creators", {
+        headers: KEMONO_HEADERS,
+        timeoutMs: 25000,
+      });
+    }
+    if (r && r.ok) {
       const arr = await r.json().catch(() => []);
       if (Array.isArray(arr) && arr.length > 0) {
         const top = arr
           .filter((c) => c && c.service === "fanbox" && c.id)
           .sort((a, b) => (Number(b.favorited || 0) - Number(a.favorited || 0)))
-          .slice(0, 250)
+          .slice(0, 350)
           .map((c) => ({
             id: String(c.id),
             name: String(c.name || "").trim() || `artist_${c.id}`,
@@ -767,7 +777,7 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
     const creatorFailCounts = new Map();
 
     const flushPoolToRedis = async () => {
-      const combined = [...verifiedPosts, ...existingPool].slice(0, 320);
+      const combined = [...verifiedPosts, ...existingPool].slice(0, 420);
       if (combined.length < 3) return;
       const byCreator = new Map();
       for (const vp of combined) {
@@ -890,14 +900,18 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       return true;
     };
 
-    // Pass 1: Shuffle 35 of the top 200 most-favorited FANBOX creators from Kemono (exact Accept: text/css!)
-    const shuffledTop = [...topCreators.slice(0, 200)]
-      .filter((c) => !badCreators.has(c.id))
-      .sort(() => Math.random() - 0.5)
-      .slice(0, 35);
+    // Pass 1: Prioritize unseen top FANBOX creators first so every refresh adds fresh artists!
+    const existingCreatorIds = new Set(existingPool.map((x) => String(x.creatorId || "")));
+    const unseenTop = topCreators
+      .filter((c) => !badCreators.has(c.id) && !existingCreatorIds.has(c.id))
+      .sort(() => Math.random() - 0.5);
+    const seenTop = topCreators
+      .filter((c) => !badCreators.has(c.id) && existingCreatorIds.has(c.id))
+      .sort(() => Math.random() - 0.5);
+    const pickedTop = [...unseenTop, ...seenTop].slice(0, 45);
 
     const seedCreatorIds = [
-      ...shuffledTop.map((c) => c.id),
+      ...pickedTop.map((c) => c.id),
       "113385428",
       "89891848",
       "3316400",
@@ -908,23 +922,32 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
     const uniqueSeedCreators = [...new Set(seedCreatorIds)];
 
     for (const cid of uniqueSeedCreators) {
-      if (verifiedPosts.length >= 160) break;
+      if (verifiedPosts.length >= 200) break;
       try {
-        const kr = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cid)}/posts?o=0`, {
-          headers: KEMONO_HEADERS,
-          timeoutMs: 10000,
-        });
-        if (kr.ok) {
+        let kr = null;
+        try {
+          kr = await fetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cid)}/posts?o=0`, {
+            headers: KEMONO_HEADERS,
+            signal: AbortSignal.timeout(10000),
+          });
+        } catch {}
+        if (!kr || !kr.ok) {
+          kr = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cid)}/posts?o=0`, {
+            headers: KEMONO_HEADERS,
+            timeoutMs: 10000,
+          });
+        }
+        if (kr && kr.ok) {
           const arr = await kr.json().catch(() => []);
           let gotFromArtist = 0;
           for (const p of (Array.isArray(arr) ? arr.slice(0, 14) : [])) {
             const ok = await evaluateCandidate(p, 5, 2);
             if (ok) gotFromArtist++;
-            if (gotFromArtist >= 5 || verifiedPosts.length >= 160) break;
+            if (gotFromArtist >= 5 || verifiedPosts.length >= 200) break;
           }
         }
       } catch {}
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, 180));
     }
 
     // Pass 2: Supplement with fresh R-18 keyword queries if still under 160
@@ -1075,6 +1098,10 @@ export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = 
     const start = (page - 1) * pageSize;
     const slice = pool.slice(start, start + pageSize);
     const hasMore = start + pageSize < pool.length;
+    // On-demand expansion: if pool is still small or user is near the end, kick off background crawl for fresh artists!
+    if (pool.length < 150 || start + pageSize >= pool.length - 24) {
+      refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, null).catch(() => {});
+    }
     return {
       ok: true,
       posts: slice,
