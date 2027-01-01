@@ -1137,9 +1137,9 @@ enum PixivAPI {
                     let cid = stringValue(p["creatorId"])
                     let author = stringValue(p["author"]).isEmpty ? (cid.isEmpty ? "FANBOX" : cid) : stringValue(p["author"])
                     let albumUrls = (p["albumUrls"] as? [String]) ?? []
-                    let albumItems: [AlbumMediaItem] = albumUrls.compactMap { uStr in
+                    let albumItems: [AlbumMediaItem] = albumUrls.enumerated().compactMap { idx, uStr in
                         guard let u = URL(string: uStr) else { return nil }
-                        return AlbumMediaItem(url: u, isVideo: false, posterURL: u)
+                        return AlbumMediaItem(id: "\(id)_\(idx)", url: u, posterURL: u, isVideo: false)
                     }
                     MediaMetaRegistry.register(
                         postId: id,

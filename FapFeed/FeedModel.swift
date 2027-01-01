@@ -1409,13 +1409,20 @@ final class FeedModel: ObservableObject {
         let r34Creds = store.data.r34Credentials
         let sortRaw = self.sort.rawValue
 
+        struct TasteBatchResult: Sendable {
+            let posts: [Gif]
+            let nextCat: String?
+            let nextTagSub: String?
+            let nextSub: String?
+        }
+
         async let redditTask: GoonedFeedResponse? = wantReddit
             ? await withTimeoutOrNil(seconds: 2.8) {
                 try? await api.forYou(sort: sortRaw, after: cursor, limit: 20)
             }
             : nil
-        async let redditTasteTask: (posts: [Gif], nextCat: String?, nextTagSub: String?, nextSub: String?) = {
-            guard wantReddit else { return ([], nil, nil, nil) }
+        async let redditTasteTask: TasteBatchResult = {
+            guard wantReddit else { return TasteBatchResult(posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil) }
             return await withTimeoutOrNil(seconds: 2.8) {
                 var tasteBatch: [Gif] = []
                 var outCat: String? = nil
@@ -1437,8 +1444,8 @@ final class FeedModel: ObservableObject {
                         outSub = subResp.after
                     }
                 }
-                return (posts: tasteBatch, nextCat: outCat, nextTagSub: outTagSub, nextSub: outSub)
-            } ?? (posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil)
+                return TasteBatchResult(posts: tasteBatch, nextCat: outCat, nextTagSub: outTagSub, nextSub: outSub)
+            } ?? TasteBatchResult(posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil)
         }()
         async let ofTask: GoonedFeedResponse? = wantOF
             ? await withTimeoutOrNil(seconds: 2.8) {
