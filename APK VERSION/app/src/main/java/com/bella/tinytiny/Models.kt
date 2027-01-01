@@ -644,8 +644,8 @@ object MediaHeaders {
             host.contains("hypnohub") -> "https://hypnohub.net/"
             host.contains("realbooru") -> "https://realbooru.com/"
             host.contains("gelbooru") -> "https://gelbooru.com/"
-            host.contains("rule34video") -> "https://rule34video.com/"
-            host.contains("rule34") -> "https://rule34.xxx/"
+            host.contains("rule34video") || host.contains("boomio-cdn") -> "https://rule34video.com/"
+            host.contains("rule34") || host.contains("r34.xxx") -> "https://rule34.xxx/"
             host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") -> "https://x.com/"
             host.contains("eporner") -> "https://www.eporner.com/"
             host.contains("xvideos") -> "https://www.xvideos.com/"
@@ -656,9 +656,9 @@ object MediaHeaders {
             host.contains("redd.it") || host.contains("reddit.com") || host.contains("redditmedia.com") || host.contains("redditstatic.com") -> "https://www.reddit.com/"
             host.contains("pximg.net") || host.contains("pixiv.net") -> "https://www.pixiv.net/"
             host.contains("fanbox.cc") -> "https://www.fanbox.cc/"
-            else -> Config.referer
+            else -> null
         }
-        h["Referer"] = referer
+        if (referer != null) h["Referer"] = referer
         if (host.contains("fanbox.cc")) {
             h["Origin"] = "https://www.fanbox.cc"
             val fbSess = UserStore.shared.data.value.pixivSession.fanboxSessId

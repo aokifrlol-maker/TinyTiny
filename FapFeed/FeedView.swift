@@ -82,9 +82,9 @@ enum MediaHeaders {
             h["Referer"] = "https://realbooru.com/"
         } else if host.contains("gelbooru") {
             h["Referer"] = "https://gelbooru.com/"
-        } else if host.contains("rule34video") {
+        } else if host.contains("rule34video") || host.contains("boomio-cdn") {
             h["Referer"] = "https://rule34video.com/"
-        } else if host.contains("rule34") {
+        } else if host.contains("rule34") || host.contains("r34.xxx") {
             h["Referer"] = "https://rule34.xxx/"
         } else if host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") {
             h["Referer"] = "https://x.com/"
@@ -113,8 +113,6 @@ enum MediaHeaders {
             }
         } else if host.contains("redd.it") || host.contains("reddit.com") || host.contains("redditmedia.com") || host.contains("redditstatic.com") {
             h["Referer"] = "https://www.reddit.com/"
-        } else {
-            h["Referer"] = Config.referer
         }
         return h
     }
