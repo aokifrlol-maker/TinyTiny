@@ -229,7 +229,7 @@ class UserStore private constructor() {
         if (passive && saveJob?.isActive == true) return
         saveJob?.cancel()
         saveJob = scope.launch {
-            delay(if (passive) 5000L else 500L)
+            delay(if (passive) 1200L else 350L)
             saveNow()
         }
     }
@@ -240,27 +240,35 @@ class UserStore private constructor() {
         return cur.copy(seenIDs = copySeen)
     }
 
-    fun saveNow() {
+    private fun writeSnapshotToDisk() {
         if (suppressSaveDueToDecryptError) return
         val f = dataFile
-        scope.launch {
-            synchronized(saveFileLock) {
-                if (suppressSaveDueToDecryptError) return@synchronized
-                val snapshot = exportSnapshotForBackup()
-                CryptoBox.sealCodable(snapshot)?.let { bytes ->
-                    val tmp = File(f.parentFile, "${f.name}.${java.util.UUID.randomUUID()}.tmp")
-                    try {
-                        tmp.writeBytes(bytes)
-                        if (!tmp.renameTo(f)) {
-                            tmp.copyTo(f, overwrite = true)
-                            tmp.delete()
-                        }
-                    } catch (_: Throwable) {
+        synchronized(saveFileLock) {
+            if (suppressSaveDueToDecryptError) return
+            val snapshot = exportSnapshotForBackup()
+            CryptoBox.sealCodable(snapshot)?.let { bytes ->
+                val tmp = File(f.parentFile, "${f.name}.${java.util.UUID.randomUUID()}.tmp")
+                try {
+                    tmp.writeBytes(bytes)
+                    if (!tmp.renameTo(f)) {
+                        tmp.copyTo(f, overwrite = true)
                         tmp.delete()
                     }
+                } catch (_: Throwable) {
+                    try { tmp.delete() } catch (_: Throwable) {}
                 }
             }
         }
+    }
+
+    fun saveSync() {
+        saveJob?.cancel()
+        writeSnapshotToDisk()
+    }
+
+    fun saveNow() {
+        if (suppressSaveDueToDecryptError) return
+        scope.launch { writeSnapshotToDisk() }
     }
 
     fun recentSeenIDs(): List<String> = synchronized(seenList) { seenList.takeLast(240) }

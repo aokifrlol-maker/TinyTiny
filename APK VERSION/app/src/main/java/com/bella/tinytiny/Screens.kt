@@ -4,6 +4,14 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +40,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -2141,32 +2150,68 @@ fun GoonedSettingsModal(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(0.65f))
-            .clickable { onDismiss() }
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(14.dp),
-        contentAlignment = Alignment.Center
+            .background(Color.Black.copy(0.72f))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.BottomCenter
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .liquidGlassCard(28.dp, tinted = true)
+                .fillMaxWidth()
+                .fillMaxHeight(0.92f)
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .background(Theme.surfaceElevated)
+                .border(
+                    width = 0.75.dp,
+                    color = Theme.borderSubtle,
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                )
                 .clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null) {}
-                .padding(18.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Settings", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            // Subtle top drag handle
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .width(38.dp)
+                    .height(4.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.22f))
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)) {
+                Text("Settings", color = Theme.textPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(18.dp))
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.08f))
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Theme.textPrimary, modifier = Modifier.size(18.dp))
                 }
             }
 
-            // Connected Accounts
-            SettingsCard("Connected Accounts", tinted) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+            val connectedCount = listOf(
+                userData.xSession.isConnected,
+                userData.redditSession.isConnected,
+                userData.pixivSession.isConnected
+            ).count { it }
+
+            // Connected Accounts (Collapsible Dropdown)
+            SettingsCard(
+                title = "Connected Accounts",
+                tinted = tinted,
+                subtitle = if (connectedCount > 0) "$connectedCount connected · X, Reddit, Pixiv, Rule34" else "X, Reddit, Pixiv & Rule34",
+                defaultExpanded = true
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     BrandLogoX(24.dp, connected = userData.xSession.isConnected)
                     Spacer(Modifier.width(10.dp))
@@ -2267,7 +2312,11 @@ fun GoonedSettingsModal(
             }
 
             // Algorithm & For You Sources
-            SettingsCard("Algorithm & For You", tinted) {
+            SettingsCard(
+                title = "Algorithm & For You",
+                tinted = tinted,
+                subtitle = if (userData.settings.algorithmEnabled) "Smart Taste ON · ${userData.algorithm.boostedTags.size} boosted tags" else "Smart Taste OFF"
+            ) {
                 SettingSwitch("Smart Taste Algorithm", userData.settings.algorithmEnabled) { v ->
                     UserStore.shared.updateSettings { it.copy(algorithmEnabled = v) }
                 }
@@ -2305,12 +2354,24 @@ fun GoonedSettingsModal(
                 SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
             }
 
-            SettingsCard("Home Screen Privacy", tinted) {
+            SettingsCard(
+                title = "Home Screen Privacy",
+                tinted = tinted,
+                subtitle = "App icon & disguised launcher name"
+            ) {
                 LauncherAppearanceSettings()
             }
 
             // Playback & Appearance
-            SettingsCard("Playback & Appearance", tinted) {
+            SettingsCard(
+                title = "Playback & Display",
+                tinted = tinted,
+                subtitle = buildString {
+                    append(if (userData.settings.hd) "HD" else "SD")
+                    if (userData.settings.privacyMediaProxy) append(" · Proxy ON")
+                    if (userData.settings.autoScroll) append(" · Auto-Scroll")
+                }
+            ) {
                 SettingSwitch("HD Video Quality", userData.settings.hd) { v -> UserStore.shared.updateSettings { it.copy(hd = v) } }
                 SettingSwitch("Start Videos Muted", userData.settings.muted) { v -> UserStore.shared.updateSettings { it.copy(muted = v) } }
                 SettingSwitch("Auto-Scroll Videos", userData.settings.autoScroll) { v -> UserStore.shared.updateSettings { it.copy(autoScroll = v) } }
@@ -2386,7 +2447,11 @@ fun GoonedSettingsModal(
             }
 
             // Vault, Cloud Sync, License & Security
-            SettingsCard("Vault, License & Security", tinted) {
+            SettingsCard(
+                title = "Vault, Backup & Security",
+                tinted = tinted,
+                subtitle = "$diskUsage · ${if (hasPasscode) "PIN Locked" else "No PIN"}"
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Offline Vault Storage", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -2520,6 +2585,7 @@ fun GoonedSettingsModal(
                     }
                 }
             }
+            }
         }
     }
 
@@ -2529,13 +2595,62 @@ fun GoonedSettingsModal(
 }
 
 @Composable
-private fun SettingsCard(title: String, tinted: Boolean, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsCard(
+    title: String,
+    tinted: Boolean,
+    subtitle: String = "",
+    defaultExpanded: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    var expanded by remember(title) { mutableStateOf(defaultExpanded) }
+    val chevronAngle by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium),
+        label = "settingsChevron"
+    )
     Column(
-        modifier = Modifier.fillMaxWidth().liquidGlassCard(20.dp, tinted).padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color.White.copy(alpha = 0.045f))
+            .border(0.75.dp, Color.White.copy(alpha = 0.09f), RoundedCornerShape(16.dp))
+            .animateContentSize(animationSpec = spring(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow))
     ) {
-        Text(title.uppercase(), color = Theme.accentBright, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
-        content()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 14.dp, vertical = 13.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(title, color = Theme.textPrimary, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                if (subtitle.isNotEmpty() && !expanded) {
+                    Text(subtitle, color = Theme.textSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            Icon(
+                imageVector = Icons.Default.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = Theme.textSecondary,
+                modifier = Modifier.size(20.dp).rotate(chevronAngle)
+            )
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                HorizontalDivider(color = Theme.borderSubtle)
+                content()
+            }
+        }
     }
 }
 

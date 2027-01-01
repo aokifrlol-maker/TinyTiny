@@ -12,10 +12,12 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -26,6 +28,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -1403,7 +1406,17 @@ private fun BoxScope.ReelHoldDetailsOverlay(
                 else -> gif.subreddit?.let { "r/$it" }
             }
             if (!srcName.isNullOrEmpty()) {
-                Text(srcName, color = Theme.accentBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = srcName,
+                    color = Theme.accentBright,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(AppRadii.small))
+                        .background(Theme.accent.copy(alpha = 0.18f))
+                        .border(0.5.dp, Theme.accentBright.copy(alpha = 0.35f), RoundedCornerShape(AppRadii.small))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
             }
             val rel = gif.relativeTime
             if (rel.isNotEmpty()) Text("· $rel", color = Theme.textSecondary, fontSize = 12.sp)
@@ -1425,6 +1438,7 @@ private fun BoxScope.ReelHoldDetailsOverlay(
     }
 }
 
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BoxScope.ReelActiveOverlay(
     gif: Gif,
@@ -1449,6 +1463,7 @@ private fun BoxScope.ReelActiveOverlay(
     onShowMore: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
+    val userData by UserStore.shared.data.collectAsState()
 
     // Flagship Immersive Overlay (PDF Sections 07, 08, 10, 12):
     // Subtle bottom contrast scrim, clean metadata left, borderless 24dp icon rail right, hairline timeline bottom.
@@ -1484,94 +1499,104 @@ private fun BoxScope.ReelActiveOverlay(
                     .padding(end = 12.dp, bottom = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val creatorDisplay = gif.author?.takeIf { it.isNotBlank() && !it.equals("rule34", true) && !it.equals("rule34video", true) }
-                val sourceLabel = gif.longVideoSiteLabel ?: when {
-                    gif.isOnlyFansPost -> "OnlyFans"
-                    gif.isXPost -> "𝕏"
-                    gif.isFanboxPost -> "FANBOX"
-                    gif.isPixivPost -> "Pixiv"
-                    gif.isRule34VideoPost -> "Rule34Video"
-                    gif.isRule34Post -> "Rule34"
-                    !gif.subreddit.isNullOrBlank() -> "r/${gif.subreddit}"
-                    else -> "Feed"
+                val rawAuthor = gif.author?.trim()?.takeIf {
+                    it.isNotBlank() &&
+                        !it.equals("rule34", true) &&
+                        !it.equals("rule34.xxx", true) &&
+                        !it.equals("rule34video", true) &&
+                        !it.equals("rule34video.com", true) &&
+                        !it.equals("fanbox", true) &&
+                        !it.equals("onlyfans", true)
                 }
-                val canFollow = !gif.isPixivPost && !gif.isFanboxPost &&
-                    (!gif.author.isNullOrEmpty() || !gif.subreddit.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty())
-                val ofKey = gif.onlyFansCreatorId ?: gif.author
+                val creatorDisplay = rawAuthor
+                    ?: MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() }
+                    ?: gif.subreddit?.takeIf {
+                        it.isNotBlank() &&
+                            !gif.isRule34Post && !gif.isRule34VideoPost && !gif.isFanboxPost && !gif.isPixivPost && !gif.isLongVideoPost
+                    }
+                val canFollow = creatorDisplay != null && !gif.isPixivPost && !gif.isFanboxPost && !gif.isRule34VideoPost &&
+                    (!rawAuthor.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty() || (!gif.subreddit.isNullOrEmpty() && !gif.isRule34Post))
+                val ofKey = gif.onlyFansCreatorId ?: rawAuthor
                 val isFollowed = if (canFollow) when {
-                    gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.isFollowingOFCreator(it, gif.author ?: it) } == true
-                    gif.isXPost -> gif.author?.let { UserStore.shared.isFollowingXUser(it) } == true
+                    gif.isOnlyFansPost -> ofKey?.let { k -> userData.followedOFCreators.any { it.id == k || it.name.equals(rawAuthor ?: k, true) } } == true
+                    gif.isXPost -> rawAuthor?.let { u -> userData.followedXUsers.any { it.equals(u, true) } } == true
                     gif.isRule34Post -> {
                         val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
-                        firstTag != null && UserStore.shared.isSavedRule34Tag(firstTag)
+                        firstTag != null && userData.savedRule34Tags.any { it.equals(firstTag, true) }
                     }
-                    !gif.subreddit.isNullOrEmpty() -> UserStore.shared.isFollowingSubreddit(gif.subreddit!!)
-                    else -> gif.author?.let { UserStore.shared.isFollowingUser(it) } == true
+                    !gif.subreddit.isNullOrEmpty() -> userData.followedSubreddits.any { it.equals(gif.subreddit, true) }
+                    else -> rawAuthor?.let { u -> userData.followedUsers.any { it.equals(u, true) } } == true
                 } else false
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = creatorDisplay?.let { if (gif.isXPost || gif.isOnlyFansPost) "@$it" else it } ?: sourceLabel,
-                        color = Theme.textPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .clickable {
-                                when {
-                                    gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: gif.author)?.let { onSelectOFCreator(it, gif.author ?: it) }
-                                    gif.isXPost -> gif.author?.let { onSelectXUser(it) }
-                                    gif.isFanboxPost -> {
-                                        val cid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
-                                        if (!cid.isNullOrBlank()) onSelectFanboxCreator(cid, gif.author)
-                                    }
-                                    gif.isPixivPost -> {
-                                        val uid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
-                                        if (!uid.isNullOrBlank()) onSelectPixivUser(uid, gif.author)
-                                    }
-                                    gif.isRule34VideoPost -> onShowMore()
-                                    gif.isRule34Post -> {
-                                        val u = gif.author
-                                        onSelectRule34Tag(if (!u.isNullOrEmpty() && !u.equals("rule34", true)) "user:$u" else "")
-                                    }
-                                    gif.isLongVideoPost -> onShowMore()
-                                    gif.subreddit != null -> onSelectSubreddit(gif.subreddit!!)
-                                    gif.author != null -> onSelectUser(gif.author!!)
-                                }
-                            }
+                if (creatorDisplay != null) {
+                    val followBg by animateColorAsState(
+                        targetValue = if (isFollowed) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.18f),
+                        animationSpec = tween(180),
+                        label = "followBg"
                     )
-                    if (canFollow) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = if (isFollowed) "Following" else "Follow",
-                            color = if (isFollowed) Theme.textSecondary else Theme.textPrimary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            text = if (creatorDisplay.startsWith("@") || creatorDisplay.startsWith("r/")) creatorDisplay else "@$creatorDisplay",
+                            color = Theme.textPrimary,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(AppRadii.small))
-                                .background(if (isFollowed) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.16f))
-                                .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(AppRadii.small))
+                                .weight(1f, fill = false)
                                 .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    val willFollow = !isFollowed
                                     when {
-                                        gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, gif.author ?: it, null) }
-                                        gif.isXPost -> gif.author?.let { UserStore.shared.toggleFollowXUser(it) }
-                                        gif.isRule34Post -> {
-                                            val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
-                                            if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
+                                        gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: rawAuthor)?.let { onSelectOFCreator(it, rawAuthor ?: it) }
+                                        gif.isXPost -> rawAuthor?.let { onSelectXUser(it) }
+                                        gif.isFanboxPost -> {
+                                            val cid = MediaMetaRegistry.creatorId(gif.id) ?: rawAuthor
+                                            if (!cid.isNullOrBlank()) onSelectFanboxCreator(cid, creatorDisplay)
                                         }
-                                        !gif.subreddit.isNullOrEmpty() -> UserStore.shared.toggleFollowSubreddit(gif.subreddit!!)
-                                        else -> gif.author?.let { UserStore.shared.toggleFollowUser(it) }
+                                        gif.isPixivPost -> {
+                                            val uid = MediaMetaRegistry.creatorId(gif.id) ?: rawAuthor
+                                            if (!uid.isNullOrBlank()) onSelectPixivUser(uid, creatorDisplay)
+                                        }
+                                        gif.isRule34VideoPost -> onShowMore()
+                                        gif.isRule34Post -> {
+                                            onSelectRule34Tag(if (!rawAuthor.isNullOrEmpty()) "user:$rawAuthor" else "")
+                                        }
+                                        gif.isLongVideoPost -> onShowMore()
+                                        !rawAuthor.isNullOrEmpty() -> onSelectUser(rawAuthor)
+                                        gif.subreddit != null -> onSelectSubreddit(gif.subreddit!!)
                                     }
-                                    UserStore.shared.recordFollowSignal(gif, willFollow)
                                 }
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
                         )
+                        if (canFollow) {
+                            Text(
+                                text = if (isFollowed) "Following" else "Follow",
+                                color = if (isFollowed) Theme.textSecondary else Theme.textPrimary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AppRadii.small))
+                                    .background(followBg)
+                                    .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(AppRadii.small))
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        val willFollow = !isFollowed
+                                        when {
+                                            gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, rawAuthor ?: it, null) }
+                                            gif.isXPost -> rawAuthor?.let { UserStore.shared.toggleFollowXUser(it) }
+                                            gif.isRule34Post -> {
+                                                val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
+                                                if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
+                                            }
+                                            !gif.subreddit.isNullOrEmpty() -> UserStore.shared.toggleFollowSubreddit(gif.subreddit!!)
+                                            else -> rawAuthor?.let { UserStore.shared.toggleFollowUser(it) }
+                                        }
+                                        UserStore.shared.recordFollowSignal(gif, willFollow)
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1586,8 +1611,8 @@ private fun BoxScope.ReelActiveOverlay(
                     )
                 }
 
+                // Channel/source name is intentionally kept in the long-press HUD so the feed stays ultra-clean
                 val metaPieces = listOfNotNull(
-                    sourceLabel.takeIf { creatorDisplay != null },
                     gif.duration?.takeIf { !isShowingImage && it > 1.0 }?.let { formatTime(it) },
                     gif.relativeTime.takeIf { it.isNotEmpty() },
                     if (OfflineManager.isDownloaded(activeDownloadGif)) "Saved" else null
@@ -1623,49 +1648,51 @@ private fun BoxScope.ReelActiveOverlay(
                 }
             }
 
-            // Right Action Rail (PDF Section 08: ZERO giant circles, crisp 24dp floating icons, 48dp invisible touch targets, NO "Sound" label!)
+            // Right Action Rail (PDF Section 08: crisp 24dp floating icons, 48dp touch targets, reactive like/unlike + spring pop!)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val liked = UserStore.shared.isLiked(gif)
+                val liked = userData.liked.any { it.id == gif.id }
+                var heartBounce by remember(gif.id) { mutableStateOf(false) }
+                LaunchedEffect(liked) {
+                    if (liked) {
+                        heartBounce = true
+                        delay(160)
+                        heartBounce = false
+                    }
+                }
                 val heartScale by animateFloatAsState(
-                    targetValue = if (liked) 1.0f else 0.96f,
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                    targetValue = if (heartBounce) 1.28f else if (liked) 1.04f else 0.96f,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow),
                     label = "heartScale"
+                )
+                val heartTint by animateColorAsState(
+                    targetValue = if (liked) Theme.favorite else Theme.textPrimary,
+                    animationSpec = tween(180),
+                    label = "heartTint"
                 )
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(48.dp)
-                            .pointerInput(gif.id) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        val result = withTimeoutOrNull(1500L) {
-                                            val up = waitForUpOrCancellation()
-                                            if (up != null) 1 else 0
-                                        }
-                                        when (result) {
-                                            null -> {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onOpenTuneFeed()
-                                                waitForUpOrCancellation()
-                                            }
-                                            1 -> {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                UserStore.shared.toggleLike(gif)
-                                            }
-                                        }
-                                    }
+                            .clip(CircleShape)
+                            .combinedClickable(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    UserStore.shared.toggleLike(gif)
+                                },
+                                onLongClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onOpenTuneFeed()
                                 }
-                            }
+                            )
                     ) {
                         Icon(
                             imageVector = if (liked) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
-                            contentDescription = "Favorite",
-                            tint = if (liked) Theme.favorite else Theme.textPrimary,
+                            contentDescription = if (liked) "Unlike" else "Like",
+                            tint = heartTint,
                             modifier = Modifier.size(25.dp).scale(heartScale)
                         )
                     }
@@ -1774,6 +1801,7 @@ private fun BoxScope.ReelActiveOverlay(
     }
 }
 
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BoxScope.ReelCollapsedOverlay(
     gif: Gif,
@@ -1837,37 +1865,31 @@ private fun BoxScope.ReelCollapsedOverlay(
                 ) {
                     Icon(if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(17.dp))
                 }
-                val liked = UserStore.shared.isLiked(gif)
+                val lsUserData by UserStore.shared.data.collectAsState()
+                val liked = lsUserData.liked.any { it.id == gif.id }
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
                         .liquidGlassCircle(tinted)
-                        .pointerInput(gif.id) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    awaitFirstDown(requireUnconsumed = false)
-                                    val result = withTimeoutOrNull(1500L) {
-                                        val up = waitForUpOrCancellation()
-                                        if (up != null) 1 else 0
-                                    }
-                                    when (result) {
-                                        null -> {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onOpenTuneFeed()
-                                            waitForUpOrCancellation()
-                                        }
-                                        1 -> {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            UserStore.shared.toggleLike(gif)
-                                        }
-                                    }
-                                }
+                        .combinedClickable(
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                UserStore.shared.toggleLike(gif)
+                            },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onOpenTuneFeed()
                             }
-                        }
+                        )
                 ) {
-                    Icon(Icons.Default.Favorite, contentDescription = "Like (hold to tune feed)", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(17.dp))
+                    Icon(
+                        if (liked) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                        contentDescription = "Like (hold to tune feed)",
+                        tint = if (liked) Theme.favorite else Color.White,
+                        modifier = Modifier.size(17.dp)
+                    )
                 }
                 IconButton(
                     onClick = { UserStore.shared.updateSettings { it.copy(muted = !it.muted) } },

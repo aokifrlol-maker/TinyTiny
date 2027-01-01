@@ -118,13 +118,19 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        // Synchronous flush so swiping/killing the app NEVER loses seenIDs (prevents repeats on reopen)
+        UserStore.shared.saveSync()
+    }
+
     override fun onStop() {
         super.onStop()
         RootDeepLinkState.isAppForeground.value = false
         LicenseManager.stopLiveAutoSync()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         AppState.lock()
-        UserStore.shared.saveNow()
+        UserStore.shared.saveSync()
         SmartTasteEngine.shared.saveNow()
         bgScope.launch {
             if (LicenseManager.isValidAccess) {
