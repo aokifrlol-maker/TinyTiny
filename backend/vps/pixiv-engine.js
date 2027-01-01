@@ -560,8 +560,89 @@ export async function transcodeUgoiraToMp4(illustId, phpSessId, ramDir, execFile
 // 5-Layer Strictly-NSFW FANBOX Engine + Background Pre-Curated Redis Pool
 // ============================================================================
 
-const FANBOX_POOL_KEY = "fb:strict_nsfw:pool:v1";
+const FANBOX_POOL_KEY = "fb:strict_nsfw:pool:v2";
 const FANBOX_BAD_CREATORS_KEY = "fb:bad_creators:v1";
+
+const FANBOX_TASTE_TAG_MAP = [
+  [/巨乳|爆乳|おっぱい|乳上|big.?boob|big.?breast|busty|oppai|huge.?tit/i, "big_breasts"],
+  [/パイズリ|paizuri|titfuck|boobjob/i, "paizuri"],
+  [/フェラ|口内|イラマ|blowjob|fellatio|deepthroat|oral/i, "blowjob"],
+  [/中出し|種付け|孕|creampie|nakadashi|impregnat/i, "creampie"],
+  [/調教|拘束|捕縛|縛り|bondage|bdsm|shibari|tied|slave/i, "bondage"],
+  [/触手|tentacle/i, "tentacles"],
+  [/アヘ顔|絶頂|トロ顔|ahegao|orgasm/i, "ahegao"],
+  [/人妻|熟女|ママ|母親|milf|mom|mother|mature/i, "milf"],
+  [/下着|ランジェリー|おパンツ|パンツ|lingerie|panties|underwear/i, "lingerie"],
+  [/水着|ビキニ|スク水|swimsuit|bikini/i, "swimsuit"],
+  [/メイド|maid/i, "maid"],
+  [/バニー|ウサギ|bunny|rabbit/i, "bunny_girl"],
+  [/エルフ|elf/i, "elf"],
+  [/ケモミミ|猫耳|狐耳|犬耳|kemonomimi|catgirl|nekomimi|fox.?girl/i, "kemonomimi"],
+  [/足コキ|足|脚|feet|footjob|sole/i, "feet"],
+  [/アナル|お尻|尻|anal|ass|butt/i, "anal"],
+  [/ボテ腹|妊娠|pregnant/i, "pregnant"],
+  [/ntr|寝取|浮気|cheating|netorare/i, "ntr"],
+  [/催眠|洗脳|hypno|mind.?control/i, "hypnosis"],
+  [/射精|ぶっかけ|精液|cum|bukkake|facial/i, "cum"],
+  [/無修正|uncensored/i, "uncensored"],
+  [/輪姦|乱交|ハーレム|3p|group|threesome|gangbang|harem/i, "group"],
+  [/百合|レズ|yuri|lesbian/i, "yuri"],
+  [/男の娘|女装|femboy|trap/i, "femboy"],
+  [/悪魔|サキュバス|demon|succubus/i, "demon"],
+  [/ギャル|黒ギャル|gyaru|tanline/i, "gyaru"],
+  [/制服|女子高生|jk|schoolgirl|uniform/i, "schoolgirl"],
+  [/先生|教師|teacher/i, "teacher"],
+  [/ol|オフィス|スーツ|office/i, "office_lady"],
+  [/タイツ|ストッキング|黒タイツ|ニーソ|pantyhose|stockings|thighhigh/i, "stockings"],
+  [/眼鏡|メガネ|glasses/i, "glasses"],
+  [/ふたなり|futanari|futa/i, "futanari"],
+  [/母乳|搾乳|lactation|milk/i, "lactation"],
+  [/コスプレ|cosplay/i, "cosplay"],
+  [/ゴブリン|オーク|モンスター|monster|goblin|orc/i, "monster"],
+  [/騎乗位|cowgirl/i, "cowgirl"],
+  [/バック|doggy/i, "doggystyle"],
+  [/潮吹き|squirting|squirt/i, "squirt"],
+  [/全裸|裸|nude|naked/i, "nude"],
+  [/露出|exhibition|public/i, "public"],
+  [/おしっこ|放尿|pee|piss|watersport/i, "watersports"],
+];
+
+function extractFanboxTasteTags(text) {
+  const out = ["fanbox", "r18", "nsfw"];
+  const s = String(text || "");
+  for (const [re, tag] of FANBOX_TASTE_TAG_MAP) {
+    if (re.test(s)) out.push(tag);
+  }
+  if (FANBOX_MALE_RE.test(s)) out.push("gay", "solo_male");
+  if (FANBOX_AI_RE.test(s)) out.push("ai_generated");
+  return [...new Set(out)];
+}
+
+async function resolveFanboxCreatorProfile(cid, redis, warpFetch) {
+  const cleanCid = String(cid || "").trim();
+  if (!cleanCid) return { name: "FANBOX Artist", publicId: "" };
+  const cacheKey = `fb:cprof:v1:${cleanCid}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) return JSON.parse(cached);
+  } catch {}
+  try {
+    const r = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cleanCid)}/profile`, {
+      headers: { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" },
+      timeoutMs: 6000,
+    });
+    if (r.ok) {
+      const j = await r.json().catch(() => null);
+      const prof = {
+        name: String(j?.name || "").trim() || `artist_${cleanCid}`,
+        publicId: String(j?.public_id || "").trim(),
+      };
+      await redis.set(cacheKey, JSON.stringify(prof), "EX", 7 * 86400).catch(() => {});
+      return prof;
+    }
+  } catch {}
+  return { name: `artist_${cleanCid}`, publicId: "" };
+}
 
 const FANBOX_NOISE_RE = /(お知らせ|進捗|告知|スケジュール|ありがとう|支援のお礼|雑談|日記|更新予定|募集|アンケート|ラフ集|ボツネーム|ネーム|線画|メイキング|講座|解説|チュートリアル|announcement|schedule|thank you|commission|poll|update log|tutorial|lineart|\bwip\b|\bsketch\b|work in progress|notice|maintenance)/i;
 const FANBOX_NSFW_TITLE_RE = /(r-?18|nsfw|hentai|lewd|nude|naked|uncensored|ecchi|sex|cum|paizuri|blowjob|ahegao|bondage|creampie|futanari|milf|boobs|pussy|dick|差分|無修正|全裸|裸|エロ|えっち|エッチ|セックス|中出し|フェラ|パイズリ|おっぱい|調教|種付け|交尾|催眠|凌辱|巨乳|爆乳|触手|アヘ顔|輪姦|痴漢|ぶっかけ|孕|ボテ腹|おまんこ|騎乗位|バック|正常位|絶頂|潮吹き|拘束|羞恥|露出|黒ギャル|人妻|ntr)/i;
@@ -715,18 +796,18 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
         continue;
       }
 
-      // Put the highest-NSFW-score slide at index 0!
+      // Put the highest-NSFW-score slide at index 0 & resolve real artist display name!
       const finalPaths = [bestPath, ...ordered.filter((x) => x !== bestPath)].slice(0, 18);
       const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
       const primaryMedia = toFastImg(finalPaths[0]);
-      const isMale = FANBOX_MALE_RE.test(combinedText);
-      const isAi = FANBOX_AI_RE.test(combinedText);
+      const prof = await resolveFanboxCreatorProfile(cid, redis, warpFetch);
+      const extractedTags = extractFanboxTasteTags(combinedText);
 
       verifiedPosts.push({
         id: `fanbox_${p.id}`,
         postId: String(p.id),
         title: title || "FANBOX R-18",
-        author: `creator_${cid}`,
+        author: prof.name,
         creatorId: cid,
         upvotes: Math.round(bestNsfwScore * 100),
         mediaType: "image",
@@ -734,10 +815,10 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
         posterUrl: primaryMedia,
         thumbnailUrl: primaryMedia,
         albumUrls: finalPaths.map(toFastImg),
-        sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
-        permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        sourceUrl: prof.publicId ? `https://${prof.publicId}.fanbox.cc/posts/${p.id}` : `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        permalink: prof.publicId ? `https://${prof.publicId}.fanbox.cc/posts/${p.id}` : `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
         createdUtc: p.published || null,
-        tags: ["fanbox", "r18", "nsfw", ...(isMale ? ["gay", "solo_male"] : []), ...(isAi ? ["ai_generated"] : [])],
+        tags: extractedTags,
         isRestricted: false,
         feeRequired: 0,
         nsfwScore: bestNsfwScore,
@@ -938,6 +1019,64 @@ export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = 
       url = `https://api.fanbox.cc/post.listHome?${qs.toString()}`;
     } else if (op === "creator") {
       if (!creatorId) return { ok: false, status: 400, error: "missing_creator_id" };
+      // If numeric Kemono/Pixiv creatorId (or if api.fanbox.cc fails), serve full unpaywalled R-18 gallery via Kemono!
+      const cleanNumeric = creatorId.replace(/^creator_/i, "").replace(/^artist_/i, "");
+      if (/^\d+$/.test(cleanNumeric)) {
+        const page = Math.max(1, Number(body?.page || 1));
+        const offset = (page - 1) * 50;
+        const cKey = `fb:kcreator:v1:${cleanNumeric}:p${page}`;
+        const cached = await redis.get(cKey).catch(() => null);
+        if (cached) return JSON.parse(cached);
+        const prof = await resolveFanboxCreatorProfile(cleanNumeric, redis, warpFetch);
+        const kr = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cleanNumeric)}/posts?o=${offset}`, {
+          headers: { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" },
+          timeoutMs: 12000,
+        });
+        if (!kr.ok) return { ok: false, status: kr.status, error: `fanbox_creator_${kr.status}` };
+        const arr = await kr.json().catch(() => []);
+        const posts = [];
+        for (const p of (Array.isArray(arr) ? arr : [])) {
+          if (!p || !p.id) continue;
+          const attImgs = (Array.isArray(p.attachments) ? p.attachments : [])
+            .filter((a) => a?.path && isFanboxImagePath(a.path))
+            .map((att, idx, all) => ({ att, score: scoreAttachmentFilename(att, idx, all.length) }))
+            .sort((a, b) => b.score - a.score)
+            .map((x) => x.att.path);
+          const coverPath = p.file?.path && isFanboxImagePath(p.file.path) ? p.file.path : null;
+          const ordered = attImgs.length > 0 ? attImgs : (coverPath ? [coverPath] : []);
+          if (!ordered.length) continue;
+          const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
+          const title = String(p.title || "").trim() || "FANBOX";
+          const tags = extractFanboxTasteTags(`${title} ${p.substring || ""}`);
+          posts.push({
+            id: `fanbox_${p.id}`,
+            postId: String(p.id),
+            title,
+            author: prof.name,
+            creatorId: cleanNumeric,
+            upvotes: 0,
+            mediaType: "image",
+            mediaUrl: toFastImg(ordered[0]),
+            posterUrl: toFastImg(ordered[0]),
+            thumbnailUrl: toFastImg(ordered[0]),
+            albumUrls: ordered.slice(0, 18).map(toFastImg),
+            sourceUrl: prof.publicId ? `https://${prof.publicId}.fanbox.cc/posts/${p.id}` : `https://www.fanbox.cc/@${cleanNumeric}/posts/${p.id}`,
+            permalink: prof.publicId ? `https://${prof.publicId}.fanbox.cc/posts/${p.id}` : `https://www.fanbox.cc/@${cleanNumeric}/posts/${p.id}`,
+            createdUtc: p.published || null,
+            tags,
+            isRestricted: false,
+            feeRequired: 0,
+          });
+        }
+        const out = {
+          ok: true,
+          posts,
+          nextCursor: Array.isArray(arr) && arr.length >= 45 ? String(page + 1) : null,
+          nextPage: Array.isArray(arr) && arr.length >= 45 ? String(page + 1) : null,
+        };
+        if (posts.length > 0) await redis.set(cKey, JSON.stringify(out), "EX", 300).catch(() => {});
+        return out;
+      }
       const qs = new URLSearchParams({ creatorId, limit: "20" });
       if (maxPublishedDatetime) qs.set("maxPublishedDatetime", maxPublishedDatetime);
       if (maxId) qs.set("maxId", maxId);

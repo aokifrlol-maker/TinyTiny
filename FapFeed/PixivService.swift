@@ -1111,76 +1111,89 @@ enum PixivAPI {
         return []
     }
 
-    private static func fetchFanboxDiscover(page: Int, ctx: RequestContext) async -> GoonedFeedResponse {
+    private static func fetchFanboxFromVPS(
+        op: String,
+        creatorId: String,
+        page: Int,
+        ctx: RequestContext
+    ) async -> GoonedFeedResponse? {
         let safePage = max(1, page)
-        // Route FANBOX Discover through our VPS (/v1/feed/fanbox) for real R-18 NSFW FANBOX posts
-        // (api.fanbox.cc/creator.listRecommended returns 0% adult creators).
-        if let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/fanbox") {
-            var req = URLRequest(url: url)
-            req.httpMethod = "POST"
-            req.timeoutInterval = 18
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            let bodyObj: [String: Any] = [
-                "op": "discover",
-                "page": safePage,
-                "blockMale": ctx.blockMale,
-                "aiFilter": ctx.aiFilter
-            ]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
-            if let (data, resp) = try? await URLSession.shared.data(for: req),
-               let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let rawPosts = json["posts"] as? [[String: Any]], !rawPosts.isEmpty {
-                var gifs: [Gif] = []
-                for p in rawPosts {
-                    let id = stringValue(p["id"])
-                    let mediaUrl = stringValue(p["mediaUrl"])
-                    guard !id.isEmpty, !mediaUrl.isEmpty else { continue }
-                    let isVid = stringValue(p["mediaType"]) == "video"
-                    let poster = stringValue(p["posterUrl"]).isEmpty ? mediaUrl : stringValue(p["posterUrl"])
-                    let cid = stringValue(p["creatorId"])
-                    let author = stringValue(p["author"]).isEmpty ? (cid.isEmpty ? "FANBOX" : cid) : stringValue(p["author"])
-                    let albumUrls = (p["albumUrls"] as? [String]) ?? []
-                    let albumItems: [AlbumMediaItem] = albumUrls.enumerated().compactMap { idx, uStr in
-                        guard let u = URL(string: uStr) else { return nil }
-                        return AlbumMediaItem(id: "\(id)_\(idx)", url: u, posterURL: u, isVideo: false)
-                    }
-                    MediaMetaRegistry.register(
-                        postId: id,
-                        tags: ["fanbox", "r18", "nsfw"],
-                        creatorId: cid.isEmpty ? nil : cid,
-                        creatorName: author
-                    )
-                    if albumItems.count > 1 {
-                        MediaMetaRegistry.registerAlbumItems(postId: id, items: albumItems)
-                    }
-                    gifs.append(Gif(
-                        id: id,
-                        title: stringValue(p["title"]).isEmpty ? "FANBOX R-18" : stringValue(p["title"]),
-                        author: author,
-                        subreddit: "FANBOX",
-                        upvotes: intValue(p["upvotes"]) ?? 0,
-                        duration: nil,
-                        width: nil,
-                        height: nil,
-                        mediaType: isVid ? "video" : "image",
-                        mediaUrl: mediaUrl,
-                        muxedUrl: isVid ? mediaUrl : nil,
-                        muxedUrlHd: isVid ? mediaUrl : nil,
-                        hlsUrl: nil,
-                        posterUrl: poster,
-                        thumbnailUrl: poster,
-                        sourceUrl: stringValue(p["sourceUrl"]).isEmpty ? nil : stringValue(p["sourceUrl"]),
-                        permalink: stringValue(p["permalink"]).isEmpty ? nil : stringValue(p["permalink"]),
-                        createdUtc: stringValue(p["createdUtc"]).isEmpty ? nil : stringValue(p["createdUtc"])
-                    ))
-                }
-                if !gifs.isEmpty {
-                    let next = stringValue(json["nextCursor"]).isEmpty ? stringValue(json["nextPage"]) : stringValue(json["nextCursor"])
-                    return GoonedFeedResponse(posts: gifs, after: next.isEmpty ? nil : next)
-                }
+        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/fanbox") else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 18
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        var bodyObj: [String: Any] = [
+            "op": op,
+            "page": safePage,
+            "blockMale": ctx.blockMale,
+            "aiFilter": ctx.aiFilter
+        ]
+        if !creatorId.isEmpty {
+            bodyObj["creatorId"] = creatorId
+        }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawPosts = json["posts"] as? [[String: Any]], !rawPosts.isEmpty else {
+            return nil
+        }
+        var gifs: [Gif] = []
+        for p in rawPosts {
+            let id = stringValue(p["id"])
+            let mediaUrl = stringValue(p["mediaUrl"])
+            guard !id.isEmpty, !mediaUrl.isEmpty else { continue }
+            let isVid = stringValue(p["mediaType"]) == "video"
+            let poster = stringValue(p["posterUrl"]).isEmpty ? mediaUrl : stringValue(p["posterUrl"])
+            let cid = stringValue(p["creatorId"])
+            let author = stringValue(p["author"]).isEmpty ? (cid.isEmpty ? "FANBOX" : cid) : stringValue(p["author"])
+            let albumUrls = (p["albumUrls"] as? [String]) ?? []
+            let albumItems: [AlbumMediaItem] = albumUrls.enumerated().compactMap { idx, uStr in
+                guard let u = URL(string: uStr) else { return nil }
+                return AlbumMediaItem(id: "\(id)_\(idx)", url: u, posterURL: u, isVideo: false)
             }
+            let rawTags = (p["tags"] as? [String]) ?? []
+            let cleanTags = rawTags.isEmpty ? ["fanbox", "r18", "nsfw"] : Array(rawTags.prefix(24))
+            MediaMetaRegistry.register(
+                postId: id,
+                tags: cleanTags,
+                creatorId: cid.isEmpty ? nil : cid,
+                creatorName: author
+            )
+            if albumItems.count > 1 {
+                MediaMetaRegistry.registerAlbumItems(postId: id, items: albumItems)
+            }
+            gifs.append(Gif(
+                id: id,
+                title: stringValue(p["title"]).isEmpty ? "FANBOX R-18" : stringValue(p["title"]),
+                author: author,
+                subreddit: "FANBOX",
+                upvotes: intValue(p["upvotes"]) ?? 0,
+                duration: nil,
+                width: nil,
+                height: nil,
+                mediaType: isVid ? "video" : "image",
+                mediaUrl: mediaUrl,
+                muxedUrl: isVid ? mediaUrl : nil,
+                muxedUrlHd: isVid ? mediaUrl : nil,
+                hlsUrl: nil,
+                posterUrl: poster,
+                thumbnailUrl: poster,
+                sourceUrl: stringValue(p["sourceUrl"]).isEmpty ? nil : stringValue(p["sourceUrl"]),
+                permalink: stringValue(p["permalink"]).isEmpty ? nil : stringValue(p["permalink"]),
+                createdUtc: stringValue(p["createdUtc"]).isEmpty ? nil : stringValue(p["createdUtc"])
+            ))
+        }
+        guard !gifs.isEmpty else { return nil }
+        let next = stringValue(json["nextCursor"]).isEmpty ? stringValue(json["nextPage"]) : stringValue(json["nextCursor"])
+        return GoonedFeedResponse(posts: gifs, after: next.isEmpty ? nil : next)
+    }
+
+    private static func fetchFanboxDiscover(page: Int, ctx: RequestContext) async -> GoonedFeedResponse {
+        if let vps = await fetchFanboxFromVPS(op: "discover", creatorId: "", page: page, ctx: ctx) {
+            return vps
         }
 
         let headers = fanboxHeaders(fanboxSessId: ctx.fanboxSessId)
@@ -1342,6 +1355,14 @@ enum PixivAPI {
             }
         } else if op == "creator" {
             guard !creatorId.isEmpty else { return GoonedFeedResponse(posts: [], after: nil) }
+            let stripped = creatorId
+                .replacingOccurrences(of: "creator_", with: "")
+                .replacingOccurrences(of: "artist_", with: "")
+            if !stripped.isEmpty && stripped.allSatisfy(\.isNumber) {
+                if let vps = await fetchFanboxFromVPS(op: "creator", creatorId: stripped, page: page, ctx: ctx) {
+                    return vps
+                }
+            }
             res = await fetchFanboxCursorEndpoint(
                 "post.listCreator",
                 op: op,
@@ -1350,6 +1371,11 @@ enum PixivAPI {
                 maxId: maxId,
                 headers: headers
             )
+            if res == nil || res?.rawItems.isEmpty == true {
+                if let vps = await fetchFanboxFromVPS(op: "creator", creatorId: creatorId, page: page, ctx: ctx) {
+                    return vps
+                }
+            }
         } else {
             return await fetchFanboxDiscover(page: page, ctx: ctx)
         }

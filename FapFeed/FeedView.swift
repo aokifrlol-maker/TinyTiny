@@ -1875,6 +1875,17 @@ struct GoonedReelCell: View {
                             if isShowingImage { triggerDoubleTapLike() }
                         }
                     )
+                    .onLongPressGesture(minimumDuration: 0.25, maximumDistance: 24, pressing: { pressing in
+                        guard isShowingImage else { return }
+                        if pressing {
+                            if !isHolding {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                withAnimation(.easeInOut(duration: 0.14)) { isHolding = true }
+                            }
+                        } else if isHolding {
+                            withAnimation(.easeInOut(duration: 0.14)) { isHolding = false }
+                        }
+                    }, perform: {})
 
                 if !isShowingImage {
                     gestureZones(size: geo.size)

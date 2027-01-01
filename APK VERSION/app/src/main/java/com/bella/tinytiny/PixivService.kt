@@ -858,17 +858,16 @@ object PixivAPI {
         return NormalizedFanboxItem(gif = gif, isRestricted = isRestricted)
     }
 
-    private suspend fun fetchFanboxDiscover(
-        page: Int,
-        headers: Map<String, String>
-    ): GoonedFeedResponse {
-        val safePage = maxOf(1, page)
-        // Route FANBOX Discover through our VPS (/v1/feed/fanbox) for real R-18 NSFW FANBOX posts
-        // (api.fanbox.cc/creator.listRecommended returns 0% adult creators).
-        try {
+    private suspend fun fetchFanboxFromVPS(
+        op: String,
+        creatorId: String,
+        page: Int
+    ): GoonedFeedResponse? {
+        return try {
             val payload = JSONObject().apply {
-                put("op", "discover")
-                put("page", safePage)
+                put("op", op)
+                put("page", maxOf(1, page))
+                if (creatorId.isNotEmpty()) put("creatorId", creatorId)
                 put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
                 put("aiFilter", aiFilterParam())
             }
@@ -878,67 +877,84 @@ object PixivAPI {
                 .header("Accept", "application/json")
                 .build()
             FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val bodyStr = resp.body?.string().orEmpty()
-                    val j = JSONObject(bodyStr)
-                    val arr = j.optJSONArray("posts")
-                    if (arr != null && arr.length() > 0) {
-                        val out = ArrayList<Gif>(arr.length())
-                        for (i in 0 until arr.length()) {
-                            val p = arr.optJSONObject(i) ?: continue
-                            val id = p.optNonNullString("id")
-                            val mediaUrl = p.optNonNullString("mediaUrl")
-                            if (id.isEmpty() || mediaUrl.isEmpty()) continue
-                            val isVid = p.optNonNullString("mediaType") == "video"
-                            val poster = p.optNonNullString("posterUrl").ifEmpty { mediaUrl }
-                            val cid = p.optNonNullString("creatorId")
-                            val author = p.optNonNullString("author").ifEmpty { cid.ifEmpty { "FANBOX" } }
-                            val albumArr = p.optJSONArray("albumUrls")
-                            val albumItems = ArrayList<AlbumMediaItem>()
-                            if (albumArr != null) {
-                                for (k in 0 until albumArr.length()) {
-                                    val u = albumArr.optString(k).trim()
-                                    if (u.startsWith("http")) {
-                                        albumItems.add(AlbumMediaItem(id = "${id}_$k", url = u, isVideo = false, posterUrl = u))
-                                    }
-                                }
+                if (!resp.isSuccessful) return null
+                val bodyStr = resp.body?.string().orEmpty()
+                val j = JSONObject(bodyStr)
+                val arr = j.optJSONArray("posts") ?: return null
+                if (arr.length() == 0) return null
+                val out = ArrayList<Gif>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val p = arr.optJSONObject(i) ?: continue
+                    val id = p.optNonNullString("id")
+                    val mediaUrl = p.optNonNullString("mediaUrl")
+                    if (id.isEmpty() || mediaUrl.isEmpty()) continue
+                    val isVid = p.optNonNullString("mediaType") == "video"
+                    val poster = p.optNonNullString("posterUrl").ifEmpty { mediaUrl }
+                    val cid = p.optNonNullString("creatorId")
+                    val author = p.optNonNullString("author").ifEmpty { cid.ifEmpty { "FANBOX" } }
+                    val albumArr = p.optJSONArray("albumUrls")
+                    val albumItems = ArrayList<AlbumMediaItem>()
+                    if (albumArr != null) {
+                        for (k in 0 until albumArr.length()) {
+                            val u = albumArr.optString(k).trim()
+                            if (u.startsWith("http")) {
+                                albumItems.add(AlbumMediaItem(id = "${id}_$k", url = u, isVideo = false, posterUrl = u))
                             }
-                            MediaMetaRegistry.register(
-                                postId = id,
-                                tags = listOf("fanbox", "r18", "nsfw"),
-                                creatorName = author,
-                                creatorId = cid.takeIf { it.isNotEmpty() },
-                                extraVideoURLs = if (isVid) listOf(mediaUrl) else emptyList(),
-                                albumItems = if (albumItems.size > 1) albumItems else emptyList()
-                            )
-                            MediaMetaRegistry.registerQualityBadge(id, "FANBOX")
-                            out.add(
-                                Gif(
-                                    id = id,
-                                    title = p.optNonNullString("title").ifEmpty { "FANBOX R-18" },
-                                    author = author,
-                                    subreddit = "FANBOX",
-                                    upvotes = p.optInt("upvotes", 0),
-                                    mediaType = if (isVid) "video" else "image",
-                                    mediaUrl = mediaUrl,
-                                    muxedUrl = if (isVid) mediaUrl else null,
-                                    muxedUrlHd = if (isVid) mediaUrl else null,
-                                    posterUrl = poster,
-                                    thumbnailUrl = poster,
-                                    sourceUrl = p.optNonNullString("sourceUrl").takeIf { it.isNotEmpty() },
-                                    permalink = p.optNonNullString("permalink").takeIf { it.isNotEmpty() },
-                                    createdUtc = p.optNonNullString("createdUtc").takeIf { it.isNotEmpty() }
-                                )
-                            )
-                        }
-                        if (out.isNotEmpty()) {
-                            val next = j.optNonNullString("nextCursor").ifEmpty { j.optNonNullString("nextPage") }.takeIf { it.isNotEmpty() }
-                            return GoonedFeedResponse(posts = out, after = next)
                         }
                     }
+                    val tagsArr = p.optJSONArray("tags")
+                    val extractedTags = ArrayList<String>()
+                    if (tagsArr != null) {
+                        for (tIdx in 0 until tagsArr.length()) {
+                            val tg = tagsArr.optString(tIdx).trim().lowercase()
+                            if (tg.isNotEmpty() && tg !in extractedTags) extractedTags.add(tg)
+                        }
+                    }
+                    if (extractedTags.isEmpty()) extractedTags.addAll(listOf("fanbox", "r18", "nsfw"))
+                    MediaMetaRegistry.registerFullTags(id, extractedTags)
+                    MediaMetaRegistry.register(
+                        postId = id,
+                        tags = extractedTags.filter { !MediaMetaRegistry.isStopTag(it) }.take(24),
+                        creatorName = author,
+                        creatorId = cid.takeIf { it.isNotEmpty() },
+                        extraVideoURLs = if (isVid) listOf(mediaUrl) else emptyList(),
+                        albumItems = if (albumItems.size > 1) albumItems else emptyList()
+                    )
+                    MediaMetaRegistry.registerQualityBadge(id, "FANBOX")
+                    out.add(
+                        Gif(
+                            id = id,
+                            title = p.optNonNullString("title").ifEmpty { "FANBOX R-18" },
+                            author = author,
+                            subreddit = "FANBOX",
+                            upvotes = p.optInt("upvotes", 0),
+                            mediaType = if (isVid) "video" else "image",
+                            mediaUrl = mediaUrl,
+                            muxedUrl = if (isVid) mediaUrl else null,
+                            muxedUrlHd = if (isVid) mediaUrl else null,
+                            posterUrl = poster,
+                            thumbnailUrl = poster,
+                            sourceUrl = p.optNonNullString("sourceUrl").takeIf { it.isNotEmpty() },
+                            permalink = p.optNonNullString("permalink").takeIf { it.isNotEmpty() },
+                            createdUtc = p.optNonNullString("createdUtc").takeIf { it.isNotEmpty() }
+                        )
+                    )
                 }
+                if (out.isEmpty()) return null
+                val next = j.optNonNullString("nextCursor").ifEmpty { j.optNonNullString("nextPage") }.takeIf { it.isNotEmpty() }
+                GoonedFeedResponse(posts = out, after = next)
             }
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private suspend fun fetchFanboxDiscover(
+        page: Int,
+        headers: Map<String, String>
+    ): GoonedFeedResponse {
+        val safePage = maxOf(1, page)
+        fetchFanboxFromVPS("discover", "", safePage)?.let { return it }
 
         val root = fetchJson("https://api.fanbox.cc/creator.listRecommended", headers)
             ?: return GoonedFeedResponse()
@@ -1034,7 +1050,14 @@ object PixivAPI {
                 }
             } else if (cleanOp == "creator") {
                 if (cleanCreator.isEmpty()) return GoonedFeedResponse()
+                val strippedNumeric = cleanCreator.removePrefix("creator_").removePrefix("artist_")
+                if (strippedNumeric.all { it.isDigit() } && strippedNumeric.isNotEmpty()) {
+                    fetchFanboxFromVPS("creator", strippedNumeric, page)?.let { return it }
+                }
                 res = fetchFanboxCursorEndpoint("post.listCreator", cleanCreator, maxPublishedDatetime, maxId, headers)
+                if (!res.ok || res.rawItems.isEmpty()) {
+                    fetchFanboxFromVPS("creator", cleanCreator, page)?.let { return it }
+                }
             } else {
                 return fetchFanboxDiscover(page, headers)
             }

@@ -3935,7 +3935,7 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/admin/deliver-builds") {
-      if (!isAdminApiAuthorized(request, env)) {
+      if (!isAdminApiAuthorized(request, env) && !(await requireAdminDashboardKey(request, env))) {
         return json({ ok: false, error: "unauthorized" }, 403);
       }
       if (!env.TELEGRAM_BOT_TOKEN || !env.ADMIN_USER_ID) {
