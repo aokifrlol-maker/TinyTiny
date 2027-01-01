@@ -98,7 +98,7 @@ enum class FeedSort(val rawValue: String, val label: String) {
 }
 
 enum class FollowingPlatformFilter {
-    ALL, X, REDDIT, RULE34, INSTAGRAM, ONLYFANS, PIXIV
+    ALL, X, REDDIT, RULE34, ONLYFANS, PIXIV
 }
 
 sealed class FeedSource {
@@ -114,10 +114,6 @@ sealed class FeedSource {
     data object XImages : FeedSource()
     data class XSearch(val query: String) : FeedSource()
     data class XUser(val handle: String) : FeedSource()
-    data object IGReels : FeedSource()
-    data object IGFollowing : FeedSource()
-    data object IGSaved : FeedSource()
-    data class IGUser(val handle: String) : FeedSource()
     data object RedditHome : FeedSource()
     data object RedditPopular : FeedSource()
     data object RedditSaved : FeedSource()
@@ -145,7 +141,6 @@ sealed class FeedSource {
 
     val isList: Boolean get() = this is CustomList
     val isXFeed: Boolean get() = this is XForYou || this is XFollowing || this is XBookmarks || this is XLikes || this is XImages || this is XSearch || this is XUser
-    val isIGFeed: Boolean get() = this is IGReels || this is IGFollowing || this is IGSaved || this is IGUser
     val isRedditPersonalFeed: Boolean get() = this is RedditHome || this is RedditPopular || this is RedditSaved || this is RedditUpvoted
     val isRule34Feed: Boolean get() = this is Rule34
     val isOFFeed: Boolean get() = this is OFForYou || this is OFTrending || this is OFLatest || this is OFDMs || this is OFCreator || this is OFSearch
@@ -157,12 +152,12 @@ sealed class FeedSource {
         get() = this is ForYou || this is RedditHome ||
             (this is Rule34 && tag.trim().isEmpty() && subTab != Rule34SubTab.SAVED) ||
             this is LongVideos || this is OFForYou ||
-            this is OFTrending || this is OFLatest || this is OFDMs || this is XForYou || this is IGReels ||
+            this is OFTrending || this is OFLatest || this is OFDMs || this is XForYou ||
             (this is PixivSub && subTab != PixivSubTab.BOOKMARKS)
 
     val isDiscoverySource: Boolean
         get() = when (this) {
-            is ForYou, is RedditHome, is XForYou, is IGReels, is Category, is Rule34, is OFForYou,
+            is ForYou, is RedditHome, is XForYou, is Category, is Rule34, is OFForYou,
             is OFTrending, is OFLatest, is OFDMs, is LongVideos, is PixivSub -> true
             else -> false
         }
@@ -181,10 +176,6 @@ sealed class FeedSource {
             is XImages -> "𝕏 Images"
             is XSearch -> "𝕏: $query"
             is XUser -> "@${handle.replace("@", "")}"
-            is IGReels -> "IG Reels"
-            is IGFollowing -> "IG Following"
-            is IGSaved -> "IG Saved"
-            is IGUser -> "IG @${handle.replace("@", "")}"
             is RedditHome -> "Reddit Home"
             is RedditPopular -> "Reddit Following"
             is RedditSaved -> "Reddit Saved"
@@ -239,10 +230,6 @@ sealed class FeedSource {
             is XImages -> "ximages" to "ximages"
             is XSearch -> "xsearch" to query
             is XUser -> "xuser" to handle
-            is IGReels -> "igreels" to "igreels"
-            is IGFollowing -> "igfollowing" to "igfollowing"
-            is IGSaved -> "igsaved" to "igsaved"
-            is IGUser -> "iguser" to handle
             is RedditHome -> "reddithome" to "reddithome"
             is RedditPopular -> "redditpopular" to "redditpopular"
             is RedditSaved -> "redditsaved" to "redditsaved"
@@ -291,7 +278,6 @@ class FeedModel(
     private var mixOfCursor: String? = null
     private var mixR34Cursor: String? = null
     private var mixXCursor: String? = null
-    private var mixIGCursor: String? = null
     private var mixLongCursor: String? = null
     private var mixPixivCursor: String? = null
     private var mixFanboxCursor: String? = null
@@ -323,7 +309,6 @@ class FeedModel(
         post.isRule34Post -> fy.includeRule34
         post.isOnlyFansPost -> fy.includeOnlyFans
         post.isXPost -> fy.includeX
-        post.isIGPost -> fy.includeInstagram
         post.isLongVideoPost -> fy.includeLongVideos
         else -> fy.includeReddit
     }
@@ -381,7 +366,7 @@ class FeedModel(
 
     private fun isProfileOrSearch(src: FeedSource): Boolean = when (src) {
         is FeedSource.XUser, is FeedSource.XSearch, is FeedSource.XBookmarks, is FeedSource.XLikes,
-        is FeedSource.IGUser, is FeedSource.IGSaved, is FeedSource.RedditSaved, is FeedSource.RedditUpvoted,
+        is FeedSource.RedditSaved, is FeedSource.RedditUpvoted,
         is FeedSource.OFCreator, is FeedSource.OFSearch,
         is FeedSource.PixivSearch, is FeedSource.PixivUser, is FeedSource.FanboxCreator,
         is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch -> true
@@ -403,6 +388,10 @@ class FeedModel(
             activeJob = scope.launch { refresh(rotateCursor = true, keepSavedCursor = false) }
             return
         }
+        val prevSource = source.value
+        if (newSource is FeedSource.Rule34 && (prevSource !is FeedSource.Rule34 || prevSource.subTab != newSource.subTab)) {
+            Rule34API.resetTagCursors()
+        }
         loadGen++
         activeJob?.cancel()
         isLoading.value = false // CRITICAL FIX: prevent stale isLoading=true from aborting refresh()
@@ -415,7 +404,6 @@ class FeedModel(
         mixOfCursor = null
         mixR34Cursor = null
         mixXCursor = null
-        mixIGCursor = null
         mixLongCursor = null
         mixPersonalRedditCursor = null
         mixPixivCursor = null
@@ -569,7 +557,6 @@ class FeedModel(
         mixOfCursor = null
         mixR34Cursor = null
         mixXCursor = null
-        mixIGCursor = null
         mixLongCursor = null
         mixPersonalRedditCursor = null
         mixPixivCursor = null
@@ -583,6 +570,9 @@ class FeedModel(
             keepSavedCursor -> UserStore.shared.savedCursor(cursorKey(source.value, sort.value))
             else -> null
         }
+        if (source.value is FeedSource.Rule34 && (afterCursor == null || afterCursor == "0")) {
+            Rule34API.resetTagCursors()
+        }
         loadMore()
     }
 
@@ -595,7 +585,7 @@ class FeedModel(
         val curSort = sort.value
         val gen = loadGen
         val profileOrSearch = isProfileOrSearch(src)
-        val maxAttempts = if (profileOrSearch) 4 else if (src is FeedSource.Following) 2 else 3
+        val maxAttempts = if (profileOrSearch || src is FeedSource.Rule34) 4 else if (src is FeedSource.Following) 2 else 3
 
         try {
             var added = 0
@@ -607,6 +597,7 @@ class FeedModel(
                 if (src.isXFeed && XWebEngine.isRateLimitedNow) break
                 attempts++
 
+                val requestedPage = afterCursor?.toIntOrNull() ?: 0
                 val resp = fetchPage(src, curSort, afterCursor)
                 coroutineContext.ensureActive()
                 if (gen != loadGen || source.value != src) return
@@ -707,33 +698,31 @@ class FeedModel(
                         }
                     }
 
-                    if ((src.isXFeed || src.isIGFeed) && (!profileOrSearch || added >= 8)) break
+                    if (src.isXFeed && (!profileOrSearch || added >= 8)) break
                 } else {
                     emptyPageStreak++
                     // Infinite cursor rotation & dry-streak fallbacks
                     if (src is FeedSource.ForYou) {
                         afterCursor = GoonedAPI.randomForYouCursor(Random.nextInt(0, 13) * 25)
                     } else if (src is FeedSource.Rule34) {
-                        // R5: Stop looping empty pages on specific tag searches or exhausted pages!
-                        if (resp.after.isNullOrEmpty() || !src.isInfiniteSource) {
+                        if (emptyPageStreak >= 4) {
                             hasMore = false
                             break
                         }
-                        val nextPage = (afterCursor?.toIntOrNull() ?: 0) + 1
-                        afterCursor = "$nextPage"
+                        if (resp.after.isNullOrEmpty()) {
+                            if (src.isInfiniteSource) {
+                                afterCursor = "${requestedPage + 1}"
+                            } else {
+                                hasMore = false
+                                break
+                            }
+                        }
                     } else if (src is FeedSource.LongVideos) {
                         val nextPage = (afterCursor?.toIntOrNull() ?: 1) + 1
                         afterCursor = "$nextPage"
                     } else if (src is FeedSource.XForYou && emptyPageStreak >= 2 && !XWebEngine.isRateLimitedNow) {
                         val fallbackTag = UserStore.shared.data.value.algorithm.boostedTags.firstOrNull() ?: "nsfw"
                         val extra = try { XAPI.search("nsfw $fallbackTag", "hot", null).posts } catch (_: Throwable) { emptyList() }
-                        if (extra.isNotEmpty()) {
-                            items.value = items.value + UserStore.shared.rankWithAlgorithm(extra.filter { ids.add(it.id) })
-                            added += extra.size
-                            break
-                        }
-                    } else if (src is FeedSource.IGReels && emptyPageStreak >= 2) {
-                        val extra = try { InstagramAPI.reelsFeed(null).posts } catch (_: Throwable) { emptyList() }
                         if (extra.isNotEmpty()) {
                             items.value = items.value + UserStore.shared.rankWithAlgorithm(extra.filter { ids.add(it.id) })
                             added += extra.size
@@ -746,18 +735,20 @@ class FeedModel(
                 }
             }
 
-            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && !src.isXFeed && !src.isIGFeed) {
+            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && !src.isXFeed) {
                 items.value = fallbackSeen.shuffled()
             }
 
             if (items.value.isEmpty()) {
+                val pixivNeedsLogin = src is FeedSource.PixivSub &&
+                    (src.subTab == PixivSubTab.FOLLOWING || src.subTab == PixivSubTab.BOOKMARKS)
                 errorText.value = when {
                     src.isXFeed && !UserStore.shared.data.value.xSession.isConnected -> "Connect your personal 𝕏 account to load 𝕏 videos."
                     src.isXFeed && XWebEngine.isRateLimitedNow -> "𝕏 temporarily rate-limited. Wait ~45 seconds and tap Retry."
-                    src.isIGFeed && !UserStore.shared.data.value.igSession.isConnected -> "Connect your personal Instagram account to load IG Reels."
                     src.isRedditPersonalFeed && !UserStore.shared.data.value.redditSession.isConnected -> "Connect your personal Reddit account to load your Reddit feeds."
-                    src.isPixivFeed && !UserStore.shared.data.value.pixivSession.isConnected -> "Connect your Pixiv account to unlock R-18 feeds, Following, Bookmarks & FANBOX."
-                    src is FeedSource.Following -> "Follow creators, subreddits, or connect 𝕏/IG to build your Following feed."
+                    pixivNeedsLogin && !UserStore.shared.data.value.pixivSession.isConnected -> "Connect your Pixiv account to unlock Following & Bookmarks."
+                    src.isPixivFeed -> "Couldn't load Pixiv — tap Retry."
+                    src is FeedSource.Following -> "Follow creators, subreddits, or connect 𝕏 to build your Following feed."
                     else -> {
                         LicenseManager.reportError(src.displayTitle, "Empty feed load")
                         "Couldn't load ${src.displayTitle} yet. Tap Retry."
@@ -803,10 +794,6 @@ class FeedModel(
         is FeedSource.XImages -> XAPI.images(cursor)
         is FeedSource.XSearch -> XAPI.search(src.query, s.rawValue, cursor)
         is FeedSource.XUser -> XAPI.userTweets(src.handle, cursor)
-        is FeedSource.IGReels -> InstagramAPI.reelsFeed(cursor)
-        is FeedSource.IGFollowing -> InstagramAPI.followingFeed(cursor)
-        is FeedSource.IGSaved -> InstagramAPI.savedFeed(cursor)
-        is FeedSource.IGUser -> InstagramAPI.userReels(src.handle, cursor)
         is FeedSource.RedditHome -> fetchTailoredRedditHome(s, cursor)
         is FeedSource.RedditPopular -> RedditPersonalAPI.followingFeed(cursor)
         is FeedSource.RedditSaved -> RedditPersonalAPI.savedFeed(cursor)
@@ -920,10 +907,6 @@ class FeedModel(
                 if (tag.isNotBlank()) pools.add("r34:${tag.trim()}")
             }
         }
-        if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.INSTAGRAM) {
-            if (d.igSession.isConnected) pools.add("ig_following")
-            if (d.igSession.isConnected) for (u in d.followedIGUsers) pools.add("ig_user:$u")
-        }
         if (filter == FollowingPlatformFilter.ALL || filter == FollowingPlatformFilter.ONLYFANS) {
             for (c in d.followedOFCreators) pools.add("of:${c.id}|${c.handle}")
         }
@@ -948,7 +931,6 @@ class FeedModel(
                             pool == "reddit" -> GoonedAPI.following(d.followedSubreddits, d.followedUsers, cur)
                             pool == "reddit_personal" -> RedditPersonalAPI.followingFeed(cur)
                             pool == "x_following" -> XAPI.following(cur)
-                            pool == "ig_following" -> InstagramAPI.followingFeed(cur)
                             pool == "pixiv_following" -> PixivAPI.fetchSubTab(PixivSubTab.FOLLOWING, after = cur)
                             pool == "fanbox_following" -> PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = cur)
                             pool.startsWith("r34:") -> {
@@ -967,7 +949,6 @@ class FeedModel(
                                 OnlyFansAPI.fetchCreatorPosts(parts[0], parts.getOrElse(1) { parts[0] }, "hot", cur)
                             }
                             pool.startsWith("x_user:") -> XAPI.userTweets(pool.removePrefix("x_user:"), cur)
-                            pool.startsWith("ig_user:") -> InstagramAPI.userReels(pool.removePrefix("ig_user:"), cur)
                             else -> GoonedFeedResponse()
                         }
                         resp.after?.let { followingCursors[pool] = it }
@@ -1088,9 +1069,6 @@ class FeedModel(
         val xDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeX && d.xSession.isConnected && d.xSession.mixIntoForYou) async {
             withTimeoutOrNull(2800L) { try { XAPI.forYou(mixXCursor) } catch (_: Throwable) { null } }
         } else null
-        val igDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeInstagram && d.igSession.isConnected && d.igSession.mixIntoForYou) async {
-            withTimeoutOrNull(2800L) { try { InstagramAPI.reelsFeed(mixIGCursor) } catch (_: Throwable) { null } }
-        } else null
         val personalRedditDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy && d.redditSession.isConnected && d.redditSession.mixIntoForYou) async {
             withTimeoutOrNull(2800L) { try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null } }
         } else null
@@ -1110,7 +1088,6 @@ class FeedModel(
         val ofResp = ofDef?.await()
         val r34Resp = r34Def?.await()
         val xResp = xDef?.await()
-        val igResp = igDef?.await()
         val prResp = personalRedditDef?.await()
         val longResp = longDef?.await()
         val pixivResp = pixivDef?.await()
@@ -1119,7 +1096,6 @@ class FeedModel(
         ofResp?.after?.let { mixOfCursor = it }
         r34Resp?.after?.let { mixR34Cursor = it }
         xResp?.after?.let { mixXCursor = it }
-        igResp?.after?.let { mixIGCursor = it }
         prResp?.after?.let { mixPersonalRedditCursor = it }
         longResp?.after?.let { mixLongCursor = it }
         pixivResp?.after?.let { mixPixivCursor = it }
@@ -1132,7 +1108,6 @@ class FeedModel(
         val ofBucket = prepBucket(ofResp?.posts)
         val r34Bucket = prepBucket(r34Resp?.posts)
         val xBucket = prepBucket(xResp?.posts)
-        val igBucket = prepBucket(igResp?.posts)
         val prBucket = prepBucket(prResp?.posts)
         val longBucket = prepBucket(longResp?.posts)
         val pixivBucket = prepBucket(((pixivResp?.posts ?: emptyList()) + (fanboxResp?.posts ?: emptyList())).distinctBy { it.id })
@@ -1143,7 +1118,6 @@ class FeedModel(
             DRRBucket("reddit", redditBucket, maxOf(0.20, sw["reddit"] ?: 1.0)),
             DRRBucket("onlyfans", ofBucket, maxOf(0.20, sw["onlyfans"] ?: 1.0)),
             DRRBucket("x", xBucket, maxOf(0.20, sw["x"] ?: 1.0)),
-            DRRBucket("instagram", igBucket, maxOf(0.15, sw["instagram"] ?: 0.65)),
             DRRBucket("rule34", r34Bucket, maxOf(0.20, sw["rule34"] ?: 0.90)),
             DRRBucket("long", longBucket, maxOf(0.20, sw["long"] ?: 0.95)),
             DRRBucket("pixiv", pixivBucket, maxOf(0.20, sw["pixiv"] ?: 0.85)),

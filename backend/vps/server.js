@@ -5,7 +5,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -23,15 +23,6 @@ import {
   unifiedMultiSearch,
 } from "./media-engine.js";
 import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed } from "./pixiv-engine.js";
-import {
-  initIgBot,
-  getIgBotStatus,
-  updateIgBotConfig,
-  searchGoonItems,
-  createGalleryLink,
-  getGallery,
-  parseGoonCommand,
-} from "./ig-bot.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -39,6 +30,7 @@ const PORT = Number(process.env.PORT || 4100);
 const VPS_SECRET = String(process.env.VPS_SHARED_SECRET || "").trim();
 const RAM_DIR = process.env.RAM_DIR || "/mnt/tt-ram";
 const WATCHIT_DIR = process.env.WATCHIT_DIR || "/var/lib/tinytiny/watchit";
+const WATCHIT_TMP_DIR = process.env.WATCHIT_TMP_DIR || "/var/lib/tinytiny/watchit-tmp";
 const WATCHIT_MAX_BYTES = Number(process.env.WATCHIT_MAX_BYTES || 35 * 1024 * 1024 * 1024); // 35 GB
 const RAM_CACHE_MAX_BYTES = Number(process.env.RAM_CACHE_MAX_BYTES || 750 * 1024 * 1024); // 750 MB
 const DEFAULT_WATCHIT_TTL = 7 * 86400;
@@ -366,7 +358,6 @@ app.get("/vps/stats", async (_req, res) => {
       redisKeys,
       ai: getAIStatus(),
       warp: await getWarpStatus(false),
-      igBot: getIgBotStatus(),
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err?.message || err) });
@@ -553,69 +544,167 @@ async function finalizeAndEncryptWatchit({ id, rawMp4Path, extractedTitle, ttlSe
   return { ok: true, ...meta, encKey, encIv };
 }
 
+const YTDLP_BIN = fs.existsSync("/opt/tinytiny-vps/ig-venv/bin/yt-dlp") ? "/opt/tinytiny-vps/ig-venv/bin/yt-dlp" : "yt-dlp";
+const PY_BIN = fs.existsSync("/opt/tinytiny-vps/ig-venv/bin/python") ? "/opt/tinytiny-vps/ig-venv/bin/python" : "python3";
+const WATCHIT_EXTRACTOR = path.join(path.dirname(new URL(import.meta.url).pathname), "watchit_extract.py");
+
+function runWatchitPyHelper(mode, payload, timeoutMs = 45_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(PY_BIN, [WATCHIT_EXTRACTOR, mode], { stdio: ["pipe", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      reject(new Error(`watchit_helper_timeout_${mode}`));
+    }, timeoutMs);
+    child.stdout.on("data", (d) => { out += d.toString(); });
+    child.stderr.on("data", (d) => { err += d.toString(); });
+    child.on("close", () => {
+      clearTimeout(timer);
+      try {
+        const line = out.trim().split("\n").pop() || "{}";
+        resolve(JSON.parse(line));
+      } catch {
+        reject(new Error((err || out || `watchit_helper_failed_${mode}`).slice(0, 140)));
+      }
+    });
+    child.stdin.end(JSON.stringify(payload || {}));
+  });
+}
+
 async function runUrlWatchitIngestion({ id, url, rawTitle, rawRef, ttlSec, quality, seedrAuth, onStage }) {
-  const tmpPrefix = path.join(RAM_DIR, `wi_${id}_${Date.now()}`);
+  await fsp.mkdir(WATCHIT_TMP_DIR, { recursive: true }).catch(() => {});
+  const tmpPrefix = path.join(WATCHIT_TMP_DIR, `wi_${id}_${Date.now()}`);
   const ref = rawRef || inferReferer(url);
   const maxH = quality === "720p" ? 720 : quality === "1080p" ? 1080 : 2160;
 
   try {
     if (onStage) onStage("Extracting & downloading best quality");
-    const baseArgs = (target) => {
+    const baseArgs = (target, useWarp = false, extraRef = "", cookieHeader = "") => {
       const a = [
         "--no-playlist",
         "--no-warnings",
+        "--newline",
+        "--progress",
         "--geo-bypass",
         "--no-check-certificate",
-        "--extractor-retries", "3",
+        "--impersonate", "chrome",
+        "--extractor-retries", "2",
         "--max-filesize", "1200M",
-        "--socket-timeout", "30",
-        "--retries", "3",
-        "--concurrent-fragments", "4",
+        "--socket-timeout", "25",
+        "--retries", "2",
+        "--concurrent-fragments", "6",
         "-S", `res:${maxH},vcodec:h264,acodec:aac,ext:mp4:m4a`,
-        "-f", `bv*[height<=${maxH}]+ba/b[height<=${maxH}]/bv*+ba/b`,
+        "-f", `bv*[height<=${maxH}][filesize<900M]+ba/b[height<=${maxH}]/bv*[height<=${maxH}]+ba/bv*+ba/b`,
         "--merge-output-format", "mp4",
         "--remux-video", "mp4",
         "--postprocessor-args", "Merger+ffmpeg:-movflags +faststart",
         "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "-o", `${tmpPrefix}.%(ext)s`,
-        "--print-json",
+        "--print", "after_move:TITLE:%(title)s",
       ];
-      if (ref) a.push("--add-header", `Referer:${ref}`);
+      if (useWarp) a.push("--proxy", "socks5://127.0.0.1:40000");
+      const finalRef = extraRef || ref;
+      if (finalRef) {
+        a.push("--add-header", `Referer:${finalRef}`);
+        try {
+          const uo = new URL(finalRef);
+          a.push("--add-header", `Origin:${uo.origin}`);
+        } catch {}
+      }
+      if (cookieHeader) a.push("--add-header", `Cookie:${cookieHeader}`);
       a.push(target);
       return a;
     };
 
+    const spawnYtdlp = (args) => new Promise((resolve, reject) => {
+      const child = spawn(YTDLP_BIN, args, { stdio: ["ignore", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      let lastStageAt = 0;
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+        reject(new Error("Download timed out"));
+      }, 360_000);
+      const parseLine = (line) => {
+        const now = Date.now();
+        if (onStage && now - lastStageAt > 600) {
+          const pm = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+~?\s*([\d.]+\S+))?(?:\s+at\s+([\d.]+\S+))?/i);
+          if (pm) {
+            const pct = Math.round(Number(pm[1]));
+            const spd = pm[3] ? ` · ${pm[3]}` : "";
+            const sz = pm[2] ? ` of ${pm[2]}` : "";
+            onStage(`Downloading ${pct}%${sz}${spd}`);
+            lastStageAt = now;
+          } else if (line.includes("[Merger]") || line.includes("[VideoRemuxer]")) {
+            onStage("Remuxing MP4");
+            lastStageAt = now;
+          }
+        }
+      };
+      child.stdout.on("data", (buf) => {
+        const s = buf.toString();
+        out += s;
+        for (const l of s.split(/\r?\n/)) parseLine(l);
+      });
+      child.stderr.on("data", (buf) => {
+        const s = buf.toString();
+        err += s;
+        for (const l of s.split(/\r?\n/)) parseLine(l);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve({ stdout: out, stderr: err });
+        else reject(new Error((err || out || `yt-dlp exit ${code}`).trim().slice(-180)));
+      });
+    });
+
+    const runYtdlp = async (target, extraRef = "", cookieHeader = "", preferWarp = null) => {
+      const order = preferWarp === true ? [true, false] : (preferWarp === false ? [false, true] : [false, true]);
+      let lastErr = null;
+      for (const w of order) {
+        try {
+          return await spawnYtdlp(baseArgs(target, w, extraRef, cookieHeader));
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      throw lastErr || new Error("yt-dlp failed");
+    };
+
     let extractedTitle = rawTitle || "";
     try {
-      const { stdout } = await execFileAsync("yt-dlp", baseArgs(url), {
-        timeout: 360_000,
-        maxBuffer: 12 * 1024 * 1024,
-      });
-      const lastLine = stdout.trim().split("\n").pop();
-      if (lastLine && lastLine.startsWith("{")) {
-        const info = JSON.parse(lastLine);
-        if (!extractedTitle && info.title) extractedTitle = String(info.title).slice(0, 120);
-      }
+      const { stdout } = await runYtdlp(url);
+      const tm = stdout.match(/^TITLE:(.+)$/m);
+      if (!extractedTitle && tm && tm[1]) extractedTitle = tm[1].trim().slice(0, 120);
     } catch {
-      // Fallback: generic HTML5/OG/JSON-LD extractor (supports BangBros, Brazzers previews, custom tubes, direct MP4/.m3u8)
-      if (onStage) onStage("Trying generic HTML5 / HLS extractor");
-      const gen = await extractGenericPageVideo(url, ref);
-      if (!extractedTitle && gen.title) extractedTitle = gen.title.slice(0, 120);
-      if (gen.mediaUrl.toLowerCase().includes(".m3u8")) {
-        await execFileAsync("yt-dlp", baseArgs(gen.mediaUrl), { timeout: 360_000, maxBuffer: 12 * 1024 * 1024 });
+      // Fallback: Chrome 131 + WARP + iframe + Playwright network-intercept extractor (works on Pornhub, FamilyPorner, & any tube)
+      if (onStage) onStage("Trying Chrome + WARP / browser extractor");
+      const gen = await runWatchitPyHelper("extract", { url, referer: ref }, 55_000);
+      if (!gen?.mediaUrl) throw new Error(gen?.error || "No direct video or supported stream found on page");
+      if (!extractedTitle && gen.title) extractedTitle = String(gen.title).slice(0, 120);
+      const mediaRef = gen.referer || ref || url;
+      const cookieHeader = gen.cookies && typeof gen.cookies === "object"
+        ? Object.entries(gen.cookies).map(([k, v]) => `${k}=${v}`).join("; ")
+        : "";
+      if (String(gen.mediaUrl).toLowerCase().includes(".m3u8")) {
+        await runYtdlp(gen.mediaUrl, mediaRef, cookieHeader, Boolean(gen.useWarp));
       } else {
-        const headers = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" };
-        if (ref) headers["Referer"] = ref;
-        const r = await fetch(gen.mediaUrl, { headers, redirect: "follow" });
-        if (!r.ok) throw new Error(`Upstream HTTP ${r.status}`);
-        await pipeline(Readable.fromWeb(r.body), fs.createWriteStream(`${tmpPrefix}.mp4`));
+        const dl = await runWatchitPyHelper("download", {
+          mediaUrl: gen.mediaUrl,
+          outPath: `${tmpPrefix}.mp4`,
+          referer: mediaRef,
+          cookies: gen.cookies || {},
+          useWarp: Boolean(gen.useWarp),
+        }, 240_000);
+        if (!dl?.ok) throw new Error(dl?.error || "Upstream download failed");
       }
     }
 
-    const ramFiles = await fsp.readdir(RAM_DIR);
-    const match = ramFiles.find((f) => f.startsWith(path.basename(tmpPrefix)));
+    const tmpFiles = await fsp.readdir(WATCHIT_TMP_DIR);
+    const match = tmpFiles.find((f) => f.startsWith(path.basename(tmpPrefix)));
     if (!match) throw new Error("Downloaded video file not found");
-    const downloadedPath = path.join(RAM_DIR, match);
+    const downloadedPath = path.join(WATCHIT_TMP_DIR, match);
 
     return await finalizeAndEncryptWatchit({
       id,
@@ -627,16 +716,52 @@ async function runUrlWatchitIngestion({ id, url, rawTitle, rawRef, ttlSec, quali
     });
   } catch (err) {
     try {
-      const ramFiles = await fsp.readdir(RAM_DIR);
-      for (const f of ramFiles) {
+      const tmpFiles = await fsp.readdir(WATCHIT_TMP_DIR);
+      for (const f of tmpFiles) {
         if (f.startsWith(path.basename(tmpPrefix))) {
-          await fsp.unlink(path.join(RAM_DIR, f)).catch(() => {});
+          await fsp.unlink(path.join(WATCHIT_TMP_DIR, f)).catch(() => {});
         }
       }
     } catch {}
     throw err;
   }
 }
+
+const WATCHIT_SEARCHER = path.join(path.dirname(new URL(import.meta.url).pathname), "watchit_search.py");
+
+app.post("/vps/watchit/search", async (req, res) => {
+  const q = String(req.body?.q || "").trim().slice(0, 100);
+  const source = String(req.body?.source || "all").toLowerCase().trim();
+  const page = Math.min(Math.max(Number(req.body?.page) || 1, 1), 10);
+  if (!q) return res.json({ ok: true, items: [], page });
+  const cacheKey = `watchit:search:v2:${source}:${page}:${q.toLowerCase()}`;
+  try {
+    const cached = await redis.get(cacheKey);
+    if (cached) return res.json(JSON.parse(cached));
+  } catch {}
+  try {
+    const data = await new Promise((resolve, reject) => {
+      const child = spawn(PY_BIN, [WATCHIT_SEARCHER], { stdio: ["pipe", "pipe", "pipe"] });
+      let out = "";
+      let err = "";
+      const t = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} reject(new Error("search_timeout")); }, 20_000);
+      child.stdout.on("data", (d) => { out += d.toString(); });
+      child.stderr.on("data", (d) => { err += d.toString(); });
+      child.on("close", () => {
+        clearTimeout(t);
+        try { resolve(JSON.parse(out.trim().split("\n").pop() || "{}")); }
+        catch { reject(new Error((err || out || "search_failed").slice(0, 120))); }
+      });
+      child.stdin.end(JSON.stringify({ q, source, page }));
+    });
+    if (data?.ok && Array.isArray(data.items) && data.items.length) {
+      await redis.set(cacheKey, JSON.stringify(data), "EX", 600).catch(() => {});
+    }
+    return res.json(data);
+  } catch (e) {
+    return res.status(502).json({ ok: false, error: String(e?.message || e).slice(0, 120) });
+  }
+});
 
 app.post("/vps/watchit/create", async (req, res) => {
   const { id: rawId, url, title: rawTitle, referer: rawRef, ttlSec, quality, seedrAuth, async: isAsync } = req.body || {};
@@ -680,7 +805,8 @@ app.post("/vps/watchit/upload", async (req, res) => {
   const seedrAuth = req.get("X-Seedr-Auth") || "";
   const extMatch = rawName.toLowerCase().match(/\.(mp4|mkv|mov|webm|avi|m4v|ts|flv)$/);
   const ext = extMatch ? `.${extMatch[1]}` : ".mp4";
-  const tmpRaw = path.join(RAM_DIR, `up_${id}_${Date.now()}${ext}`);
+  await fsp.mkdir(WATCHIT_TMP_DIR, { recursive: true }).catch(() => {});
+  const tmpRaw = path.join(WATCHIT_TMP_DIR, `up_${id}_${Date.now()}${ext}`);
 
   setJob(id, { status: "running", stage: "Receiving uploaded video", id });
   try {
@@ -1510,92 +1636,6 @@ app.post("/vps/x/feed", async (req, res) => {
   }
 });
 
-// Phase 4B: RAM-Only Zero-Log Instagram API Offload (Reels, @User Clips, Saved)
-const IG_APP_ID = "936619743392459";
-app.post("/vps/ig/feed", async (req, res) => {
-  const op = String(req.body?.op || "").toLowerCase().trim();
-  const username = String(req.body?.username || "").replace(/^@/, "").trim();
-  const cursor = String(req.body?.cursor || "").trim();
-  const sessionId = String(req.body?.sessionId || "").trim();
-  const csrfToken = String(req.body?.csrfToken || "").trim();
-  const dsUserId = String(req.body?.dsUserId || "").trim();
-
-  if (!op || !sessionId) {
-    return res.status(400).json({ ok: false, error: "missing_params" });
-  }
-
-  const cookieParts = [`sessionid=${sessionId}`];
-  if (csrfToken) cookieParts.push(`csrftoken=${csrfToken}`);
-  if (dsUserId) cookieParts.push(`ds_user_id=${dsUserId}`);
-  const igHeaders = {
-    "User-Agent": X_UA,
-    "X-IG-App-ID": IG_APP_ID,
-    "X-Requested-With": "XMLHttpRequest",
-    Accept: "*/*",
-    Cookie: cookieParts.join("; "),
-    Referer: username ? `https://www.instagram.com/${encodeURIComponent(username)}/reels/` : "https://www.instagram.com/reels/",
-  };
-  if (csrfToken) igHeaders["X-CSRFToken"] = csrfToken;
-
-  try {
-    if (op === "user") {
-      if (!username) return res.status(400).json({ ok: false, error: "missing_username" });
-      const pkKey = `igpk:${username.toLowerCase()}`;
-      let targetPk = await redis.get(pkKey).catch(() => null);
-      if (!targetPk) {
-        const pr = await fetch(`https://www.instagram.com/api/v1/users/web_profile_info/?username=${encodeURIComponent(username)}`, {
-          headers: igHeaders,
-        });
-        if (!pr.ok) return res.status(pr.status).json({ ok: false, error: `ig_profile_${pr.status}` });
-        const pj = await pr.json();
-        targetPk = pj?.data?.user?.id || null;
-        if (!targetPk) return res.status(404).json({ ok: false, error: "ig_user_not_found" });
-        await redis.set(pkKey, String(targetPk), "EX", 1800).catch(() => {});
-      }
-      const form = new URLSearchParams({
-        target_user_id: String(targetPk),
-        page_size: "24",
-        include_feed_video: "true",
-      });
-      if (cursor) form.set("max_id", cursor);
-      const cr = await fetch("https://www.instagram.com/api/v1/clips/user/", {
-        method: "POST",
-        headers: { ...igHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-      });
-      if (!cr.ok) return res.status(cr.status).json({ ok: false, error: `ig_clips_${cr.status}` });
-      const text = await cr.text();
-      return res.type("application/json").send(text);
-    }
-
-    if (op === "saved") {
-      const qs = new URLSearchParams({ include_igtv_preview: "false" });
-      if (cursor) qs.set("max_id", cursor);
-      const sr = await fetch(`https://www.instagram.com/api/v1/feed/saved/posts/?${qs.toString()}`, {
-        headers: igHeaders,
-      });
-      if (!sr.ok) return res.status(sr.status).json({ ok: false, error: `ig_saved_${sr.status}` });
-      return res.type("application/json").send(await sr.text());
-    }
-
-    if (op === "reels") {
-      const form = new URLSearchParams({ page_size: "18" });
-      if (cursor) form.set("max_id", cursor);
-      const rr = await fetch("https://www.instagram.com/api/v1/clips/discover/", {
-        method: "POST",
-        headers: { ...igHeaders, "Content-Type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-      });
-      if (!rr.ok) return res.status(rr.status).json({ ok: false, error: `ig_reels_${rr.status}` });
-      return res.type("application/json").send(await rr.text());
-    }
-
-    return res.status(400).json({ ok: false, error: "invalid_op" });
-  } catch (err) {
-    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
-  }
-});
-
 // Phase 4C: Lossless Reddit DASH Video+Audio Muxer (RAM-only, +faststart)
 app.get("/vps/reddit/mux", async (req, res) => {
   const videoUrl = String(req.query.video || "").trim();
@@ -1909,46 +1949,8 @@ app.post("/vps/fanbox/feed", async (req, res) => {
   res.status(out.ok ? 200 : (out.status || 502)).json(out);
 });
 
-// InstaFix: Instagram `!goon #<tag>` Auto-Responder Bot Controls & Gallery
-app.get("/vps/ig-bot/status", (_req, res) => {
-  res.json({ ok: true, status: getIgBotStatus() });
-});
-
-app.post("/vps/ig-bot/config", async (req, res) => {
-  const status = await updateIgBotConfig(req.body || {});
-  res.json({ ok: true, status });
-});
-
-app.post("/vps/ig-bot/test", async (req, res) => {
-  try {
-    const cmdText = String(req.body?.command || "!goon #nsfw").trim();
-    const parsed = parseGoonCommand(cmdText) || { help: false, sourceFilter: "all", tags: ["nsfw"] };
-    const count = Math.min(Math.max(Number(req.body?.count) || 5, 1), 8);
-    const items = await searchGoonItems(parsed.tags, parsed.sourceFilter, count);
-    const galleryUrl = items.length ? await createGalleryLink(parsed.tags, items) : null;
-    res.json({ ok: true, tags: parsed.tags, sourceFilter: parsed.sourceFilter, count: items.length, galleryUrl, items });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
-  }
-});
-
-app.get("/vps/gallery/:id", async (req, res) => {
-  const gal = await getGallery(req.params.id);
-  if (!gal) return res.status(404).json({ ok: false, error: "not_found" });
-  res.json({ ok: true, gallery: gal });
-});
-
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});
 await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
-
-initIgBot({
-  redis,
-  warpFetch,
-  ramDir: RAM_DIR,
-  execFileAsync,
-  resolveXGqlOps,
-  X_MEDIA_FEATURES,
-});
 
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);

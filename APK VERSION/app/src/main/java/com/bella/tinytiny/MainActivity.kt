@@ -61,7 +61,6 @@ enum class HomeChannel {
     REDDIT_HOME, REDDIT_POPULAR, REDDIT_SAVED, REDDIT_UPVOTED,
     RULE34, RULE34_R34VIDEO, RULE34_VIDEOS, RULE34_ANIMATED, RULE34_IMAGES, RULE34_SAVED,
     PIXIV_FOR_YOU, PIXIV_FOLLOWING, PIXIV_RANKING, PIXIV_FANBOX, PIXIV_BOOKMARKS, PIXIV_UGOIRA,
-    IG_REELS, IG_FOLLOWING, IG_SAVED,
     OF_FOR_YOU, OF_TRENDING, OF_LATEST, OF_DMS,
     LONG_ALL, LONG_EPORNER, LONG_XVIDEOS, LONG_PORNHUB, LONG_XHAMSTER, LONG_SPANKBANG, LONG_EROME,
     CUSTOM
@@ -136,21 +135,12 @@ class MainActivity : FragmentActivity() {
     private fun handleIntent(intent: Intent?) {
         val data = intent?.data ?: return
         if (data.scheme?.lowercase() == "tinytiny") {
-            val host = data.host?.lowercase()
-            if (host == "directig") {
-                val dropId = data.lastPathSegment
-                if (!dropId.isNullOrEmpty() && LicenseManager.isAdmin) {
-                    RootDeepLinkState.pendingDirectIGDropId.value = dropId
-                    return
-                }
-            }
             RootDeepLinkState.pendingShareUri.value = data.toString()
         }
     }
 }
 
 object RootDeepLinkState {
-    val pendingDirectIGDropId = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val pendingShareUri = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val isAppForeground = kotlinx.coroutines.flow.MutableStateFlow(true)
 }
@@ -170,21 +160,8 @@ fun RootView() {
     val userData by UserStore.shared.data.collectAsState()
     val isAppForeground by RootDeepLinkState.isAppForeground.collectAsState()
 
-    val directIGId by RootDeepLinkState.pendingDirectIGDropId.collectAsState()
     val shareUri by RootDeepLinkState.pendingShareUri.collectAsState()
-    var directIGPayload by remember { mutableStateOf<DirectIGDropPayload?>(null) }
     val canHandleDeepLinks = ageConfirmed && onboardingCompleted && licenseActivated && passcodeChoiceCompleted && !isLocked
-
-    LaunchedEffect(isLocked) {
-        if (isLocked) directIGPayload = null
-    }
-
-    LaunchedEffect(directIGId, canHandleDeepLinks) {
-        if (!canHandleDeepLinks) return@LaunchedEffect
-        val id = directIGId ?: return@LaunchedEffect
-        RootDeepLinkState.pendingDirectIGDropId.value = null
-        directIGPayload = ShareService.fetchDirectIGDrop(id)
-    }
 
     LaunchedEffect(shareUri, canHandleDeepLinks) {
         if (!canHandleDeepLinks) return@LaunchedEffect
@@ -222,12 +199,6 @@ fun RootView() {
                     }
                 }
             }
-        }
-    }
-
-    if (canHandleDeepLinks) {
-        directIGPayload?.let { payload ->
-            IGDirectSendSheet(payload = payload, onDismiss = { directIGPayload = null })
         }
     }
 }
@@ -304,9 +275,6 @@ fun GoonedMainShell() {
     val pixivFanboxModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FANBOX)) }
     val pixivBookmarksModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }
     val pixivUgoiraModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.UGOIRA)) }
-    val igReelsModel = remember { FeedModel(FeedSource.IGReels) }
-    val igFollowingModel = remember { FeedModel(FeedSource.IGFollowing) }
-    val igSavedModel = remember { FeedModel(FeedSource.IGSaved) }
     val ofForYouModel = remember { FeedModel(FeedSource.OFForYou) }
     val ofTrendingModel = remember { FeedModel(FeedSource.OFTrending) }
     val ofLatestModel = remember { FeedModel(FeedSource.OFLatest) }
@@ -326,11 +294,10 @@ fun GoonedMainShell() {
     var lastRedditChannel by remember { mutableStateOf(HomeChannel.REDDIT_HOME) }
     var lastR34Channel by remember { mutableStateOf(HomeChannel.RULE34) }
     var lastPixivChannel by remember { mutableStateOf(HomeChannel.PIXIV_FOR_YOU) }
-    var lastIGChannel by remember { mutableStateOf(HomeChannel.IG_REELS) }
     var lastOFChannel by remember { mutableStateOf(HomeChannel.OF_FOR_YOU) }
     var lastLongChannel by remember { mutableStateOf(HomeChannel.LONG_ALL) }
     var showR34GridMode by remember { mutableStateOf(false) }
-    val r34GridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+    val r34GridStates = remember { mutableMapOf<HomeChannel, androidx.compose.foundation.lazy.grid.LazyGridState>() }
     val vibeMode by SmartTasteEngine.shared.vibeMode.collectAsState()
 
     var activeTab by remember { mutableStateOf(GoonedDockTab.HOME) }
@@ -339,7 +306,6 @@ fun GoonedMainShell() {
     var creatorGridSource by remember { mutableStateOf<FeedSource?>(null) }
     var showSettingsModal by remember { mutableStateOf(false) }
     var showXLogin by remember { mutableStateOf(false) }
-    var showIGLogin by remember { mutableStateOf(false) }
     var showRedditLogin by remember { mutableStateOf(false) }
     var showPixivLogin by remember { mutableStateOf(false) }
     var showR34Key by remember { mutableStateOf(false) }
@@ -361,7 +327,7 @@ fun GoonedMainShell() {
 
     // Live taste-change observers: immediately re-rank, purge suppressed items & fetch fresh candidates (A6)
     LaunchedEffect(userData.algorithm.boostedTags, userData.algorithm.blockedTags) {
-        for (m in listOf(forYouModel, xForYouModel, r34Model, igReelsModel, ofForYouModel, longAllModel)) {
+        for (m in listOf(forYouModel, xForYouModel, r34Model, ofForYouModel, longAllModel)) {
             m.purgeSuppressedItems()
             m.refreshTailForUpdatedTaste(fetchFresh = true)
         }
@@ -391,9 +357,6 @@ fun GoonedMainShell() {
         HomeChannel.PIXIV_FANBOX -> pixivFanboxModel
         HomeChannel.PIXIV_BOOKMARKS -> pixivBookmarksModel
         HomeChannel.PIXIV_UGOIRA -> pixivUgoiraModel
-        HomeChannel.IG_REELS -> igReelsModel
-        HomeChannel.IG_FOLLOWING -> igFollowingModel
-        HomeChannel.IG_SAVED -> igSavedModel
         HomeChannel.OF_FOR_YOU -> ofForYouModel
         HomeChannel.OF_TRENDING -> ofTrendingModel
         HomeChannel.OF_LATEST -> ofLatestModel
@@ -448,13 +411,12 @@ fun GoonedMainShell() {
         }
     }
 
-    val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showIGLogin || showRedditLogin || showPixivLogin || showR34Key ||
+    val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
         showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     BackHandler(enabled = hasAnyOverlayOrBack) {
         when {
             showXLogin -> showXLogin = false
-            showIGLogin -> showIGLogin = false
             showRedditLogin -> showRedditLogin = false
             showPixivLogin -> showPixivLogin = false
             showR34Key -> showR34Key = false
@@ -467,20 +429,23 @@ fun GoonedMainShell() {
     }
 
     fun isCreatorProfile(src: FeedSource): Boolean = when (src) {
-        is FeedSource.User, is FeedSource.XUser, is FeedSource.IGUser, is FeedSource.OFCreator, is FeedSource.Subreddit -> true
+        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit -> true
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
     }
 
     fun switchToChannel(target: HomeChannel, model: FeedModel, forceReload: Boolean) {
         val alreadyHere = activeChannel == target && activeTab == GoonedDockTab.HOME
+        val prevChannel = activeChannel
         backStack.clear()
         activeChannel = target
         when (target) {
             HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES -> lastXChannel = target
-            HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED -> lastR34Channel = target
+            HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED -> {
+                if (prevChannel != target) Rule34API.resetTagCursors()
+                lastR34Channel = target
+            }
             HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA -> lastPixivChannel = target
-            HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED -> lastIGChannel = target
             HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS -> lastOFChannel = target
             HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG -> lastLongChannel = target
             else -> {}
@@ -508,9 +473,6 @@ fun GoonedMainShell() {
             FeedSource.RedditPopular -> { lastRedditChannel = HomeChannel.REDDIT_POPULAR; switchToChannel(HomeChannel.REDDIT_POPULAR, redditPopularModel, forceReload) }
             FeedSource.RedditSaved -> { lastRedditChannel = HomeChannel.REDDIT_SAVED; switchToChannel(HomeChannel.REDDIT_SAVED, redditSavedModel, forceReload) }
             FeedSource.RedditUpvoted -> { lastRedditChannel = HomeChannel.REDDIT_UPVOTED; switchToChannel(HomeChannel.REDDIT_UPVOTED, redditUpvotedModel, forceReload) }
-            FeedSource.IGReels -> switchToChannel(HomeChannel.IG_REELS, igReelsModel, forceReload)
-            FeedSource.IGFollowing -> switchToChannel(HomeChannel.IG_FOLLOWING, igFollowingModel, forceReload)
-            FeedSource.IGSaved -> switchToChannel(HomeChannel.IG_SAVED, igSavedModel, forceReload)
             FeedSource.OFForYou -> switchToChannel(HomeChannel.OF_FOR_YOU, ofForYouModel, forceReload)
             FeedSource.OFTrending -> switchToChannel(HomeChannel.OF_TRENDING, ofTrendingModel, forceReload)
             FeedSource.OFLatest -> switchToChannel(HomeChannel.OF_LATEST, ofLatestModel, forceReload)
@@ -570,16 +532,6 @@ fun GoonedMainShell() {
         }
     }
 
-    fun selectIGOrLogin(src: FeedSource) {
-        if (UserStore.shared.data.value.igSession.isConnected) {
-            selectFeed(src)
-        } else {
-            if (!isCreatorProfile(src)) selectFeed(src)
-            pendingFeedAfterLogin = src
-            showIGLogin = true
-        }
-    }
-
     fun selectRedditOrLogin(src: FeedSource) {
         if (UserStore.shared.data.value.redditSession.isConnected) {
             selectFeed(src)
@@ -619,17 +571,15 @@ fun GoonedMainShell() {
     val isRedditGroup = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)
     val isRule34Group = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
     val isPixivGroup = activeChannel in setOf(HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA)
-    val isIGGroup = activeChannel in setOf(HomeChannel.IG_REELS, HomeChannel.IG_FOLLOWING, HomeChannel.IG_SAVED)
     val isOFGroup = activeChannel in setOf(HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS)
     val isLongGroup = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        // Attached invisible WebView host so Android Chromium runs XWebEngine & InstagramWebEngine unthrottled
+        // Attached invisible WebView host so Android Chromium runs XWebEngine unthrottled
         AndroidView(
             factory = { ctx2 ->
                 FrameLayout(ctx2).apply {
                     XWebEngine.attachHost(this)
-                    InstagramWebEngine.attachHost(this)
                 }
             },
             modifier = Modifier.size(1.dp).alpha(0.01f)
@@ -642,7 +592,6 @@ fun GoonedMainShell() {
             HomeChannel.REDDIT_HOME,
             HomeChannel.RULE34,
             HomeChannel.PIXIV_FOR_YOU,
-            HomeChannel.IG_REELS,
             HomeChannel.OF_FOR_YOU,
             HomeChannel.LONG_ALL,
             HomeChannel.LONG_EROME
@@ -674,7 +623,6 @@ fun GoonedMainShell() {
                                     isRedditGroup -> HomeChannel.REDDIT_HOME
                                     isRule34Group -> HomeChannel.RULE34
                                     isPixivGroup -> HomeChannel.PIXIV_FOR_YOU
-                                    isIGGroup -> HomeChannel.IG_REELS
                                     isOFGroup -> HomeChannel.OF_FOR_YOU
                                     isLongGroup -> HomeChannel.LONG_ALL
                                     else -> activeChannel
@@ -690,7 +638,6 @@ fun GoonedMainShell() {
                                             HomeChannel.REDDIT_HOME -> selectRedditOrLogin(FeedSource.RedditHome)
                                             HomeChannel.RULE34 -> selectFeed(FeedSource.Rule34(""))
                                             HomeChannel.PIXIV_FOR_YOU -> selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU))
-                                            HomeChannel.IG_REELS -> selectIGOrLogin(FeedSource.IGReels)
                                             HomeChannel.OF_FOR_YOU -> selectFeed(FeedSource.OFForYou)
                                             HomeChannel.LONG_ALL -> selectFeed(FeedSource.LongVideos(LongVideoSite.ALL))
                                             HomeChannel.LONG_EROME -> selectFeed(FeedSource.LongVideos(LongVideoSite.EROME))
@@ -708,18 +655,18 @@ fun GoonedMainShell() {
             key(activeChannel) {
                 FeedView(
                     model = activeModel,
-                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showIGLogin && !showRedditLogin && !showPixivLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
+                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showRedditLogin && !showPixivLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
                     targetPostId = slotPostIDs[activeChannel],
                     onCurrentPostChanged = { slotPostIDs[activeChannel] = it },
                     onOpenCategories = { activeTab = GoonedDockTab.BROWSE },
                     onSelectSubreddit = { selectFeed(FeedSource.Subreddit(it)) },
                     onSelectUser = { selectFeed(FeedSource.User(it)) },
                     onSelectXUser = { selectXOrLogin(FeedSource.XUser(it)) },
-                    onSelectIGUser = { selectIGOrLogin(FeedSource.IGUser(it)) },
                     onSelectRule34Tag = { selectFeed(FeedSource.Rule34(it)) },
                     onSelectOFCreator = { id, h -> selectFeed(FeedSource.OFCreator(id, h, null)) },
+                    onSelectPixivUser = { uid, name -> selectFeed(FeedSource.PixivUser(uid, name)) },
+                    onSelectFanboxCreator = { cid, name -> selectFeed(FeedSource.FanboxCreator(cid, name)) },
                     onConnectX = { pendingFeedAfterLogin = if (activeModel.source.value.isXFeed) activeModel.source.value else FeedSource.XForYou; showXLogin = true },
-                    onConnectIG = { pendingFeedAfterLogin = if (activeModel.source.value.isIGFeed) activeModel.source.value else FeedSource.IGReels; showIGLogin = true },
                     onConnectReddit = { pendingFeedAfterLogin = if (activeModel.source.value.isRedditPersonalFeed) activeModel.source.value else FeedSource.RedditHome; showRedditLogin = true },
                     onConnectPixiv = { pendingFeedAfterLogin = if (activeModel.source.value.isPixivFeed) activeModel.source.value else FeedSource.PixivSub(PixivSubTab.FOR_YOU); showPixivLogin = true }
                 )
@@ -815,16 +762,6 @@ fun GoonedMainShell() {
                             }) {
                                 BrandLogoPixiv(26.dp, active = isPixivGroup, connected = userData.pixivSession.isConnected)
                             }
-                            ChannelIconTab(active = isIGGroup, onClick = {
-                                val target = when (lastIGChannel) {
-                                    HomeChannel.IG_FOLLOWING -> FeedSource.IGFollowing
-                                    HomeChannel.IG_SAVED -> FeedSource.IGSaved
-                                    else -> FeedSource.IGReels
-                                }
-                                selectIGOrLogin(target)
-                            }) {
-                                BrandLogoInstagram(26.dp, active = isIGGroup, connected = userData.igSession.isConnected)
-                            }
                             ChannelIconTab(active = isOFGroup, onClick = {
                                 val target = when (lastOFChannel) {
                                     HomeChannel.OF_TRENDING -> FeedSource.OFTrending
@@ -891,11 +828,6 @@ fun GoonedMainShell() {
                         Triple("FANBOX", activeChannel == HomeChannel.PIXIV_FANBOX, { selectFeed(FeedSource.PixivSub(PixivSubTab.FANBOX)) }),
                         Triple("Bookmarks", activeChannel == HomeChannel.PIXIV_BOOKMARKS, { selectFeed(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }),
                         Triple("Ugoira", activeChannel == HomeChannel.PIXIV_UGOIRA, { selectFeed(FeedSource.PixivSub(PixivSubTab.UGOIRA)) })
-                    )
-                    isIGGroup -> listOf(
-                        Triple("Reels", activeChannel == HomeChannel.IG_REELS, { selectIGOrLogin(FeedSource.IGReels) }),
-                        Triple("Following", activeChannel == HomeChannel.IG_FOLLOWING, { selectIGOrLogin(FeedSource.IGFollowing) }),
-                        Triple("Saved", activeChannel == HomeChannel.IG_SAVED, { selectIGOrLogin(FeedSource.IGSaved) })
                     )
                     isOFGroup -> listOf(
                         Triple("For You", activeChannel == HomeChannel.OF_FOR_YOU, { selectFeed(FeedSource.OFForYou) }),
@@ -1112,7 +1044,6 @@ fun GoonedMainShell() {
                     isPixivGroup -> BrowseScope.PIXIV
                     isXGroup -> BrowseScope.X
                     isRedditGroup -> BrowseScope.REDDIT
-                    isIGGroup -> BrowseScope.IG
                     activeChannel == HomeChannel.LONG_EROME -> BrowseScope.EROME
                     isLongGroup -> BrowseScope.LONG_VIDEOS
                     else -> BrowseScope.ALL
@@ -1123,7 +1054,6 @@ fun GoonedMainShell() {
                     onSelectFeed = { src ->
                         when {
                             src.isXFeed -> selectXOrLogin(src)
-                            src.isIGFeed -> selectIGOrLogin(src)
                             src.isRedditPersonalFeed -> selectRedditOrLogin(src)
                             else -> selectFeed(src)
                         }
@@ -1136,7 +1066,6 @@ fun GoonedMainShell() {
                         activeTab = GoonedDockTab.HOME
                     },
                     onConnectX = { pendingFeedAfterLogin = FeedSource.XForYou; showXLogin = true },
-                    onConnectIG = { pendingFeedAfterLogin = FeedSource.IGReels; showIGLogin = true },
                     onSetupR34Key = { showR34Key = true }
                 )
             }
@@ -1145,13 +1074,11 @@ fun GoonedMainShell() {
                 onSelectFeed = { src ->
                     when {
                         src.isXFeed -> selectXOrLogin(src)
-                        src.isIGFeed -> selectIGOrLogin(src)
                         src.isRedditPersonalFeed -> selectRedditOrLogin(src)
                         else -> selectFeed(src)
                     }
                 },
-                onConnectX = { pendingFeedAfterLogin = FeedSource.XForYou; showXLogin = true },
-                onConnectIG = { pendingFeedAfterLogin = FeedSource.IGReels; showIGLogin = true }
+                onConnectX = { pendingFeedAfterLogin = FeedSource.XForYou; showXLogin = true }
             )
             else -> {}
         }
@@ -1208,20 +1135,25 @@ fun GoonedMainShell() {
             }
         }
 
-        // R7: Main Rule34 Grid View preserving scroll position on Back! (Full-bleed opaque black behind status bar)
+        // R7: Main Rule34 Grid View preserving scroll position per sub-tab! (Full-bleed opaque black behind status bar)
         if (showR34GridMode && isRule34Group) {
+            val subGridState = r34GridStates.getOrPut(activeChannel) {
+                androidx.compose.foundation.lazy.grid.LazyGridState()
+            }
             Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                CreatorProfileGridView(
-                    source = activeModel.source.value,
-                    externalModel = activeModel,
-                    gridState = r34GridState,
-                    onClose = { showR34GridMode = false },
-                    onSelectPost = { post, _, _, _ ->
-                        slotPostIDs[activeChannel] = post.id
-                        showR34GridMode = false
-                        activeTab = GoonedDockTab.HOME
-                    }
-                )
+                key(activeChannel) {
+                    CreatorProfileGridView(
+                        source = activeModel.source.value,
+                        externalModel = activeModel,
+                        gridState = subGridState,
+                        onClose = { showR34GridMode = false },
+                        onSelectPost = { post, _, _, _ ->
+                            slotPostIDs[activeChannel] = post.id
+                            showR34GridMode = false
+                            activeTab = GoonedDockTab.HOME
+                        }
+                    )
+                }
             }
         }
 
@@ -1255,7 +1187,6 @@ fun GoonedMainShell() {
             GoonedSettingsModal(
                 onDismiss = { showSettingsModal = false },
                 onConnectX = { showSettingsModal = false; pendingFeedAfterLogin = null; showXLogin = true },
-                onConnectIG = { showSettingsModal = false; pendingFeedAfterLogin = null; showIGLogin = true },
                 onConnectReddit = { showSettingsModal = false; pendingFeedAfterLogin = null; showRedditLogin = true },
                 onConnectPixiv = { showSettingsModal = false; pendingFeedAfterLogin = null; showPixivLogin = true },
                 onSetupR34Key = { showSettingsModal = false; showR34Key = true }
@@ -1269,16 +1200,6 @@ fun GoonedMainShell() {
                     pendingFeedAfterLogin = null
                 },
                 onDismiss = { showXLogin = false }
-            )
-        }
-        if (showIGLogin) {
-            InstagramLoginSheet(
-                onConnected = {
-                    showIGLogin = false
-                    selectFeed(pendingFeedAfterLogin ?: FeedSource.IGReels, forceReload = true)
-                    pendingFeedAfterLogin = null
-                },
-                onDismiss = { showIGLogin = false }
             )
         }
         if (showRedditLogin) {
@@ -1385,10 +1306,9 @@ private fun FollowingPlatformFilterBar(
     val hasX = userData.followedXUsers.isNotEmpty() || userData.xSession.isConnected
     val hasReddit = userData.followedUsers.isNotEmpty() || userData.followedSubreddits.isNotEmpty() || userData.redditSession.isConnected
     val hasR34 = userData.savedRule34Tags.isNotEmpty()
-    val hasIG = userData.followedIGUsers.isNotEmpty() || userData.igSession.isConnected
     val hasOF = userData.followedOFCreators.isNotEmpty()
     val hasPixiv = userData.pixivSession.isConnected
-    val hasAnyPlatform = hasX || hasReddit || hasR34 || hasIG || hasOF || hasPixiv
+    val hasAnyPlatform = hasX || hasReddit || hasR34 || hasOF || hasPixiv
     if (!hasAnyPlatform) return
 
     val activeFilters = buildList {
@@ -1396,7 +1316,6 @@ private fun FollowingPlatformFilterBar(
         if (hasX) add(FollowingPlatformFilter.X)
         if (hasReddit) add(FollowingPlatformFilter.REDDIT)
         if (hasR34) add(FollowingPlatformFilter.RULE34)
-        if (hasIG) add(FollowingPlatformFilter.INSTAGRAM)
         if (hasOF) add(FollowingPlatformFilter.ONLYFANS)
         if (hasPixiv) add(FollowingPlatformFilter.PIXIV)
     }
@@ -1438,7 +1357,6 @@ private fun FollowingPlatformFilterBar(
                     FollowingPlatformFilter.X -> BrandLogoX(20.dp, active = isAct, connected = userData.xSession.isConnected)
                     FollowingPlatformFilter.REDDIT -> BrandLogoReddit(20.dp, active = isAct, connected = userData.redditSession.isConnected)
                     FollowingPlatformFilter.RULE34 -> BrandLogoRule34(20.dp, active = isAct)
-                    FollowingPlatformFilter.INSTAGRAM -> BrandLogoInstagram(20.dp, active = isAct, connected = userData.igSession.isConnected)
                     FollowingPlatformFilter.ONLYFANS -> BrandLogoOnlyFans(20.dp, active = isAct)
                     FollowingPlatformFilter.PIXIV -> BrandLogoPixiv(20.dp, active = isAct, connected = userData.pixivSession.isConnected)
                 }

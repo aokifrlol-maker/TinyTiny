@@ -1,9 +1,9 @@
-# TinyTiny — Exhaustive Full-Stack Codebase Audit (`Issues.md`)
+# FapFeed — Exhaustive Full-Stack Codebase Audit (`Issues.md`)
 
 **Audit Date:** 2026-11-27  
 **Repository Baseline:** `HEAD` (`f7bb9f1`, `v1.7.0`)  
 **Scope:** 100% line-by-line review of every source, config, backend, and CI/CD file (~38,000+ lines):
-- **iOS (`TinyTiny/`):** 20 Swift files (`TinyTinyApp.swift`, `FeedView.swift`, `Screens.swift`, `Theme.swift`, `OfflineManager.swift`, `Models.swift`, `UserStore.swift`, `FeedModel.swift`, `SmartTasteEngine.swift`, `CryptoBox.swift`, `Security.swift`, `LicenseManager.swift`, `ShareService.swift`, `API.swift`, `XService.swift`, `InstagramService.swift`, `RedditService.swift`, `OnlyFansService.swift`, `Rule34Service.swift`, `LongVideoService.swift`)
+- **iOS (`FapFeed/`):** 20 Swift files (`FapFeedApp.swift`, `FeedView.swift`, `Screens.swift`, `Theme.swift`, `OfflineManager.swift`, `Models.swift`, `UserStore.swift`, `FeedModel.swift`, `SmartTasteEngine.swift`, `CryptoBox.swift`, `Security.swift`, `LicenseManager.swift`, `ShareService.swift`, `API.swift`, `XService.swift`, `InstagramDo Service.swift`, `RedditService.swift`, `OnlyFansService.swift`, `Rule34Service.swift`, `LongVideoService.swift`)
 - **Android (`APK VERSION/`):** 21 Kotlin files + `AndroidManifest.xml`, `app/build.gradle.kts`, `proguard-rules.pro`, `network_security_config.xml`
 - **Backend & Telegram Bot:** `backend/license-worker.js` (3,005 lines), `backend/wrangler.toml`
 - **CI/CD & Build:** `.github/workflows/build.yml`, `.github/workflows/build-apk.yml`, `project.yml`
@@ -26,7 +26,7 @@
 
 ### Top 10 "Drop Everything" Showstoppers
 1. **Unauthenticated Backend DoS & Admin Abuse (`backend/license-worker.js:2294, 2764`):** `POST /v1/admin/deliver-builds` has **zero authentication**, and `/v1/report-error` lets ~500 unauthenticated requests exhaust Cloudflare KV's 1,000 writes/day free-tier limit, bricking licensing, backups, shares, and Watchit globally.
-2. **Complete Passcode Lock Bypasses on iOS & Android (`Security.swift:1079`, `LicenseManager.swift:386`, `MainActivity.kt:164, 208`, `TinyTinyApp.swift:140`):** iOS "Forgot Passcode?" accepts *any* valid license key to unlock a victim's vault; deep links (`tinytiny://`) render `IGDirectSendSheet` directly on top of `LockView` on both platforms; and 4-digit PIN lockouts reset on app restart/rotation.
+2. **Complete Passcode Lock Bypasses on iOS & Android (`Security.swift:1079`, `LicenseManager.swift:386`, `MainActivity.kt:164, 208`, `FapFeedApp.swift:140`):** iOS "Forgot Passcode?" accepts *any* valid license key to unlock a victim's vault; deep links (`tinytiny://`) render `IGDirectSendSheet` directly on top of `LockView` on both platforms; and 4-digit PIN lockouts reset on app restart/rotation.
 3. **Silent Local Vault Wipe via Keychain / `EncryptedSharedPreferences` Races (`CryptoBox.swift:18-51`, `CryptoBox.kt:37-97`):** Transient Keychain/Keystore errors trigger generation of a brand-new 256-bit key (overwriting the old key on iOS or falling back to plaintext prefs on Android), causing `UserStore`/`SmartTasteEngine` to fail decryption and overwrite `gooned_userdata.json` with empty data.
 4. **iOS ↔ Android Cloud Sync Mutual Destruction (`SmartTasteEngine.swift:881`, `SmartTasteEngine.kt:794`):** Both platforms blindly overwrite `state = imported` on cloud restore. Because iOS and Android store different visual-taste/source fields, syncing iOS wipes Android's visual vectors & Rule34/LongVideo toggles, and syncing Android wipes iOS's Vision neural prints.
 5. **Broken iOS Bottom Video Scrubber & Android Bulk Gallery Save (`FeedView.swift:1298, 2542`, `OfflineManager.kt:96`, `Screens.kt:1045`):** Touching the iOS bottom scrubber unmounts `PlayerScrubberBar` mid-drag; Android's bulk "Save to Photos" runs synchronous OkHttp on `Dispatchers.Main` (`NetworkOnMainThreadException` silently swallowed -> `"Saved 0 to Gallery"`).
@@ -34,7 +34,7 @@
 7. **"Zero-Knowledge" Cloud Backup Illusion (`LicenseManager.swift:394`, `LicenseManager.kt:389`):** Backup AES-256-GCM keys are derived via fast HKDF from `licenseKey`, which is sent in plaintext to the Worker in the same request — exposing X/IG/Reddit session cookies, Rule34 keys, and Seedr master keys to anyone with KV access or an unbound multi-device key slot (`license-worker.js:139-160`).
 8. **iOS & Android OOM Crashes on File Drops, Bulk Exports, & IG DM Video Sends (`ShareService.swift:75`, `ShareService.kt:89`, `InstagramService.kt:590`, `Screens.swift:1565`, `license-worker.js:2499`):** Full 90MB–150MB videos are buffered into RAM (up to 270MB–500MB heap spikes) instead of streaming to/from disk or R2.
 9. **WebView Memory Leaks, JS Injection, & Broken Pagination in X / Instagram / Reddit (`XService.swift`, `InstagramService.swift`, `RedditService.swift`, `XService.kt`, `InstagramService.kt`):** Duplicate hidden `WKWebView`s on iOS, unleaked `AndroidView` WebViews on Android, unescaped JS string interpolation in authenticated `x.com`/`instagram.com` origins, `seen.add(gid) && seen.add(dedupeKey)` dropping valid posts on Android, and `RedditPersonalAPI.verifyUsername` hitting Fastly 403 WAF on iOS.
-10. **Android App-Wide Recomposition Storm & Double-Caching (`MainActivity.kt:157`, `FeedView.kt:103, 429`, `TinyTinyApplication.kt:25-55`):** Collecting monolithic `UserStore.data` in `RootView` + `GoonedMainShell` + `FeedView` + 3 `GoonedReelCell`s recomposes the entire app tree on every swipe/loop/download tick; ExoPlayer stacks 250MB `SimpleCache` on top of 150MB OkHttp `Cache` and steals audio focus even when muted.
+10. **Android App-Wide Recomposition Storm & Double-Caching (`MainActivity.kt:157`, `FeedView.kt:103, 429`, `FapFeedApplication.kt:25-55`):** Collecting monolithic `UserStore.data` in `RootView` + `GoonedMainShell` + `FeedView` + 3 `GoonedReelCell`s recomposes the entire app tree on every swipe/loop/download tick; ExoPlayer stacks 250MB `SimpleCache` on top of 150MB OkHttp `Cache` and steals audio focus even when muted.
 
 ---
 
@@ -43,7 +43,7 @@
 These bugs only become visible when tracing data flows across **iOS ↔ Android ↔ Cloudflare Worker ↔ Telegram Bot ↔ CI/CD**.
 
 ### XS-1. [CRITICAL] iOS ↔ Android Cloud Backup Mutual Wipe of Visual Taste & Source Toggles
-- **Files:** `TinyTiny/LicenseManager.swift:639`, `TinyTiny/SmartTasteEngine.swift:29-58, 881-886` ↔ `APK VERSION/.../LicenseManager.kt:618`, `APK VERSION/.../SmartTasteEngine.kt:35-42, 75-76, 794-799`
+- **Files:** `FapFeed/LicenseManager.swift:639`, `FapFeed/SmartTasteEngine.swift:29-58, 881-886` ↔ `APK VERSION/.../LicenseManager.kt:618`, `APK VERSION/.../SmartTasteEngine.kt:35-42, 75-76, 794-799`
 - **Interaction:** Both clients call `SmartTasteEngine.shared.applyImportedBackup(backup.tasteV2)` which blindly executes `state = imported`.
   - iOS `TasteV2Data` contains `positiveVisualPrints`/`negativeVisualPrints` (Apple Vision), which Android does not model (or preserves only if `lastRemoteBackupJson` wasn't cleared).
   - Android `TasteV2Data` contains `androidPosVisualVectors`, `androidNegVisualVectors`, `includeRule34`, and `includeLongVideos`, which iOS does not model.
@@ -51,7 +51,7 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 - **Fix:** Replace `applyImportedBackup` with a true field-level `mergeImportedBackup` on both platforms (unioning dislike/suppression sets, merging numeric counters/weights by max magnitude, preserving platform-specific visual vectors/prints when absent in remote JSON, and hydrating `VisualTasteAnalyzer` on iOS).
 
 ### XS-2. [CRITICAL] Cross-Platform Tombstone & Last-Item Deletion Resurrection + Selective Wipe Reversal
-- **Files:** `TinyTiny/UserStore.swift:136, 233-319, 570-576`, `TinyTiny/LicenseManager.swift:512-615, 723-738` ↔ `APK VERSION/.../UserStore.kt:123, 441-462, 818-860`, `APK VERSION/.../LicenseManager.kt:508-678`
+- **Files:** `FapFeed/UserStore.swift:136, 233-319, 570-576`, `FapFeed/LicenseManager.swift:512-615, 723-738` ↔ `APK VERSION/.../UserStore.kt:123, 441-462, 818-860`, `APK VERSION/.../LicenseManager.kt:508-678`
 - **Interaction:**
   1. `localAddedTimestamps` is in-memory only on **both** platforms; restarting before sync lets an older remote tombstone delete a newer re-like/re-follow.
   2. Deleting the **last** liked/followed item makes `hasAnyData`/`hasData` evaluate to `false`, so `syncBidirectionalBackup()` skips uploading the tombstone — the item resurrects on the next sync.
@@ -61,7 +61,7 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 - **Fix:** Persist `addedLikedIDs`/`addedDownloadedIDs`/`addedFollows` timestamps inside `UserData` (true LWW); include tombstone non-emptiness and `redditSession`/`r34Credentials` in `hasAnyData`/`isTrulyEmpty`; use `removed.id` for OF tombstones; record tombstones during `performSelectiveWipe()`.
 
 ### XS-3. [CRITICAL] "Zero-Knowledge" Cloud Backup Key Is Server-Known + Unbound Device Slot Read/Write
-- **Files:** `TinyTiny/LicenseManager.swift:394-404, 430-434` ↔ `APK VERSION/.../LicenseManager.kt:389-404, 436-441` ↔ `backend/license-worker.js:139-160, 2330-2368`
+- **Files:** `FapFeed/LicenseManager.swift:394-404, 430-434` ↔ `APK VERSION/.../LicenseManager.kt:389-404, 436-441` ↔ `backend/license-worker.js:139-160, 2330-2368`
 - **Interaction:** Both apps derive the AES-256-GCM backup key via `HKDF-SHA256(licenseKey)` and send `licenseKey` in plaintext in the same request to `/v1/backup`. Meanwhile, `validateRecordAccess` on the Worker allows *any* unknown `deviceId` to read/overwrite `/v1/backup` and `/v1/backup/get` whenever `devices.length < maxDevices` without binding the device.
 - **Impact:** Anyone with KV access or a shared/leaked multi-device key (with 1 free slot) can silently decrypt all X/IG/Reddit session cookies, Rule34 keys, Seedr master keys, and likes.
 - **Fix:** Require `requireBoundDevice: true` on `/v1/verify` and `/v1/backup*` in `license-worker.js`; stop storing plaintext social cookies in `UserData` (keep them in device Keychain/Keystore), or derive backup encryption keys from a separate user passphrase never sent to the server.
@@ -69,12 +69,12 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 ### XS-4. [CRITICAL] Broken CI/CD → GitHub Releases → Telegram Binary Delivery Pipeline
 - **Files:** `.github/workflows/build.yml:3-61`, `.github/workflows/build-apk.yml:1-37`, `project.yml:9-10`, `APK VERSION/app/build.gradle.kts:24-32`, `backend/license-worker.js:200-234, 571-606, 2788-2803`
 - **Interaction:**
-  1. `build-apk.yml` never publishes `TinyTiny.apk` to the `latest` GitHub Release; `license-worker.js:572` fetches a stale git file (`raw.githubusercontent.com/.../APK%20VERSION/TinyTiny.apk`).
-  2. `build.yml` has no `branches:`/`paths:`/`concurrency:` filter, so concurrent pushes clobber `latest/TinyTiny.ipa`.
+  1. `build-apk.yml` never publishes `FapFeed.apk` to the `latest` GitHub Release; `license-worker.js:572` fetches a stale git file (`raw.githubusercontent.com/.../APK%20VERSION/FapFeed.apk`).
+  2. `build.yml` has no `branches:`/`paths:`/`concurrency:` filter, so concurrent pushes clobber `latest/FapFeed.ipa`.
   3. `project.yml` hardcodes `MARKETING_VERSION: "1.0"` and `CURRENT_PROJECT_VERSION: "1"`, breaking the Worker's `/minversion` enforcement for all iOS builds.
   4. `autoDeliverLatestBuildsToTelegram` writes `builds:last_notified_sha` **before** uploading; `sendTelegramBinaryFile` buffers entire binaries into 128MB Worker RAM / Telegram's 50MB limit and callers silently ignore `{ apk, ipa }` failure flags.
   5. Cron polls `api.github.com` unauthenticated every 2 minutes (720 req/day on shared Cloudflare IP -> frequent HTTP 403 rate limits).
-- **Fix:** Publish `TinyTiny.apk` to `latest` Release in `build-apk.yml`; update `apkUrl` in Worker; add `branches`/`paths`/`concurrency` to both workflows; inject version/build numbers in CI; check `Content-Length < 49MB` before Telegram upload; persist `builds:last_notified_sha` only on success; pass `GITHUB_TOKEN`.
+- **Fix:** Publish `FapFeed.apk` to `latest` Release in `build-apk.yml`; update `apkUrl` in Worker; add `branches`/`paths`/`concurrency` to both workflows; inject version/build numbers in CI; check `Content-Length < 49MB` before Telegram upload; persist `builds:last_notified_sha` only on success; pass `GITHUB_TOKEN`.
 
 ### XS-5. [CRITICAL] Missing `DIRECT_R2` Binding in `wrangler.toml` Will Break All `/v1/direct/*` & `/d/*` Routes on Next Deploy
 - **Files:** `backend/wrangler.toml:1-10` ↔ `backend/license-worker.js:2464-2651`
@@ -82,7 +82,7 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 - **Fix:** Add `[[r2_buckets]] binding = "DIRECT_R2" bucket_name = "<bucket>"` to `backend/wrangler.toml`.
 
 ### XS-6. [CRITICAL] Encrypted Share (`TTDROP`) Cross-Platform Incompatibilities & Seedr Leak
-- **Files:** `TinyTiny/ShareService.swift:40, 54, 154, 192-224` ↔ `APK VERSION/.../ShareService.kt:54, 214-240, 254-303` ↔ `backend/license-worker.js:1875, 1993, 2371-2426`
+- **Files:** `FapFeed/ShareService.swift:40, 54, 154, 192-224` ↔ `APK VERSION/.../ShareService.kt:54, 214-240, 254-303` ↔ `backend/license-worker.js:1875, 1993, 2371-2426`
 - **Interaction:**
   1. iOS emits `tinytiny://drop/<id>#k=<key>` even though its UI promises a browser-playable web link (`https://.../s/<id>#k=<key>`).
   2. iOS sends small files via `inlineBase64`, but Android `ShareService.kt:254-303` never reads `payload.inlineBase64` -> iOS-to-Android inline drops fail with `"Shared drop has no playable content."`.
@@ -91,29 +91,29 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 - **Fix:** Align on `https://.../s/<id>#k=<key>`, implement `inlineBase64` on Android, validate `shareId` with `^[A-Za-z0-9_-]{4,64}$`, enforce `requireDeviceId: true` + `cipher` size cap + Seedr TTL cleanup in the Worker.
 
 ### XS-7. [CRITICAL] Seedr Master Key Auto-Generation Race Permanently Breaks Cross-Device Seedr Decryption
-- **Files:** `TinyTiny/CryptoBox.swift:43-51, 76-81`, `TinyTiny/LicenseManager.swift:640` ↔ `APK VERSION/.../CryptoBox.kt:82-97, 114-123`, `APK VERSION/.../LicenseManager.kt:619`
+- **Files:** `FapFeed/CryptoBox.swift:43-51, 76-81`, `FapFeed/LicenseManager.swift:640` ↔ `APK VERSION/.../CryptoBox.kt:82-97, 114-123`, `APK VERSION/.../LicenseManager.kt:619`
 - **Interaction:** If Device B triggers `seedrVaultKey()` (e.g. during an upload/export) before pulling Device A's backup, Device B generates a random local key. Later, `restoreSeedrMasterKeyIfMissing()` sees an existing key and refuses to overwrite it — permanently desynchronizing Seedr encryption keys across devices.
 - **Fix:** Track whether the local Seedr key has actually encrypted any Seedr upload; if unused (or on `isTrulyEmpty` restore), allow overwriting it with the restored backup's `seedrMasterKey`.
 
 ### XS-8. [HIGH] Cross-Platform Reddit Feed & Auth Breakdown (`homeFeed`/`popularFeed` Aliases, WAF 403, Cursor Collisions)
-- **Files:** `TinyTiny/RedditService.swift:45-56, 131, 425-441`, `TinyTiny/FeedModel.swift:924, 949, 1042-1044` ↔ `APK VERSION/.../RedditService.kt:57-59`, `APK VERSION/.../FeedModel.kt:800`, `APK VERSION/.../MainActivity.kt:769`, `APK VERSION/.../FeedView.kt:1557`
+- **Files:** `FapFeed/RedditService.swift:45-56, 131, 425-441`, `FapFeed/FeedModel.swift:924, 949, 1042-1044` ↔ `APK VERSION/.../RedditService.kt:57-59`, `APK VERSION/.../FeedModel.kt:800`, `APK VERSION/.../MainActivity.kt:769`, `APK VERSION/.../FeedView.kt:1557`
 - **Interaction:**
   - iOS `verifyUsername` only hits `www.reddit.com/api/me.json` (blocked by Fastly 403 WAF), stalling login completion; `homeFeed`/`followingFeed`/`popularFeed` all call `/best`; `FeedModel.swift` reuses `igMixAfterCursor` for Reddit Home and passes `after: nil` on every For You page.
   - Android `popularFeed` calls `/best` instead of `/r/popular`; `fetchBalancedForYou` ignores `fy.includeReddit` for personal Reddit; UI labels `REDDIT_POPULAR` as `"Following"` in the pill and `"Popular"` in `FeedStateView`.
 - **Fix:** Use `oauth.reddit.com/api/v1/me` first in iOS `verifyUsername`; give personal Reddit its own `redditMixAfterCursor` in iOS `FeedModel`; gate Android personal Reddit on `fy.includeReddit`; unify labels and endpoints.
 
 ### XS-9. [HIGH] Cross-Platform `MediaMetaRegistry` Unbounded Memory Growth & Cliff-Eviction
-- **Files:** `TinyTiny/Models.swift:398-406, 483-490` ↔ `APK VERSION/.../Models.kt:392-518`
+- **Files:** `FapFeed/Models.swift:398-406, 483-490` ↔ `APK VERSION/.../Models.kt:392-518`
 - **Interaction:** On iOS, eviction only runs when `fingerprints.count > 4000` (X only), so non-X sessions leak memory forever, and when X hits 4001 it calls `removeAll()`, nuking active Erome albums and video fallbacks mid-session. On Android, eviction only checks `tagsById.size > 4000`, leaking 9 other `ConcurrentHashMap`s.
 - **Fix:** Replace both with bounded LRU caches per map (evicting oldest 25% independently).
 
 ### XS-10. [HIGH] Hardcoded Shared Rule34.xxx Credentials in Both iOS & Android Binaries
-- **Files:** `TinyTiny/Rule34Service.swift:50-74` ↔ `APK VERSION/.../Rule34Service.kt:55-77`
+- **Files:** `FapFeed/Rule34Service.swift:50-74` ↔ `APK VERSION/.../Rule34Service.kt:55-77`
 - **Interaction:** Both apps embed the exact same static `user_id` and `api_key` behind a trivial 8-byte XOR mask. Extraction or rate-limit abuse bans Rule34.xxx for all users on both platforms simultaneously.
 - **Fix:** Proxy default Rule34 DAPI requests through the Cloudflare Worker (storing credentials in Wrangler secrets) or support remote key rotation via `/v1/config`.
 
 ### XS-11. [HIGH] Browse "Continue Watching" Ignores New Feed Kinds on Both iOS & Android
-- **Files:** `TinyTiny/Screens.swift:234-265` ↔ `APK VERSION/.../Screens.kt:656-688`
+- **Files:** `FapFeed/Screens.swift:234-265` ↔ `APK VERSION/.../Screens.kt:656-688`
 - **Interaction:** `FeedSource.swipeKey` writes `reddithome`, `redditpopular`, `redditsaved`, `redditupvoted`, `longvideos`, `longsearch`, `multisearch`, and `list`, but Browse's `Continue` handler omits 8 kinds on iOS and 5 kinds on Android, dumping users back into `For You`.
 - **Fix:** Map all `swipeKey.kind` values in both Browse overlays.
 
@@ -123,7 +123,7 @@ These bugs only become visible when tracing data flows across **iOS ↔ Android 
 - **Fix:** Use `formatOsLabel(...)` everywhere and store compact multi-device summaries in metadata.
 
 ### XS-13. [MEDIUM] Client-Side Clock Rollback Bypasses License Expiration on Both iOS & Android
-- **Files:** `TinyTiny/LicenseManager.swift:247-254, 349-384` ↔ `APK VERSION/.../LicenseManager.kt:206-214, 344-378`
+- **Files:** `FapFeed/LicenseManager.swift:247-254, 349-384` ↔ `APK VERSION/.../LicenseManager.kt:206-214, 344-378`
 - **Interaction:** Both apps validate expiry against mutable local wall-clock time, grant permanent access if `!isLifetime && expiresAt == nil`, and ignore non-200 revocations in `verifySilently()`.
 - **Fix:** Reject `!isLifetime && expiresAt == nil`, enforce an offline grace window + monotonic high-water timestamp, and handle HTTP 401/403 in `verifySilently()`.
 
@@ -154,17 +154,17 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 | **SEC-17** | `HIGH` | Android | `AndroidManifest.xml:20`, `network_security_config.xml:3-7` | Global cleartext HTTP allowed across all domains (`usesCleartextTraffic="true"`). |
 | **SEC-18** | `HIGH` | iOS / Android | `RedditService.swift:456-469`, `RedditService.kt:461-472` | `RedditLoginSheet.loadMagicLink` loads arbitrary `http://` clipboard URLs into authenticated WebView. |
 | **SEC-19** | `HIGH` | Android | `Security.kt:83-112` | Biometrics allows `BIOMETRIC_WEAK` (2D face) with non-crypto boolean callback. |
-| **SEC-20** | `MEDIUM` | iOS | `TinyTinyApp.swift:140-157` | `onOpenURL` presents sheets / handles shares while `LockView` is active. |
+| **SEC-20** | `MEDIUM` | iOS | `FapFeedApp.swift:140-157` | `onOpenURL` presents sheets / handles shares while `LockView` is active. |
 | **SEC-21** | `MEDIUM` | Backend | `license-worker.js:13-17, 2871-2955` | Wildcard CORS (`*`) on `/v1/backup*` & `/v1/direct/*`; public Seedr Watchit links never expire. |
 | **SEC-22** | `MEDIUM` | Android | `MainActivity.kt:76, 115-121` | `FLAG_SECURE` not updated immediately when toggling passcode settings. |
 | **SEC-23** | `MEDIUM` | iOS / Android | `ShareService.swift:266`, `ShareService.kt:279` | Plaintext decrypted media drops (`tt_drop_*`) leaked in temp/cache directories without cleanup or file protection. |
 
 ---
 
-## Section 3: iOS Exhaustive Audit (`TinyTiny/*.swift`)
+## Section 3: iOS Exhaustive Audit (`FapFeed/*.swift`)
 
 ### 3.1 UI, Video Playback, Gestures & Offline Vault
-*Files: `TinyTinyApp.swift`, `FeedView.swift`, `Screens.swift`, `Theme.swift`, `OfflineManager.swift`*
+*Files: `FapFeedApp.swift`, `FeedView.swift`, `Screens.swift`, `Theme.swift`, `OfflineManager.swift`*
 
 #### CRITICAL
 1. **Shared `isScrubbing` State Unmounts `PlayerScrubberBar` Mid-Drag (`FeedView.swift:1298, 1458-1660, 2255-2283, 2496-2552`)**
@@ -173,7 +173,7 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 2. **Synchronous Main-Thread Disk I/O & Lock Contention in `OfflineManager` (`OfflineManager.swift:29-95, 126-147, 382-401`; `Models.swift:222, 265, 284, 297`; `Screens.swift:1263, 2640`)**
    - **Cause:** `ensureIndexReady()` unlocks `indexLock` before calling `contentsOfDirectory`, racing with SwiftUI `body` reads on MainActor. `totalDiskUsageString()` runs `stat()` on every vault file synchronously inside `GoonedLikesView.body` and `GoonedSettingsModal.body` on every state change.
    - **Fix:** Serialize `ensureIndexReady()` cleanly off-main; cache `@Published var cachedDiskUsageString` recomputed in `Task.detached` on vault mutations only.
-3. **`HorizontalSwipeBridge` Leaks & Stacks `UISwipeGestureRecognizer`s + Hijacks Scrubbing/Albums (`TinyTinyApp.swift:447-461, 1712-1800`)**
+3. **`HorizontalSwipeBridge` Leaks & Stacks `UISwipeGestureRecognizer`s + Hijacks Scrubbing/Albums (`FapFeedApp.swift:447-461, 1712-1800`)**
    - **Cause:** Attached inside `.id(activeChannel)` with no `dismantleUIView`/`deinit`, accumulating orphaned recognizers on `uiView.superview` on every channel switch; `shouldRecognizeSimultaneouslyWith` unconditionally returns `true`.
    - **Fix:** Move outside `.id(activeChannel)`, remove recognizers in `dismantleUIView` + `deinit`, and return `false` for active `UILongPressGestureRecognizer`s and horizontal `UIScrollView`s.
 4. **Multi-Item Album (`TabView`) Double-Skips Slides, Lacks Video Loading/Error UI, & Breaks Hold HUD on Images (`FeedView.swift:1373-1395, 2284-2295, 2342-2423`)**
@@ -182,8 +182,8 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 5. **`PlayerModel` Lifecycle Bugs: Double `onClipEnded`, Premature `play()`, Deferred `replaceCurrentItem` Race, & Missing `deinit` (`FeedView.swift:449-473, 542-555, 603-619, 751-790`)**
    - **Cause:** `onClipEnded` fires at `ratio >= 0.97` (cutting off the last 18s of a 10-min video) AND again on `AVPlayerItemDidPlayToEndTime`; `advanceToNextCandidate()` calls `player.play()` before async `loadItemTask` attaches the new item; deferred `replaceCurrentItem(with: nil)` races with `retry()`; no `deinit`.
    - **Fix:** Remove the `0.97` trigger (use `AVPlayerItemDidPlayToEndTime` only); remove premature `player.play()`; clear current item synchronously on teardown; add `deinit`.
-6. **Background Task Expiration Crash (`0x8badf00d`) (`TinyTinyApp.swift:166-175`)**
-   - **Cause:** `beginBackgroundTask(withName: "TinyTinyCloudSync") {}` has an empty expiration handler that never calls `endBackgroundTask(bgId)`.
+6. **Background Task Expiration Crash (`0x8badf00d`) (`FapFeedApp.swift:166-175`)**
+   - **Cause:** `beginBackgroundTask(withName: "FapFeedCloudSync") {}` has an empty expiration handler that never calls `endBackgroundTask(bgId)`.
    - **Fix:** End `bgId` inside the expiration handler and merge the two duplicate `.onChange(of: phase)` modifiers (lines 132 & 158).
 
 #### HIGH
@@ -191,30 +191,30 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 8. **`GoonedLikesView.deleteSelected()` Deletes Camera Roll Photos When Unliking (`Screens.swift:1532-1548`):** Calls `deleteSavedPhotos` unconditionally before `if mode == "offline"`. **Fix:** Move inside `if mode == "offline"`.
 9. **Bulk Export & Save to Photos Buffers 4 Videos in RAM (OOM), Fails on HLS `.m3u8`, Exports Thumbnails for Images, & Omits Cookies (`Screens.swift:1550-1655`):** Uses `URLSession.shared.data` in a 4-way `TaskGroup`, picks `.m3u8` first, uses `post.thumbURL` for images, and omits `WKWebsiteDataStore` cookies. **Fix:** Stream via `URLSession.shared.download`, skip `.m3u8`, use `post.imageURL`, attach cookies.
 10. **Collapsed Mode & `PostMoreSheet` Download `gif` Instead of `activeDownloadGif` + 6 `gif.isImage` vs `isShowingImage` Mismatches (`FeedView.swift:1090, 1439, 1563-1572, 2125, 2236, 2242, 2316, 2501, 2608-2633`):** Wrong slide downloaded in Erome albums; image slides show dead video scrubber; image albums stall auto-scroll. **Fix:** Pass `activeDownloadGif` and use `isShowingImage` consistently.
-11. **Hardcoded Top/Horizontal Offsets Cause UI Overlaps & Notch Clipping (`TinyTinyApp.swift:466-521`, `FeedView.swift:907, 1451, 1597, 1653, 2132, 2420`):** Erome album counter (`top: 96`) is buried under `homeTopBar`/`subChannelBar`; `dislikeToast`/`2x`/`holdDetailsHUD` collide with announcements; landscape padding (`24–28pt`) clips behind Dynamic Island (`~59pt`). **Fix:** Use `geo.safeAreaInsets` / `.safeAreaPadding`.
+11. **Hardcoded Top/Horizontal Offsets Cause UI Overlaps & Notch Clipping (`FapFeedApp.swift:466-521`, `FeedView.swift:907, 1451, 1597, 1653, 2132, 2420`):** Erome album counter (`top: 96`) is buried under `homeTopBar`/`subChannelBar`; `dislikeToast`/`2x`/`holdDetailsHUD` collide with announcements; landscape padding (`24–28pt`) clips behind Dynamic Island (`~59pt`). **Fix:** Use `geo.safeAreaInsets` / `.safeAreaPadding`.
 12. **Browse "Continue" Card Ignores 8 `FeedSource` Types (`Screens.swift:234-265` vs `FeedModel.swift:136-169`):** Falls back to `For You` for `reddithome`, `redditpopular`, `redditsaved`, `redditupvoted`, `longvideos`, `longsearch`, `multisearch`, `list`. **Fix:** Handle all 8 cases.
 13. **`OfflineManager` Main-Thread File Moves/Thumbnail Encoding, Async Delete Race, Wasted `.m3u8` Loop, Missing Thumbnail Cookies, & Fake Progress (`OfflineManager.swift:173-380`):** `@MainActor` runs file moves + `jpegData` on MainActor; `removeDownload` async delete races immediate re-download; `.m3u8`-only streams spin uselessly; thumbnails lack cookies; progress is hardcoded constants. **Fix:** Move I/O to serial background actor/queue; fail fast on HLS-only; attach cookies to thumbnails; report real download bytes.
 14. **`MediaImageLoader` Prefetch Key Mismatch, `clearCache()` Task Leak, Double-Timeout on 404s, & Stale Image in `RemoteImageView` (`FeedView.swift:165-215, 292-315`):** Prefetches full-res (`nil`) while `GridThumb` requests `#w420`; `clearCache()` doesn't cancel `inFlight`; retries without Referer on 404/timeout (40s hang); `RemoteImageView` doesn't reset stale `image`/`didFail` on URL change. **Fix:** Cancel tasks in `clearCache()`, retry without Referer only on 400/401/403, align prefetch sizes, reset state on URL change.
-15. **`CreatorProfileGridView` Passes Unfiltered `gridSrc` on Rule34 Search & Rebuilds From Scratch on Back (`Screens.swift:3495-3501, 3674`, `TinyTinyApp.swift:690-709, 853-856`):** Paginating from a filtered Rule34 grid drops the tag filter; pressing Back destroys/recreates the grid from page 1. **Fix:** Pass `model.source` and keep grid state alive while viewing a post.
-16. **Erome Overwrites `lastLongChannel` (`TinyTinyApp.swift:1029`):** Visiting Erome resets the Long Videos tab back to `All`. **Fix:** `if mapped != .longErome { lastLongChannel = mapped }`.
+15. **`CreatorProfileGridView` Passes Unfiltered `gridSrc` on Rule34 Search & Rebuilds From Scratch on Back (`Screens.swift:3495-3501, 3674`, `FapFeedApp.swift:690-709, 853-856`):** Paginating from a filtered Rule34 grid drops the tag filter; pressing Back destroys/recreates the grid from page 1. **Fix:** Pass `model.source` and keep grid state alive while viewing a post.
+16. **Erome Overwrites `lastLongChannel` (`FapFeedApp.swift:1029`):** Visiting Erome resets the Long Videos tab back to `All`. **Fix:** `if mapped != .longErome { lastLongChannel = mapped }`.
 17. **`GoonedLikesView` Top Bar Overflows on 375–393pt iPhones (`Screens.swift:1129-1216`):** 5 controls in a non-scrolling `HStack` wrap/clip. **Fix:** Add `.lineLimit(1).minimumScaleFactor(0.8)` and move `Select` to the sub-toolbar.
 
 #### MEDIUM & LOW (UI/Playback/Offline)
 - **M-18:** `"Snapchat"` category unreachable in Browse & `"Videos"` duplicated (`Theme.swift:159`, `Screens.swift:43-54, 332-337`).
 - **M-19:** `GoonedBrowseOverlay` fires all 4 search APIs regardless of `searchScope` and renders Reddit sections under non-Reddit scopes (`Screens.swift:177-202, 968-1062`).
-- **M-20:** `onOpenURL` presents sheets / handles shares while `LockView` or age/license gate is active (`TinyTinyApp.swift:140-157`).
-- **M-21:** Missing `else` causes private `UIDevice.setValue(..., forKey: "orientation")` to run on iOS 16+ (`TinyTinyApp.swift:21-30`).
-- **M-22:** `syncOrientationLock()` ignores open modals (`Settings`/`CreatorGrid`/Login sheets) & `.onChange(of: customModel.source)` eagerly instantiates `lazy var customModel` (`TinyTinyApp.swift:759-761, 802-811`).
+- **M-20:** `onOpenURL` presents sheets / handles shares while `LockView` or age/license gate is active (`FapFeedApp.swift:140-157`).
+- **M-21:** Missing `else` causes private `UIDevice.setValue(..., forKey: "orientation")` to run on iOS 16+ (`FapFeedApp.swift:21-30`).
+- **M-22:** `syncOrientationLock()` ignores open modals (`Settings`/`CreatorGrid`/Login sheets) & `.onChange(of: customModel.source)` eagerly instantiates `lazy var customModel` (`FapFeedApp.swift:759-761, 802-811`).
 - **M-23:** Rotating to landscape & back permanently overwrites user's persisted `controlsCollapsed` setting (`FeedView.swift:1663-1668`).
 - **M-24:** Paused Play icon gets stuck over Erome album photo slides with no way to dismiss (`FeedView.swift:1393-1408, 2376-2385`).
-- **M-25:** Tag-change observers defeat `FeedModelRegistry` lazy init (instantiating 6 models eagerly); cold launch runs `license.verifySilently()` twice (`TinyTinyApp.swift:126-139, 762-779`).
+- **M-25:** Tag-change observers defeat `FeedModelRegistry` lazy init (instantiating 6 models eagerly); cold launch runs `license.verifySilently()` twice (`FapFeedApp.swift:126-139, 762-779`).
 - **M-26:** Uncancellable `DispatchQueue.main.asyncAfter` prematurely hides rapid double-tap skip/heart indicators (`FeedView.swift:2322-2335`).
 - **M-27:** `FeedStateView.onAppear` duplicates initial `loadMore()` and fires when `canLoadMore == false` (`FeedView.swift:858-867, 924-927, 1264`).
 - **M-28:** `GoonedLikesView` multi-select shows duplicate "Clear All"/"Deselect All" buttons and stale selection counts across filter tabs (`Screens.swift:1224-1255, 1416-1434`).
 - **M-29:** `AlgorithmEditorSheet` autocomplete lacks `Task.isCancelled` check and `onDisappear` cancel (`Screens.swift:3271-3284`).
 - **M-30:** `GoonedFollowsView` omits Personal Reddit card; Settings has duplicate "Copy Key" buttons; avatars use raw `AsyncImage` without `MediaHeaders`/cache (`Screens.swift:467-489, 1002-1012, 1831-1953, 2016-2026, 2695-2735`).
 - **M-31:** Four screens call unthrottled `checkAndPullIfRemoteChanged()` on every mount; `FeedView` spawns uncancelled 50ms swipe tasks & double `markSeen` (`Screens.swift:1125, 1800, 2913, 3547`, `FeedView.swift:941-964, 1112`).
-- **L-32–L-36:** ~20–25 stacked `.ultraThinMaterial` live blurs over 60fps video (`Theme.swift:46-142`); synchronous `AVAudioSession` on MainActor (`FeedView.swift:1587, 2053`); `RemoteGateOverlay` touch passthrough (`TinyTinyApp.swift:200-247`); 2KB floor rejects valid small images (`OfflineManager.swift:247-251`); dead code (`didPrewarm`, `VideoPreloader.preloadedItems`, `PrivacyCover` flashing on `.inactive`, unused `Theme` constants/helpers).
+- **L-32–L-36:** ~20–25 stacked `.ultraThinMaterial` live blurs over 60fps video (`Theme.swift:46-142`); synchronous `AVAudioSession` on MainActor (`FeedView.swift:1587, 2053`); `RemoteGateOverlay` touch passthrough (`FapFeedApp.swift:200-247`); 2KB floor rejects valid small images (`OfflineManager.swift:247-251`); dead code (`didPrewarm`, `VideoPreloader.preloadedItems`, `PrivacyCover` flashing on `.inactive`, unused `Theme` constants/helpers).
 
 ---
 
@@ -313,7 +313,7 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 ## Section 4: Android Exhaustive Audit (`APK VERSION/`)
 
 ### 4.1 UI, ExoPlayer, Gestures, Offline & Config
-*Files: `MainActivity.kt`, `TinyTinyApplication.kt`, `FeedView.kt`, `Screens.kt`, `Theme.kt`, `OfflineManager.kt`, `AndroidManifest.xml`, `app/build.gradle.kts`, `proguard-rules.pro`, `network_security_config.xml`*
+*Files: `MainActivity.kt`, `FapFeedApplication.kt`, `FeedView.kt`, `Screens.kt`, `Theme.kt`, `OfflineManager.kt`, `AndroidManifest.xml`, `app/build.gradle.kts`, `proguard-rules.pro`, `network_security_config.xml`*
 
 #### CRITICAL
 1. **Bulk "Save to Photos" Runs Blocking Network/File I/O on `Dispatchers.Main` (`OfflineManager.kt:96-159, 187-237` ↔ `Screens.kt:1043-1057`)**
@@ -331,9 +331,9 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 
 #### HIGH
 5. **App-Wide Compose Recomposition Storm on Every Swipe, Loop, & Download Tick (`MainActivity.kt:157, 257`, `FeedView.kt:103, 153, 163, 336-338, 491, 500`):** Collecting full `UserStore.shared.data` in `RootView`, `GoonedMainShell`, `FeedView`, and 3 `GoonedReelCell`s + `downloadProgress` in every cell recomposes the entire app on every swipe/loop/3% tick. **Fix:** Slice flows with `.map { ... }.distinctUntilChanged()` and isolate the download button composable.
-6. **Main-Thread Disk I/O & SQLite Init (`TinyTinyApplication.kt:25-35, 48-55`, `FeedView.kt:436`, `OfflineManager.kt:37-54`):** `mediaSimpleCache` (250MB SQLite + dir scan) and `OfflineManager.ensureIndex()` (`vaultDir.listFiles()`) initialize synchronously on Main Thread during composition. **Fix:** Warm up on `Dispatchers.IO` in `TinyTinyApplication.onCreate()`.
+6. **Main-Thread Disk I/O & SQLite Init (`FapFeedApplication.kt:25-35, 48-55`, `FeedView.kt:436`, `OfflineManager.kt:37-54`):** `mediaSimpleCache` (250MB SQLite + dir scan) and `OfflineManager.ensureIndex()` (`vaultDir.listFiles()`) initialize synchronously on Main Thread during composition. **Fix:** Warm up on `Dispatchers.IO` in `FapFeedApplication.onCreate()`.
 7. **ExoPlayer Steals Audio Focus Even When Muted (`FeedView.kt:453-462, 529, 537`):** `setAudioAttributes(audioAttrs, true)` unconditionally requests `AUDIOFOCUS_GAIN`, pausing Spotify/podcasts even while muted. **Fix:** Pass `handleAudioFocus = !userData.settings.muted` and update on mute toggle.
-8. **ExoPlayer & Coil Double-Caching Over 150MB OkHttp `Cache` (`FeedView.kt:429-439, 1373-1393`, `TinyTinyApplication.kt:25-35, 48-64`):** `SharedExoClients` and Coil inherit `sharedHttpClient`'s 150MB HTTP cache on top of 250MB `SimpleCache` / Coil disk cache, causing range-request stalls and double disk writes. **Fix:** Add `.cache(null)` in `SharedExoClients.buildClient()` and `newImageLoader()`.
+8. **ExoPlayer & Coil Double-Caching Over 150MB OkHttp `Cache` (`FeedView.kt:429-439, 1373-1393`, `FapFeedApplication.kt:25-35, 48-64`):** `SharedExoClients` and Coil inherit `sharedHttpClient`'s 150MB HTTP cache on top of 250MB `SimpleCache` / Coil disk cache, causing range-request stalls and double disk writes. **Fix:** Add `.cache(null)` in `SharedExoClients.buildClient()` and `newImageLoader()`.
 9. **ExoPlayer & Hardware `MediaCodec` Retained While Backgrounded or Locked (`FeedView.kt:423-469`, `MainActivity.kt:100-113, 632`):** Holds hardware decoders indefinitely when backgrounded/locked -> black screen if evicted by YouTube/Camera. **Fix:** Release on `!isAppForeground` and restore `currentPosition` on resume.
 10. **Activity / View Tree Memory Leak via `XWebEngine` & `InstagramWebEngine` Host Container (`MainActivity.kt:553-561`):** `AndroidView` attaches `FrameLayout(ctx2)` to singleton WebEngines with no `onRelease`. **Fix:** Detach WebViews and clear `hostContainer` in `onRelease` (or use `WeakReference`).
 11. **26 Persistent `FeedModel` Instances Leak CoroutineScopes & Fire 26 Disk Reads at Launch (`MainActivity.kt:262-288`, `FeedModel.kt:169-177, 214-230`):** Never calls `model.close()` in `DisposableEffect`. **Fix:** Lazily instantiate per channel and close all on dispose.
@@ -457,7 +457,7 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 10. **KV Eventual Consistency, Redundant Writes, & Subrequest Limits (`license-worker.js:625-628, 956-959, 1424-1429, 2338-2345, 2926-2955`):** `syncWatchitFolder` can double-post, exceed 50 subrequests, and exceed 512-byte KV keys on long torrent paths; `PUT /v1/backup` writes redundant `backup_ver` (3 KV writes/sync); `/list` does 20 sequential KV reads. **Fix:** Hash `davPath`, cap 8 videos/tick, drop `backup_ver` write (read `getWithMetadata`), parallelize `/list`.
 11. **`buildLicenseMetadata` Drops Multi-Device Telemetry & Mislabels Android as `"iOS Android 14"` (`license-worker.js:114-131, 290-303, 686, 1676`):** Only stores device `_0`, caps legacy reads at 40, and hardcodes `iOS ${info.ios}`. **Fix:** Store compact multi-device summaries and call `formatOsLabel(...)`.
 12. **`/extend` Downgrades Lifetime Keys, Inconsistent `maxDevices` Caps (10 vs 50), & 12-Char `unbindDevicesKeyboard` Prefix Collision (`license-worker.js:412-413, 1051, 1396, 1445-1454, 1522`).**
-13. **CI/CD Release Clobbering, Unfiltered `macos-latest` Runs, & Missing APK Release Publishing (`.github/workflows/build.yml:3-61`, `build-apk.yml:1-37`):** Add `branches: [main]`, `paths:`, `concurrency:`, explicit `permissions:`, `HOMEBREW_NO_AUTO_UPDATE=1`, and publish `TinyTiny.apk` to `latest` Release.
+13. **CI/CD Release Clobbering, Unfiltered `macos-latest` Runs, & Missing APK Release Publishing (`.github/workflows/build.yml:3-61`, `build-apk.yml:1-37`):** Add `branches: [main]`, `paths:`, `concurrency:`, explicit `permissions:`, `HOMEBREW_NO_AUTO_UPDATE=1`, and publish `FapFeed.apk` to `latest` Release.
 
 #### MEDIUM & LOW (Backend & CI/CD)
 - **M-1 (`wrangler.toml:1-10`):** Missing `DIRECT_R2` R2 binding (next deploy breaks all `/v1/direct/*` and `/d/*`).
@@ -490,7 +490,7 @@ All security/privacy issues across the stack (detailed with exact fixes in Secti
 ### P1 — Critical UX, Playback, Crash & Pipeline Fixes
 4. **iOS Playback & UI Showstoppers:** Split `isScrubbing` into `isHoldScrubbing`/`isBarScrubbing`; clear `GoonedReelCell.activateTask` in `defer`; fix `PlayerModel` double `onClipEnded` & premature `play()`; fix `HorizontalSwipeBridge` recognizer leak; fix `TabView` album double-skip & video error UI; fix `OfflineManager` main-thread I/O & `deleteSelected()` Camera Roll bug; fix `beginBackgroundTask` expiration handler.
 5. **Android Playback, Crash & UI Showstoppers:** Wrap `OfflineManager.download` in `withContext(Dispatchers.IO)`; fix `InstagramService.sendVideoToDirectThread` & `ShareService` OOMs; remove state mutation inside `ExoPlayer` `remember`; wrap `RootView` in dark `MaterialTheme`; fix `ExoPlayer` muted audio-focus steal & double-caching (`.cache(null)`); slice `UserStore.data` flows to stop app-wide recomposition storms; fix `.clickable(enabled = false)` modal backdrops.
-6. **Build & Release Pipeline:** Configure real Android release signing + R8 minification (`app/build.gradle.kts`, `proguard-rules.pro`); publish `TinyTiny.apk` to `latest` Release in `build-apk.yml`; add `branches`/`paths`/`concurrency` to workflows; inject iOS version/build numbers in `build.yml`/`project.yml`.
+6. **Build & Release Pipeline:** Configure real Android release signing + R8 minification (`app/build.gradle.kts`, `proguard-rules.pro`); publish `FapFeed.apk` to `latest` Release in `build-apk.yml`; add `branches`/`paths`/`concurrency` to workflows; inject iOS version/build numbers in `build.yml`/`project.yml`.
 
 ### P2 — Social Services, Algorithm & Performance Polish
 7. **X / Instagram / Reddit / OnlyFans / Rule34 / LongVideo Fixes:** Fix Android `seen.add(gid) && seen.add(dedupeKey)` post drops; fix iOS/Android JS injection & WebView leaks; fix iOS `RedditPersonalAPI.verifyUsername` (`oauth.reddit.com/api/v1/me`), `URLComponents!` crash, and `FeedModel` cursor collisions; fix `XWebEngine`/`InstagramWebEngine` waiter tokens & cancellation; precompile regexes in `LongVideoService` & `Models`; fix `OnlyFansAPI` seed IDs & `searchPosts` cursor; fix `Rule34API` pagination & `yande.re` links; replace `MediaMetaRegistry` cliff-eviction with bounded LRU.

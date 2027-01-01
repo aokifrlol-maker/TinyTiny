@@ -27,12 +27,11 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.pow
 import kotlin.math.sqrt
 
-// Exact iOS rawValues: reddit, x, onlyfans, instagram, rule34, long
+// Exact iOS rawValues: reddit, x, onlyfans, rule34, long
 enum class SourcePlatform(val rawValue: String, val label: String) {
     REDDIT("reddit", "Reddit"),
     X("x", "𝕏"),
     ONLYFANS("onlyfans", "OnlyFans"),
-    IG("instagram", "Instagram"),
     RULE34("rule34", "Rule34"),
     LONGVIDEO("long", "Long Videos")
 }
@@ -57,21 +56,19 @@ data class TasteExplanation(
     val totalScore: Double
 )
 
-// Exact iOS JSON keys (includeReddit, includeX, includeOnlyFans, includeInstagram) + legacy Android @JsonNames
+// Exact iOS JSON keys (includeReddit, includeX, includeOnlyFans) + legacy Android @JsonNames
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ForYouSourceSettings(
     @JsonNames("enableReddit") val includeReddit: Boolean = true,
     @JsonNames("enableX") val includeX: Boolean = true,
     @JsonNames("enableOnlyFans") val includeOnlyFans: Boolean = true,
-    @JsonNames("enableIG") val includeInstagram: Boolean = false,
     @JsonNames("enableRule34") val includeRule34: Boolean = false,
     @JsonNames("enableLongVideos") val includeLongVideos: Boolean = false
 ) {
     val enableReddit: Boolean get() = includeReddit
     val enableX: Boolean get() = includeX
     val enableOnlyFans: Boolean get() = includeOnlyFans
-    val enableIG: Boolean get() = includeInstagram
     val enableRule34: Boolean get() = includeRule34
     val enableLongVideos: Boolean get() = includeLongVideos
 }
@@ -85,7 +82,6 @@ data class TasteV2Data(
         "reddit" to 1.0,
         "x" to 1.0,
         "onlyfans" to 1.0,
-        "instagram" to 0.75,
         "rule34" to 0.9,
         "long" to 0.95
     ),
@@ -326,7 +322,7 @@ class SmartTasteEngine private constructor() {
         private const val HIDDEN_GENDERS_PREF = "tinytiny.of.hidden_genders.v1"
 
         private val genericAuthors = setOf(
-            "x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", "erome"
+            "x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", "erome"
         )
 
         val protectedBroadTags = setOf(
@@ -400,7 +396,6 @@ class SmartTasteEngine private constructor() {
 
         fun platform(post: Gif): SourcePlatform = when {
             post.isXPost -> SourcePlatform.X
-            post.isIGPost -> SourcePlatform.IG
             post.isOnlyFansPost -> SourcePlatform.ONLYFANS
             post.isRule34Post -> SourcePlatform.RULE34
             post.isLongVideoPost -> SourcePlatform.LONGVIDEO
@@ -1343,7 +1338,6 @@ class SmartTasteEngine private constructor() {
                     includeReddit = cleanImported.sourceSettings.includeReddit,
                     includeOnlyFans = cleanImported.sourceSettings.includeOnlyFans,
                     includeX = cleanImported.sourceSettings.includeX,
-                    includeInstagram = cleanImported.sourceSettings.includeInstagram,
                     includeRule34 = cur.sourceSettings.includeRule34 || cleanImported.sourceSettings.includeRule34,
                     includeLongVideos = cur.sourceSettings.includeLongVideos || cleanImported.sourceSettings.includeLongVideos
                 )

@@ -100,7 +100,6 @@ data class UserData(
     var followedUsers: List<String> = emptyList(),
     var followedSubreddits: List<String> = emptyList(),
     var followedXUsers: List<String> = emptyList(),
-    var followedIGUsers: List<String> = emptyList(),
     var followedOFCreators: List<FollowedOFCreator> = emptyList(),
     var recentFeeds: List<RecentFeedEntry> = emptyList(),
     var seenIDs: List<String> = emptyList(),
@@ -108,7 +107,6 @@ data class UserData(
     var swipedTotal: Int = 0,
     var settings: AppSettings = AppSettings(),
     var xSession: XAccountSession = XAccountSession(),
-    var igSession: InstagramAccountSession = InstagramAccountSession(),
     var redditSession: RedditAccountSession = RedditAccountSession(),
     var pixivSession: PixivSession = PixivSession(),
     var r34Credentials: Rule34Credentials = Rule34Credentials(),
@@ -164,9 +162,7 @@ class UserStore private constructor() {
         }
         suppressSaveDueToDecryptError = decryptFailed
         val cleanedSeen = loaded.seenIDs.filterNot { key ->
-            key.contains("tinytiny-license.aokifrlol.workers.dev/v1/media/proxy", ignoreCase = true) ||
-                key.contains("tinytiny-license.aokifrlol.workers.dev/v1/pixiv/ugoira", ignoreCase = true) ||
-                key.contains("35-194-63-161.sslip.io/vps/media/proxy", ignoreCase = true)
+            key.contains("tinytiny-license.aokifrlol.workers.dev/v1/media/proxy", ignoreCase = true)
         }
         val purgedPoisonedSeen = cleanedSeen.size != loaded.seenIDs.size
         val loadedClean = if (purgedPoisonedSeen) loaded.copy(seenIDs = cleanedSeen) else loaded
@@ -479,39 +475,6 @@ class UserStore private constructor() {
         }
     }
 
-    fun isFollowingIGUser(handle: String): Boolean {
-        val clean = handle.trim().replace("@", "")
-        return data.value.followedIGUsers.any { it.equals(clean, ignoreCase = true) }
-    }
-
-    fun toggleFollowIGUser(handle: String) {
-        val clean = handle.trim().replace("@", "")
-        if (clean.isEmpty()) return
-        val cur = data.value
-        val next = cur.followedIGUsers.toMutableList()
-        val nextRem = cur.removedFollows.toMutableMap()
-        val key = "ig:${clean.lowercase()}"
-        val idx = next.indexOfFirst { it.equals(clean, ignoreCase = true) }
-        val now = System.currentTimeMillis() / 1000.0
-        val nowFollowing = if (idx >= 0) {
-            next.removeAt(idx)
-            nextRem[key] = now
-            localAddedTimestamps.remove("follow:$key")
-            false
-        } else {
-            next.add(0, clean)
-            nextRem.remove(key)
-            localAddedTimestamps["follow:$key"] = now
-            true
-        }
-        data.value = cur.copy(followedIGUsers = next, removedFollows = trimTombstones(nextRem))
-        scheduleSave()
-        LicenseManager.scheduleCloudSync()
-        if (cur.igSession.isConnected) {
-            scope.launch { InstagramWebEngine.followUser(clean, nowFollowing) }
-        }
-    }
-
     fun isFollowingOFCreator(id: String?, handle: String?): Boolean {
         val cleanH = handle?.trim()?.replace("@", "")
         return data.value.followedOFCreators.any {
@@ -576,33 +539,6 @@ class UserStore private constructor() {
             cur.copy(xSession = XAccountSession(), removedFollows = trimTombstones(nextRem))
         }
         XWebEngine.resetSession()
-        saveNow()
-        LicenseManager.scheduleCloudSync()
-    }
-
-    fun updateIGSession(session: InstagramAccountSession) {
-        val now = System.currentTimeMillis() / 1000.0
-        data.update { cur ->
-            val nextRem = cur.removedFollows.toMutableMap()
-            if (session.isConnected) {
-                nextRem.remove("session:ig")
-                localAddedTimestamps["session:ig"] = now
-            }
-            cur.copy(igSession = session, removedFollows = nextRem)
-        }
-        saveNow()
-        LicenseManager.scheduleCloudSync()
-    }
-
-    fun disconnectIG() {
-        val now = System.currentTimeMillis() / 1000.0
-        data.update { cur ->
-            val nextRem = cur.removedFollows.toMutableMap()
-            nextRem["session:ig"] = now
-            localAddedTimestamps.remove("session:ig")
-            cur.copy(igSession = InstagramAccountSession(), removedFollows = trimTombstones(nextRem))
-        }
-        InstagramWebEngine.resetSession()
         saveNow()
         LicenseManager.scheduleCloudSync()
     }
@@ -1023,7 +959,6 @@ class UserStore private constructor() {
             score += (algo.creatorWeights[author] ?: 0.0) * 0.95
             if (cur.followedUsers.any { it.equals(author, ignoreCase = true) } ||
                 cur.followedXUsers.any { it.equals(author, ignoreCase = true) } ||
-                cur.followedIGUsers.any { it.equals(author, ignoreCase = true) } ||
                 cur.followedOFCreators.any { it.handle.equals(author, ignoreCase = true) }
             ) score += 4.0
         }
@@ -1221,7 +1156,6 @@ class UserStore private constructor() {
             for (u in cur.followedUsers) remFollows["u:${u.lowercase()}"] = now
             for (s in cur.followedSubreddits) remFollows["sub:${s.lowercase()}"] = now
             for (x in cur.followedXUsers) remFollows["x:${x.lowercase()}"] = now
-            for (ig in cur.followedIGUsers) remFollows["ig:${ig.lowercase()}"] = now
             for (of in cur.followedOFCreators) remFollows["of:${of.id.ifEmpty { of.handle }.lowercase()}"] = now
         }
         localAddedTimestamps.clear()
@@ -1231,13 +1165,11 @@ class UserStore private constructor() {
             followedUsers = if (options.keepFollowing) cur.followedUsers else emptyList(),
             followedSubreddits = if (options.keepFollowing) cur.followedSubreddits else emptyList(),
             followedXUsers = if (options.keepFollowing) cur.followedXUsers else emptyList(),
-            followedIGUsers = if (options.keepFollowing) cur.followedIGUsers else emptyList(),
             followedOFCreators = if (options.keepFollowing) cur.followedOFCreators else emptyList(),
             removedLikedIDs = trimTombstones(remLikes),
             removedDownloadedIDs = trimTombstones(remDl),
             removedFollows = trimTombstones(remFollows),
             xSession = if (options.keepAccounts) cur.xSession else XAccountSession(),
-            igSession = if (options.keepAccounts) cur.igSession else InstagramAccountSession(),
             redditSession = if (options.keepAccounts) cur.redditSession else RedditAccountSession(),
             pixivSession = if (options.keepAccounts) cur.pixivSession else PixivSession(),
             r34Credentials = if (options.keepAccounts) cur.r34Credentials else Rule34Credentials(),
@@ -1262,7 +1194,6 @@ class UserStore private constructor() {
         if (!options.keepAccounts) {
             withContext(Dispatchers.Main) {
                 XWebEngine.resetSession()
-                InstagramWebEngine.resetSession()
                 RedditPersonalAPI.clearCookies()
                 android.webkit.CookieManager.getInstance().removeAllCookies(null)
                 android.webkit.CookieManager.getInstance().flush()
@@ -1297,14 +1228,6 @@ object AdultContentClassifier {
         "street fight", "knockout", "car crash", "dashcam", "bodycam", "police shooting",
         "press conference", "box score", "touchdown", "home run", "earnings report",
         "sponsored", "promoted", "airdrop", "giveaway", "retweet to win"
-    )
-
-    private val sfwIGNoise = listOf(
-        "recipe", "cooking", "baby", "toddler", "kindergarten", "homework",
-        "stock market", "real estate", "mortgage", "nfl", "nba", "premier league",
-        "unboxing", "tech review", "sermon", "bible study", "tutorial", "coding",
-        "excel", "tax", "insurance", "dentist", "minecraft", "fortnite",
-        "politics", "election", "news", "weather forecast"
     )
 
     private val explicitAdultMarkers = listOf(
@@ -1349,14 +1272,6 @@ object AdultContentClassifier {
         return hasAdultWarning || possiblySensitive || hasExplicitAdultIndicators(combined)
     }
 
-    fun isEligibleIGReel(caption: String, author: String, routeKey: String = ""): Boolean {
-        val combined = "$caption $author".lowercase()
-        if (containsSFWBlockedTerm(combined)) return false
-        if (routeKey == "ig_following" || routeKey == "ig_saved" || routeKey.startsWith("ig_user_")) return true
-        if (sfwIGNoise.any { it in combined }) return false
-        return true
-    }
-
     fun isEligible(post: Gif, source: FeedSource, categories: List<GoonedCategory>, store: UserStore): Boolean {
         if (!post.hasPlayableMedia) return false
         if (source.isList || source.isRedditPersonalFeed) return true
@@ -1364,7 +1279,7 @@ object AdultContentClassifier {
         if (sub in sfwBlockedSubreddits) return false
         val combined = "${post.title ?: ""} ${post.author ?: ""} $sub"
         if (containsSFWBlockedTerm(combined)) return false
-        if (post.isRule34Post || post.isXPost || post.isIGPost || post.isOnlyFansPost || post.isLongVideoPost || post.isPixivPost || post.isFanboxPost) return true
+        if (post.isRule34Post || post.isXPost || post.isOnlyFansPost || post.isLongVideoPost || post.isPixivPost || post.isFanboxPost) return true
         // Verify Reddit/Gooned posts are genuinely adult
         if (sub.contains("porn") || sub.contains("nsfw") || sub.contains("gonewild") ||
             sub.contains("hentai") || sub.contains("rule34") || sub.contains("xxx") ||

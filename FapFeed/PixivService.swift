@@ -142,7 +142,6 @@ enum PixivAPI {
                 "op": ctx.fanboxSessId.isEmpty ? "discover" : "following",
                 "fanboxSessId": ctx.fanboxSessId,
                 "phpSessId": ctx.phpSessId,
-                "page": page,
                 "query": cleanQuery,
                 "aiFilter": ctx.aiFilter,
                 "blockMale": ctx.blockMale
@@ -153,6 +152,8 @@ enum PixivAPI {
                     body["maxPublishedDatetime"] = parts[0]
                     body["maxId"] = parts[1]
                 }
+            } else {
+                body["page"] = page
             }
             return await postFeed(path: "/v1/feed/fanbox", body: body, isFanbox: true)
         }
@@ -198,7 +199,7 @@ enum PixivAPI {
             "op": "user",
             "phpSessId": ctx.phpSessId,
             "fanboxSessId": ctx.fanboxSessId,
-            "userId": cleanUid,
+            "userId": ctx.userId,
             "targetUserId": cleanUid,
             "page": page,
             "aiFilter": ctx.aiFilter,
@@ -285,9 +286,8 @@ enum PixivAPI {
         let upvotes = item["upvotes"] as? Int
         let width = item["width"] as? Int
         let height = item["height"] as? Int
-        let isUgoira = (item["isUgoira"] as? Bool) ?? false
-        let mediaType = (item["mediaType"] as? String) ?? (isUgoira ? "video" : "image")
-        let isVideo = mediaType == "video" || isUgoira
+        let mediaType = (item["mediaType"] as? String) ?? "image"
+        let isVideo = mediaType == "video"
         let posterUrl = (item["posterUrl"] as? String) ?? (item["thumbnailUrl"] as? String) ?? (isVideo ? nil : mediaUrl)
         let thumbUrl = (item["thumbnailUrl"] as? String) ?? posterUrl
         let sourceUrl = (item["sourceUrl"] as? String) ?? (item["permalink"] as? String)

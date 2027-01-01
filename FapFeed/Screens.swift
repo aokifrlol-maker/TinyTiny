@@ -2,7 +2,7 @@ import SwiftUI
 import Photos
 import WebKit
 
-// MARK: - 1. Browse / Search / Categories / X / Instagram / Rule34 Fullscreen Overlay
+// MARK: - 1. Browse / Search / Categories / X / Rule34 Fullscreen Overlay
 
 struct GoonedBrowseOverlay: View {
     var initialScope: SearchScope = .all
@@ -10,7 +10,6 @@ struct GoonedBrowseOverlay: View {
     var onSelectFeed: (FeedSource) -> Void
     var onOpenPost: (Gif) -> Void = { _ in }
     var onConnectX: () -> Void
-    var onConnectIG: () -> Void
     var onSetupR34Key: () -> Void
 
     enum SearchScope: String, CaseIterable {
@@ -20,7 +19,6 @@ struct GoonedBrowseOverlay: View {
         case rule34 = "Rule34"
         case pixiv = "Pixiv"
         case x = "𝕏"
-        case ig = "IG"
         case erome = "Erome"
         case long = "Long"
     }
@@ -79,7 +77,7 @@ struct GoonedBrowseOverlay: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.55))
 
-                        TextField("Search OF, Reddit, 𝕏, IG, R34, Pixiv, Erome...", text: $query)
+                        TextField("Search OF, Reddit, 𝕏, R34, Pixiv, Erome...", text: $query)
                             .font(.system(size: 16))
                             .foregroundStyle(.white)
                             .autocorrectionDisabled()
@@ -222,7 +220,6 @@ struct GoonedBrowseOverlay: View {
                     browsePill(icon: "sparkles", label: "For You") { onSelectFeed(.forYou) }
                     browsePill(icon: "person.2.fill", label: "Following") { onSelectFeed(.following) }
                     browsePill(icon: "flame.fill", label: "𝕏 Feed") { onSelectFeed(.xForYou) }
-                    browsePill(icon: "camera.fill", label: "IG Reels") { onSelectFeed(.igReels) }
                     browsePill(icon: "star.fill", label: "OnlyFans") { onSelectFeed(.ofForYou) }
                     browsePill(icon: "34.circle.fill", label: "Rule34") { onSelectFeed(.rule34("")) }
                     browsePill(icon: "paintbrush.fill", label: "Pixiv") { onSelectFeed(.pixivSub(.forYou, "")) }
@@ -248,10 +245,6 @@ struct GoonedBrowseOverlay: View {
                     case "xlikes": onSelectFeed(.xLikes)
                     case "xsearch": onSelectFeed(.xSearch(recent.name))
                     case "xuser": onSelectFeed(.xUser(recent.name))
-                    case "igreels": onSelectFeed(.igReels)
-                    case "igfollowing": onSelectFeed(.igFollowing)
-                    case "igsaved": onSelectFeed(.igSaved)
-                    case "iguser": onSelectFeed(.igUser(recent.name))
                     case "rule34": onSelectFeed(.rule34(recent.name == "all" ? "" : recent.name))
                     case "pixivsearch": onSelectFeed(.pixivSearch(recent.name))
                     case let k where k.hasPrefix("pixiv_"):
@@ -583,8 +576,6 @@ struct GoonedBrowseOverlay: View {
             } else {
                 onSelectFeed(.xSearch(clean))
             }
-        case .ig:
-            onSelectFeed(.igUser(clean.replacingOccurrences(of: "@", with: "").replacingOccurrences(of: "ig:", with: "", options: .caseInsensitive)))
         case .reddit:
             onSelectFeed(.subreddit(clean.replacingOccurrences(of: "r/", with: "", options: .caseInsensitive).replacingOccurrences(of: " ", with: "")))
         case .erome:
@@ -604,8 +595,6 @@ struct GoonedBrowseOverlay: View {
             } else if clean.lowercased().hasPrefix("pixiv:") {
                 let q = clean.replacingOccurrences(of: "pixiv:", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
                 onSelectFeed(.pixivSearch(q))
-            } else if clean.lowercased().hasPrefix("ig:") {
-                onSelectFeed(.igUser(clean.replacingOccurrences(of: "ig:", with: "", options: .caseInsensitive)))
             } else if clean.hasPrefix("@") {
                 onSelectFeed(.xUser(clean.replacingOccurrences(of: "@", with: "")))
             } else {
@@ -636,7 +625,6 @@ struct GoonedBrowseOverlay: View {
         let showR34 = (searchScope == .all || searchScope == .rule34)
         let showPixiv = (searchScope == .all || searchScope == .pixiv)
         let showX = (searchScope == .all || searchScope == .x)
-        let showIG = (searchScope == .all || searchScope == .ig)
         let showErome = (searchScope == .all || searchScope == .erome)
         let showLong = (searchScope == .all || searchScope == .long)
 
@@ -945,43 +933,22 @@ struct GoonedBrowseOverlay: View {
                     .buttonStyle(ScalePressButtonStyle())
                 }
 
-                if (showX || showIG) && !clean.isEmpty {
+                if showX && !clean.isEmpty {
                     let handleClean = clean.replacingOccurrences(of: " ", with: "")
-                    HStack(spacing: 8) {
-                        if showX {
-                            Button {
-                                onSelectFeed(.xUser(handleClean))
-                            } label: {
-                                HStack(spacing: 8) {
-                                    BrandLogoX(active: false, connected: false)
-                                    Text("@\(handleClean)")
-                                        .font(.system(size: 14, weight: .bold))
-                                        .lineLimit(1)
-                                    Spacer()
-                                }
-                                .padding(10)
-                                .liquidGlassCard(cornerRadius: 16)
-                            }
-                            .buttonStyle(ScalePressButtonStyle())
+                    Button {
+                        onSelectFeed(.xUser(handleClean))
+                    } label: {
+                        HStack(spacing: 8) {
+                            BrandLogoX(active: false, connected: false)
+                            Text("@\(handleClean)")
+                                .font(.system(size: 14, weight: .bold))
+                                .lineLimit(1)
+                            Spacer()
                         }
-
-                        if showIG {
-                            Button {
-                                onSelectFeed(.igUser(handleClean))
-                            } label: {
-                                HStack(spacing: 8) {
-                                    BrandLogoInstagram(active: false, connected: false)
-                                    Text("@\(handleClean)")
-                                        .font(.system(size: 14, weight: .bold))
-                                        .lineLimit(1)
-                                    Spacer()
-                                }
-                                .padding(10)
-                                .liquidGlassCard(cornerRadius: 16)
-                            }
-                            .buttonStyle(ScalePressButtonStyle())
-                        }
+                        .padding(10)
+                        .liquidGlassCard(cornerRadius: 16)
                     }
+                    .buttonStyle(ScalePressButtonStyle())
                 }
             }
 
@@ -1790,8 +1757,8 @@ struct GridThumb: View {
                         Text("OF").font(.system(size: 10, weight: .black))
                     } else if gif.isXPost {
                         Text("𝕏").font(.system(size: 10, weight: .black))
-                    } else if gif.isIGPost {
-                        Image(systemName: "camera.fill").font(.system(size: 9, weight: .bold))
+                    } else if gif.isPixivPost {
+                        Text("P").font(.system(size: 10, weight: .black))
                     } else if gif.isRule34Post {
                         Text("34").font(.system(size: 10, weight: .black))
                     } else {
@@ -1808,20 +1775,19 @@ struct GridThumb: View {
     }
 }
 
-// MARK: - 3. Profile / Follows View (Subreddits, Reddit Creators, X Creators, Instagram Creators)
+// MARK: - 3. Profile / Follows View (Subreddits, Reddit Creators & X Creators)
 
 struct GoonedFollowsView: View {
     var onOpenSettings: () -> Void
     var onSelectFeed: (FeedSource) -> Void
     var onConnectX: () -> Void
-    var onConnectIG: () -> Void
 
     @EnvironmentObject var store: UserStore
     @EnvironmentObject var app: AppState
     @State private var expandedSection: FollowsSection? = .accounts
 
     enum FollowsSection: String, Hashable {
-        case accounts, x, of, ig, subreddits, redditUsers
+        case accounts, x, of, subreddits, redditUsers
     }
 
     private func followsDropdown<Content: View>(
@@ -1880,7 +1846,6 @@ struct GoonedFollowsView: View {
         !store.data.followedSubreddits.isEmpty ||
         !store.data.followedUsers.isEmpty ||
         !store.data.followedXUsers.isEmpty ||
-        !store.data.followedIGUsers.isEmpty ||
         !store.data.followedOFCreators.isEmpty
     }
 
@@ -1922,7 +1887,7 @@ struct GoonedFollowsView: View {
                             .accounts,
                             icon: "person.crop.circle.badge.checkmark",
                             title: "Connected Accounts",
-                            summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.igSession.isConnected ? "IG On" : "IG Off")"
+                            summary: store.data.xSession.isConnected ? "𝕏 Connected" : "Connect 𝕏"
                         ) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack(spacing: 12) {
@@ -1976,70 +1941,6 @@ struct GoonedFollowsView: View {
                             }
                         }
 
-                        Divider().overlay(Color.white.opacity(0.14))
-
-                        // Personal Instagram Account Card
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle()
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [
-                                                    Color(red: 0.98, green: 0.35, blue: 0.35),
-                                                    Color(red: 0.85, green: 0.18, blue: 0.56),
-                                                    Color(red: 0.55, green: 0.22, blue: 0.85)
-                                                ],
-                                                startPoint: .bottomLeading,
-                                                endPoint: .topTrailing
-                                            )
-                                        )
-                                        .frame(width: 40, height: 40)
-                                    Image(systemName: "camera.fill").font(.system(size: 15, weight: .bold))
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    if store.data.igSession.isConnected {
-                                        let un = store.data.igSession.username
-                                        Text(un.isEmpty ? "Instagram Connected" : "@\(un)")
-                                            .font(.system(size: 15, weight: .bold))
-                                        Text("Streaming your personal Instagram Reels & Saved")
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.68))
-                                    } else {
-                                        Text("Personal Instagram")
-                                            .font(.system(size: 15, weight: .bold))
-                                        Text("Connect Instagram for Reels, Following & Saved")
-                                            .font(.caption)
-                                            .foregroundStyle(.white.opacity(0.68))
-                                    }
-                                }
-                                Spacer()
-                                if !store.data.igSession.isConnected {
-                                    Button(action: onConnectIG) {
-                                        Text("Connect")
-                                            .font(.subheadline.bold())
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 8)
-                                            .liquidGlassCapsule(active: true)
-                                    }
-                                }
-                            }
-
-                            if store.data.igSession.isConnected {
-                                HStack(spacing: 8) {
-                                    Button { onSelectFeed(.igReels) } label: {
-                                        Text("IG Reels").font(.caption.bold()).frame(maxWidth: .infinity).padding(.vertical, 8).liquidGlassCapsule(active: true)
-                                    }
-                                    Button { onSelectFeed(.igFollowing) } label: {
-                                        Text("IG Following").font(.caption.bold()).frame(maxWidth: .infinity).padding(.vertical, 8).liquidGlassCapsule()
-                                    }
-                                    Button { onSelectFeed(.igSaved) } label: {
-                                        Text("IG Saved").font(.caption.bold()).frame(maxWidth: .infinity).padding(.vertical, 8).liquidGlassCapsule()
-                                    }
-                                }
-                            }
-                        }
-
                         }
 
                         if !hasAnyFollows {
@@ -2056,7 +1957,7 @@ struct GoonedFollowsView: View {
                                 Text("No follows yet")
                                     .font(.system(size: 19, weight: .bold))
                                     .foregroundStyle(.white)
-                                Text("Tap + on any video to follow its subreddit, Reddit creator, 𝕏 creator, or Instagram creator.")
+                                Text("Tap + on any video to follow its subreddit, Reddit creator, OnlyFans creator, or 𝕏 creator.")
                                     .font(.system(size: 14))
                                     .foregroundStyle(.white.opacity(0.72))
                                     .multilineTextAlignment(.center)
@@ -2135,31 +2036,6 @@ struct GoonedFollowsView: View {
                                 }
                             }
 
-                            if !store.data.followedIGUsers.isEmpty {
-                                followsDropdown(
-                                    .ig,
-                                    icon: "camera.fill",
-                                    title: "Instagram Creators",
-                                    summary: "\(store.data.followedIGUsers.count) following"
-                                ) {
-                                    ForEach(store.data.followedIGUsers, id: \.self) { handle in
-                                        HStack {
-                                            Button { onSelectFeed(.igUser(handle)) } label: {
-                                                HStack(spacing: 10) {
-                                                    Circle().fill(Theme.accent.opacity(0.55)).frame(width: 34, height: 34)
-                                                        .overlay(Image(systemName: "camera.fill").font(.system(size: 12, weight: .bold)))
-                                                    Text("IG @\(handle)").font(.system(size: 15.5, weight: .bold))
-                                                    Spacer()
-                                                }
-                                            }
-                                            Button { store.toggleFollowIGUser(handle) } label: {
-                                                Text("Unfollow").font(.caption.bold()).padding(.horizontal, 12).padding(.vertical, 6).liquidGlassCapsule(tinted: store.data.settings.tintedGlass)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
                             if !store.data.followedSubreddits.isEmpty {
                                 followsDropdown(
                                     .subreddits,
@@ -2220,12 +2096,11 @@ struct GoonedFollowsView: View {
     }
 }
 
-// MARK: - 4. Settings Modal (X, Instagram, Rule34, Offline Vault, Autoplay, Video Fit, Appearance, Security)
+// MARK: - 4. Settings Modal (X, Rule34, Pixiv, Offline Vault, Autoplay, Video Fit, Appearance, Security)
 
 struct GoonedSettingsModal: View {
     @Binding var isPresented: Bool
     var onConnectX: () -> Void
-    var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
     var onConnectPixiv: () -> Void = {}
     var onSetupR34Key: () -> Void
@@ -2247,7 +2122,7 @@ struct GoonedSettingsModal: View {
     @State private var expandedSection: SettingsSection? = .accounts
 
     enum SettingsSection: String, Hashable {
-        case accounts, algorithm, playback, appearance, privacy, vault, igBot
+        case accounts, algorithm, playback, appearance, privacy, vault
     }
 
     private let delays = [3, 6, 10, 15]
@@ -2378,7 +2253,7 @@ struct GoonedSettingsModal: View {
                             .accounts,
                             icon: "person.crop.circle.badge.checkmark",
                             title: "Connected Accounts",
-                            summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.igSession.isConnected ? "IG On" : "IG Off") · \(store.data.pixivSession.isConnected ? "Pixiv On" : "Pixiv Off")"
+                            summary: "\(store.data.xSession.isConnected ? "𝕏 On" : "𝕏 Off") · \(store.data.pixivSession.isConnected ? "Pixiv On" : "Pixiv Off")"
                         ) {
                             Group {
                             // X.com
@@ -2418,61 +2293,6 @@ struct GoonedSettingsModal: View {
                                         .font(.system(size: 14, weight: .semibold))
                                     Spacer()
                                     Toggle("", isOn: $store.data.xSession.mixIntoForYou)
-                                        .labelsHidden()
-                                        .tint(Theme.accent)
-                                }
-                            }
-
-                            Divider().overlay(Color.white.opacity(0.14))
-
-                            // Instagram
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle()
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [
-                                                    Color(red: 0.98, green: 0.35, blue: 0.35),
-                                                    Color(red: 0.85, green: 0.18, blue: 0.56),
-                                                    Color(red: 0.55, green: 0.22, blue: 0.85)
-                                                ],
-                                                startPoint: .bottomLeading,
-                                                endPoint: .topTrailing
-                                            )
-                                        )
-                                        .frame(width: 38, height: 38)
-                                    Image(systemName: "camera.fill").font(.system(size: 14, weight: .bold))
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    let un = store.data.igSession.username
-                                    Text(store.data.igSession.isConnected ? (un.isEmpty ? "Instagram Connected" : "IG @\(un)") : "Personal Instagram")
-                                        .font(.system(size: 15, weight: .bold))
-                                    Text(store.data.igSession.isConnected ? "Reels, Following & Saved active" : "Sign in to stream your IG Reels")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Button {
-                                    if store.data.igSession.isConnected {
-                                        store.disconnectIG()
-                                    } else {
-                                        onConnectIG()
-                                    }
-                                } label: {
-                                    Text(store.data.igSession.isConnected ? "Disconnect" : "Connect")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 8)
-                                        .liquidGlassCapsule(active: !store.data.igSession.isConnected)
-                                }
-                            }
-
-                            if store.data.igSession.isConnected {
-                                HStack {
-                                    Text("Mix IG Reels into For You")
-                                        .font(.system(size: 14, weight: .semibold))
-                                    Spacer()
-                                    Toggle("", isOn: $store.data.igSession.mixIntoForYou)
                                         .labelsHidden()
                                         .tint(Theme.accent)
                                 }
@@ -2684,7 +2504,6 @@ struct GoonedSettingsModal: View {
                                 Toggle("Reddit", isOn: $taste.state.sourceSettings.includeReddit)
                                 Toggle("𝕏 (When connected)", isOn: $taste.state.sourceSettings.includeX)
                                 Toggle("OnlyFans", isOn: $taste.state.sourceSettings.includeOnlyFans)
-                                Toggle("Instagram Reels (When connected)", isOn: $taste.state.sourceSettings.includeInstagram)
                                 Toggle("Rule34", isOn: $taste.state.sourceSettings.includeRule34)
                                 Toggle("Long Videos", isOn: $taste.state.sourceSettings.includeLongVideos)
                             }
@@ -3181,18 +3000,6 @@ struct GoonedSettingsModal: View {
                             }
                         }
 
-                        // 7. ADMIN-ONLY INSTAGRAM !goon BOT SECTION
-                        if license.isAdmin {
-                            settingsDropdown(
-                                .igBot,
-                                icon: "paperplane.circle.fill",
-                                title: "Instagram !goon Bot",
-                                summary: "Admin · DM Auto-Responder"
-                            ) {
-                                AdminIGBotSection()
-                            }
-                        }
-
                         // Version Status Footer
                         HStack(spacing: 8) {
                             Spacer()
@@ -3630,7 +3437,7 @@ struct AlgorithmEditorSheet: View {
                                     store.removeBlockedTag(tag)
                                 }
                             } else {
-                                Text("No blocked #tags. Anything added here is automatically filtered out of For You, Search, Rule34, X, and IG.")
+                                Text("No blocked #tags. Anything added here is automatically filtered out of For You, Search, Rule34, Pixiv, and X.")
                                     .font(.system(size: 12))
                                     .foregroundStyle(.white.opacity(0.55))
                             }
@@ -3813,7 +3620,7 @@ struct WipeDataSheet: View {
                             Toggle("Keep Likes (\(store.data.liked.count))", isOn: $options.keepLikes)
                             Toggle("Keep Following", isOn: $options.keepFollowing)
                             Toggle("Keep Offline Vault (\(store.data.downloaded.count))", isOn: $options.keepOfflineVault)
-                            Toggle("Keep Connected Accounts (𝕏 / IG / R34)", isOn: $options.keepAccounts)
+                            Toggle("Keep Connected Accounts (𝕏 / Pixiv / R34)", isOn: $options.keepAccounts)
                             Toggle("Keep Smart Algorithm & Taste", isOn: $options.keepAlgorithm)
                             if app.hasPasscode {
                                 Toggle("Keep App Passcode", isOn: $options.keepPasscode)
@@ -3939,7 +3746,6 @@ struct CreatorProfileGridView: View {
         }
         switch source {
         case .xUser(let u): return store.isFollowingXUser(u)
-        case .igUser(let u): return store.isFollowingIGUser(u)
         case .ofCreator(let id, let handle, _): return store.isFollowingOFCreator(id: id, handle: handle)
         case .user(let u): return store.isFollowingUser(u)
         case .subreddit(let s): return store.isFollowingSubreddit(s)
@@ -3950,7 +3756,7 @@ struct CreatorProfileGridView: View {
     private var canFollow: Bool {
         if r34BookmarkTarget != nil { return true }
         switch source {
-        case .xUser, .igUser, .ofCreator, .user, .subreddit: return true
+        case .xUser, .ofCreator, .user, .subreddit: return true
         default: return false
         }
     }
@@ -3963,7 +3769,6 @@ struct CreatorProfileGridView: View {
         }
         switch source {
         case .xUser(let u): store.toggleFollowXUser(u)
-        case .igUser(let u): store.toggleFollowIGUser(u)
         case .ofCreator(let id, let handle, let displayName): store.toggleFollowOFCreator(id: id, name: handle, displayName: displayName)
         case .user(let u): store.toggleFollowUser(u)
         case .subreddit(let s): store.toggleFollowSubreddit(s)
@@ -4191,7 +3996,6 @@ struct AlgorithmStudioControlsCard: View {
                 sourceWeightSlider(title: "Reddit", key: "reddit")
                 sourceWeightSlider(title: "OnlyFans", key: "onlyfans")
                 sourceWeightSlider(title: "𝕏", key: "x")
-                sourceWeightSlider(title: "Instagram", key: "instagram")
                 sourceWeightSlider(title: "Rule34", key: "rule34")
                 sourceWeightSlider(title: "Long Videos", key: "long")
             }
@@ -4794,493 +4598,5 @@ struct Rule34MainGridView: View {
         }
         .foregroundStyle(.white)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
-
-// MARK: - Admin Instagram !goon Bot Control Section
-
-struct AdminIGBotSection: View {
-    @EnvironmentObject var store: UserStore
-    @ObservedObject private var license = LicenseManager.shared
-
-    @State private var isLoading = false
-    @State private var isSaving = false
-    @State private var isTesting = false
-
-    @State private var enabled = false
-    @State private var online = false
-    @State private var loggedInHandle = ""
-    @State private var commandsServed = 0
-    @State private var mediaSent = 0
-    @State private var lastError: String? = nil
-
-    @State private var deliveryMode = "direct"
-    @State private var mediaCount = 5
-
-    @State private var igUsername = ""
-    @State private var igPassword = ""
-    @State private var hasIgPassword = false
-
-    @State private var hasXAuth = false
-    @State private var xAuthToken = ""
-    @State private var xCt0 = ""
-
-    @State private var hasR34Key = false
-    @State private var r34UserId = ""
-    @State private var r34ApiKey = ""
-
-    @State private var testTag = "nsfw"
-    @State private var statusBanner: String? = nil
-    @State private var testResultText: String? = nil
-
-    private var baseURL: String { LicenseManager.defaultServerURL }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            statusHeaderBlock
-            Divider().overlay(Color.white.opacity(0.12))
-            burnerAccountBlock
-            Divider().overlay(Color.white.opacity(0.12))
-            deliveryModeBlock
-            Divider().overlay(Color.white.opacity(0.12))
-            mediaSourcesBlock
-            Divider().overlay(Color.white.opacity(0.12))
-            actionsAndTestBlock
-        }
-        .task {
-            await loadStatus()
-        }
-    }
-
-    private var statusHeaderBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Enable !goon Bot")
-                        .font(.system(size: 14.5, weight: .bold))
-                        .foregroundStyle(.white)
-                    Text("Replies to IG DMs with X & Rule34 media")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.65))
-                }
-                Spacer()
-                Toggle("", isOn: $enabled)
-                    .labelsHidden()
-                    .tint(Theme.accent)
-            }
-
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(online ? Color.green : Color.white.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    Text(online ? "Online" : "Offline")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(online ? Color.green : .white.opacity(0.7))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .liquidGlassCapsule()
-
-                if !loggedInHandle.isEmpty {
-                    Text("@\(loggedInHandle)")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Text("\(commandsServed) replies · \(mediaSent) sent")
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-
-            if let err = lastError, !err.isEmpty {
-                Text("Last error: \(err)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.48))
-                    .lineLimit(3)
-            }
-        }
-    }
-
-    private var burnerAccountBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Burner IG Account")
-                .font(.system(size: 13, weight: .bold))
-                .foregroundStyle(.white.opacity(0.9))
-
-            TextField("IG Username", text: $igUsername)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.system(size: 13.5))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-            SecureField(hasIgPassword ? "Saved ••••••••" : "IG Password", text: $igPassword)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .font(.system(size: 13.5))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-    }
-
-    private var deliveryModeBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Delivery Mode")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.9))
-                Spacer()
-                Text("\(mediaCount) items")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    deliveryMode = "direct"
-                } label: {
-                    Text("Direct Media (\(mediaCount) items)")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: deliveryMode == "direct")
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    deliveryMode = "link"
-                } label: {
-                    Text("Gallery Link")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: deliveryMode == "link")
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var mediaSourcesBlock: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Media Sources")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.9))
-                Spacer()
-                Text("\(hasXAuth ? "𝕏 OK" : "𝕏 —") · \(hasR34Key ? "R34 OK" : "R34 —")")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.65))
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    let sess = store.data.xSession
-                    if !sess.authToken.isEmpty { xAuthToken = sess.authToken }
-                    if !sess.ct0.isEmpty { xCt0 = sess.ct0 }
-                    statusBanner = sess.isConnected ? "Filled from connected 𝕏 account" : "Connect 𝕏 in Accounts first"
-                } label: {
-                    Text("Use My Connected 𝕏")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    let creds = store.data.r34Credentials
-                    r34UserId = creds.effectiveUserId
-                    r34ApiKey = creds.effectiveApiKey
-                    statusBanner = "Filled from connected Rule34 credentials"
-                } label: {
-                    Text("Use My Connected R34")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
-                }
-                .buttonStyle(.plain)
-            }
-
-            Group {
-                TextField("Rule34 User ID", text: $r34UserId)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                SecureField(hasR34Key ? "Rule34 API Key (Saved ••••••••)" : "Rule34 API Key", text: $r34ApiKey)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                SecureField(hasXAuth ? "X auth_token (Saved ••••••••)" : "X auth_token", text: $xAuthToken)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                SecureField(hasXAuth ? "X ct0 (Saved ••••••••)" : "X ct0", text: $xCt0)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-        }
-    }
-
-    private var actionsAndTestBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button {
-                    Task { await saveConfig() }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isSaving {
-                            ProgressView().tint(.white).scaleEffect(0.8)
-                        }
-                        Text(isSaving ? "Saving..." : "Save & Apply")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: true)
-                }
-                .buttonStyle(.plain)
-                .disabled(isSaving)
-
-                Button {
-                    Task { await loadStatus() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .liquidGlassCircle(tinted: store.data.settings.tintedGlass)
-                }
-                .buttonStyle(.plain)
-                .disabled(isLoading)
-            }
-
-            if let msg = statusBanner, !msg.isEmpty {
-                Text(msg)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
-            }
-
-            HStack(spacing: 8) {
-                TextField("#tag (e.g. nsfw)", text: $testTag)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                Button {
-                    Task { await runDryTest() }
-                } label: {
-                    HStack(spacing: 5) {
-                        if isTesting {
-                            ProgressView().tint(.white).scaleEffect(0.75)
-                        }
-                        Text(isTesting ? "Testing" : "Test #tag")
-                            .font(.system(size: 12.5, weight: .bold))
-                            .foregroundStyle(.white)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .liquidGlassCapsule(tinted: store.data.settings.tintedGlass, active: false)
-                }
-                .buttonStyle(.plain)
-                .disabled(isTesting)
-            }
-
-            if let res = testResultText, !res.isEmpty {
-                Text(res)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.accentBright)
-            }
-        }
-    }
-
-    private func loadStatus() async {
-        let key = license.status.licenseKey
-        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot") else { return }
-        isLoading = true
-        defer { isLoading = false }
-
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 12
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        req.setValue(key, forHTTPHeaderField: "X-License-Key")
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                statusBanner = "Could not load IG Bot status"
-                return
-            }
-            let cfg = (obj["config"] as? [String: Any]) ?? obj
-            let st = (obj["status"] as? [String: Any]) ?? obj
-
-            enabled = (cfg["enabled"] as? Bool) ?? enabled
-            deliveryMode = (cfg["deliveryMode"] as? String) ?? "direct"
-            mediaCount = (cfg["resultsPerCommand"] as? Int) ?? (cfg["mediaCount"] as? Int) ?? 5
-
-            if let igObj = cfg["ig"] as? [String: Any] {
-                igUsername = (igObj["username"] as? String) ?? ""
-                hasIgPassword = (igObj["hasPassword"] as? Bool) ?? false
-            } else {
-                igUsername = (cfg["igUsername"] as? String) ?? igUsername
-                hasIgPassword = (cfg["hasIgPassword"] as? Bool) ?? hasIgPassword
-            }
-
-            if let xObj = cfg["x"] as? [String: Any] {
-                hasXAuth = (xObj["hasAuth"] as? Bool) ?? false
-            } else {
-                hasXAuth = (cfg["hasXAuth"] as? Bool) ?? hasXAuth
-            }
-
-            if let r34Obj = cfg["rule34"] as? [String: Any] {
-                r34UserId = (r34Obj["userId"] as? String) ?? ""
-                hasR34Key = (r34Obj["hasApiKey"] as? Bool) ?? false
-            } else {
-                hasR34Key = (cfg["hasR34Key"] as? Bool) ?? hasR34Key
-            }
-
-            online = (st["running"] as? Bool) ?? (st["online"] as? Bool) ?? false
-            loggedInHandle = (st["loggedInAs"] as? String) ?? (st["loggedIn"] as? String) ?? ""
-            commandsServed = (st["commandsServed"] as? Int) ?? 0
-            mediaSent = (st["mediaSent"] as? Int) ?? 0
-            lastError = st["lastError"] as? String
-        } catch {
-            statusBanner = "Load failed: \(error.localizedDescription)"
-        }
-    }
-
-    private func saveConfig() async {
-        let key = license.status.licenseKey
-        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot") else { return }
-        isSaving = true
-        defer { isSaving = false }
-
-        var igDict: [String: Any] = [
-            "username": igUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        ]
-        let trimmedPass = igPassword.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedPass.isEmpty { igDict["password"] = trimmedPass }
-
-        var xDict: [String: Any] = [:]
-        let trimmedXAuth = xAuthToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedXCt0 = xCt0.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedXAuth.isEmpty { xDict["authToken"] = trimmedXAuth }
-        if !trimmedXCt0.isEmpty { xDict["ct0"] = trimmedXCt0 }
-
-        var r34Dict: [String: Any] = [
-            "userId": r34UserId.trimmingCharacters(in: .whitespacesAndNewlines)
-        ]
-        let trimmedR34Key = r34ApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedR34Key.isEmpty { r34Dict["apiKey"] = trimmedR34Key }
-
-        var payload: [String: Any] = [
-            "enabled": enabled,
-            "deliveryMode": deliveryMode,
-            "resultsPerCommand": mediaCount,
-            "mediaCount": mediaCount,
-            "ig": igDict,
-            "rule34": r34Dict
-        ]
-        if !xDict.isEmpty {
-            payload["x"] = xDict
-        }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 15
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(key, forHTTPHeaderField: "X-License-Key")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (obj["ok"] as? Bool) == true else {
-                statusBanner = "Save failed"
-                return
-            }
-            igPassword = ""
-            xAuthToken = ""
-            xCt0 = ""
-            r34ApiKey = ""
-            statusBanner = "Saved & synced live!"
-            await loadStatus()
-        } catch {
-            statusBanner = "Save error: \(error.localizedDescription)"
-        }
-    }
-
-    private func runDryTest() async {
-        let key = license.status.licenseKey
-        guard !key.isEmpty, let url = URL(string: "\(baseURL)/v1/admin/ig-bot/test") else { return }
-        isTesting = true
-        defer { isTesting = false }
-
-        let clean = testTag.trimmingCharacters(in: .whitespacesAndNewlines)
-        let tagOnly = clean.hasPrefix("#") ? String(clean.dropFirst()) : (clean.isEmpty ? "nsfw" : clean)
-        let command = clean.hasPrefix("!") ? clean : "!goon #\(tagOnly)"
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 20
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(key, forHTTPHeaderField: "X-License-Key")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "command": command,
-            "tag": tagOnly
-        ])
-
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                testResultText = "Test failed (HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0))"
-                return
-            }
-            if (obj["ok"] as? Bool) == true {
-                let count = (obj["count"] as? Int) ?? 0
-                let items = (obj["items"] as? [[String: Any]]) ?? []
-                let r34Count = items.filter { ($0["source"] as? String)?.lowercased().contains("rule34") == true }.count
-                let xCount = items.filter { ($0["source"] as? String)?.lowercased() == "x" }.count
-                testResultText = "Found \(count) items (Rule34: \(r34Count) · 𝕏: \(xCount))"
-            } else {
-                testResultText = "Test error: \((obj["error"] as? String) ?? "unknown")"
-            }
-        } catch {
-            testResultText = "Test error: \(error.localizedDescription)"
-        }
     }
 }

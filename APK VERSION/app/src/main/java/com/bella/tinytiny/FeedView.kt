@@ -91,11 +91,11 @@ fun FeedView(
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
-    onSelectIGUser: (String) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
     onSelectOFCreator: (String, String) -> Unit,
+    onSelectPixivUser: (String, String?) -> Unit = { _, _ -> },
+    onSelectFanboxCreator: (String, String?) -> Unit = { _, _ -> },
     onConnectX: () -> Unit,
-    onConnectIG: () -> Unit,
     onConnectReddit: () -> Unit = {},
     onConnectPixiv: () -> Unit = {}
 ) {
@@ -125,7 +125,6 @@ fun FeedView(
             model = model,
             onOpenCategories = onOpenCategories,
             onConnectX = onConnectX,
-            onConnectIG = onConnectIG,
             onConnectReddit = onConnectReddit,
             onConnectPixiv = onConnectPixiv
         )
@@ -250,7 +249,6 @@ fun FeedView(
                     isEndOfFeed = true,
                     onOpenCategories = onOpenCategories,
                     onConnectX = onConnectX,
-                    onConnectIG = onConnectIG,
                     onConnectReddit = onConnectReddit,
                     onConnectPixiv = onConnectPixiv
                 )
@@ -275,9 +273,10 @@ fun FeedView(
                     onSelectSubreddit = { sub -> UserStore.shared.recordProfileVisitSignal(gif); onSelectSubreddit(sub) },
                     onSelectUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectUser(u) },
                     onSelectXUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectXUser(u) },
-                    onSelectIGUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectIGUser(u) },
                     onSelectRule34Tag = onSelectRule34Tag,
                     onSelectOFCreator = { id, h -> UserStore.shared.recordProfileVisitSignal(gif); onSelectOFCreator(id, h) },
+                    onSelectPixivUser = { uid, name -> UserStore.shared.recordProfileVisitSignal(gif); onSelectPixivUser(uid, name) },
+                    onSelectFanboxCreator = { cid, name -> UserStore.shared.recordProfileVisitSignal(gif); onSelectFanboxCreator(cid, name) },
                     onMoreLikeThis = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         SmartTasteEngine.shared.boostMoreLikeThis(gif, UserStore.shared.categories.value)
@@ -406,9 +405,10 @@ fun GoonedReelCell(
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
-    onSelectIGUser: (String) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
     onSelectOFCreator: (String, String) -> Unit,
+    onSelectPixivUser: (String, String?) -> Unit = { _, _ -> },
+    onSelectFanboxCreator: (String, String?) -> Unit = { _, _ -> },
     onMoreLikeThis: () -> Unit = {},
     onDislike: () -> Unit,
     onOpenTuneFeed: () -> Unit = {},
@@ -464,7 +464,7 @@ fun GoonedReelCell(
     val playToEndState = rememberUpdatedState(userData.settings.playVideosToEnd)
     val onAutoScrollNextState = rememberUpdatedState(onAutoScrollNext)
 
-    LaunchedEffect(gif.id) {
+    LaunchedEffect(gif.id, retryToken) {
         if (gif.isLongVideoPost && resolvedUrls.isEmpty()) {
             resolvingLongVideo = true
             val urls = LongVideoAPI.resolvePlayableURLs(gif)
@@ -472,11 +472,16 @@ fun GoonedReelCell(
             val album = MediaMetaRegistry.albumItems(gif.id)
             if (album.isNotEmpty()) albumItems = album
             resolvingLongVideo = false
+            if (urls.isEmpty() && album.isEmpty()) playbackFailed = true
         } else if (gif.isRule34VideoPost && resolvedUrls.isEmpty()) {
             // R2: Lazy MP4 resolution for rule34video.com
             resolvingLongVideo = true
             val urls = Rule34VideoAPI.resolvePlayableURLs(gif)
-            if (urls.isNotEmpty()) resolvedUrls = urls
+            if (urls.isNotEmpty()) {
+                resolvedUrls = urls
+            } else {
+                playbackFailed = true
+            }
             resolvingLongVideo = false
         }
     }
@@ -1062,7 +1067,15 @@ fun GoonedReelCell(
                                 when {
                                     gif.isOnlyFansPost -> gif.onlyFansCreatorId?.let { onSelectOFCreator(it, author) }
                                     gif.isXPost -> onSelectXUser(author)
-                                    gif.isIGPost -> onSelectIGUser(author)
+                                    gif.isFanboxPost -> {
+                                        val cid = MediaMetaRegistry.creatorId(gif.id) ?: author
+                                        if (cid.isNotBlank()) onSelectFanboxCreator(cid, author)
+                                    }
+                                    gif.isPixivPost -> {
+                                        val uid = MediaMetaRegistry.creatorId(gif.id) ?: author
+                                        if (uid.isNotBlank()) onSelectPixivUser(uid, author)
+                                    }
+                                    gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
                                     gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
                                     !gif.isLongVideoPost -> onSelectUser(author)
                                 }
@@ -1072,7 +1085,9 @@ fun GoonedReelCell(
                     val srcName = gif.longVideoSiteLabel ?: when {
                         gif.isOnlyFansPost -> "OnlyFans"
                         gif.isXPost -> "𝕏"
-                        gif.isIGPost -> "Instagram"
+                        gif.isFanboxPost -> "FANBOX"
+                        gif.isPixivPost -> "Pixiv"
+                        gif.isRule34VideoPost -> "Rule34Video"
                         gif.isRule34Post -> "Rule34"
                         else -> gif.subreddit?.let { "r/$it" }
                     }
@@ -1212,13 +1227,17 @@ fun GoonedReelCell(
                             ) {
                                 Icon(Icons.Default.KeyboardDoubleArrowDown, contentDescription = "Auto-Scroll", tint = Color.White, modifier = Modifier.size(16.dp))
                             }
-                            val canFollow = !gif.author.isNullOrEmpty() || !gif.subreddit.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty()
+                            val canFollow = !gif.isPixivPost && !gif.isFanboxPost &&
+                                (!gif.author.isNullOrEmpty() || !gif.subreddit.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty())
                             if (canFollow) {
                                 val ofKey = gif.onlyFansCreatorId ?: gif.author
                                 val isFollowed = when {
                                     gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.isFollowingOFCreator(it, gif.author ?: it) } == true
                                     gif.isXPost -> gif.author?.let { UserStore.shared.isFollowingXUser(it) } == true
-                                    gif.isIGPost -> gif.author?.let { UserStore.shared.isFollowingIGUser(it) } == true
+                                    gif.isRule34Post -> {
+                                        val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
+                                        firstTag != null && UserStore.shared.isSavedRule34Tag(firstTag)
+                                    }
                                     !gif.subreddit.isNullOrEmpty() -> UserStore.shared.isFollowingSubreddit(gif.subreddit!!)
                                     else -> gif.author?.let { UserStore.shared.isFollowingUser(it) } == true
                                 }
@@ -1229,7 +1248,6 @@ fun GoonedReelCell(
                                         when {
                                             gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, gif.author ?: it, null) }
                                             gif.isXPost -> gif.author?.let { UserStore.shared.toggleFollowXUser(it) }
-                                            gif.isIGPost -> gif.author?.let { UserStore.shared.toggleFollowIGUser(it) }
                                             gif.isRule34Post -> {
                                                 val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
                                                 if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
@@ -1257,7 +1275,15 @@ fun GoonedReelCell(
                                 when {
                                     gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: gif.author)?.let { onSelectOFCreator(it, gif.author ?: it) }
                                     gif.isXPost -> gif.author?.let { onSelectXUser(it) }
-                                    gif.isIGPost -> gif.author?.let { onSelectIGUser(it) }
+                                    gif.isFanboxPost -> {
+                                        val cid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
+                                        if (!cid.isNullOrBlank()) onSelectFanboxCreator(cid, gif.author)
+                                    }
+                                    gif.isPixivPost -> {
+                                        val uid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
+                                        if (!uid.isNullOrBlank()) onSelectPixivUser(uid, gif.author)
+                                    }
+                                    gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
                                     gif.isRule34Post -> {
                                         val u = gif.author
                                         onSelectRule34Tag(if (!u.isNullOrEmpty() && !u.equals("rule34", true)) "user:$u" else "")
@@ -1269,9 +1295,9 @@ fun GoonedReelCell(
                             }
                         ) {
                             when {
+                                gif.isFanboxPost || gif.isPixivPost -> BrandLogoPixiv(36.dp)
                                 gif.isRule34Post -> BrandLogoRule34(36.dp)
                                 gif.isXPost -> BrandLogoX(36.dp)
-                                gif.isIGPost -> BrandLogoInstagram(36.dp)
                                 gif.isOnlyFansPost -> BrandLogoOnlyFans(36.dp)
                                 gif.isLongVideoPost -> BrandLogoLongVideos(36.dp)
                                 else -> Box(Modifier.size(36.dp).clip(CircleShape).background(Color(0xFFF078A0)), contentAlignment = Alignment.Center) {
@@ -1509,8 +1535,9 @@ fun GoonedReelCell(
             onSelectSubreddit = { s -> showMoreSheet = false; onSelectSubreddit(s) },
             onSelectUser = { u -> showMoreSheet = false; onSelectUser(u) },
             onSelectXUser = { u -> showMoreSheet = false; onSelectXUser(u) },
-            onSelectIGUser = { u -> showMoreSheet = false; onSelectIGUser(u) },
             onSelectOFCreator = { id, h -> showMoreSheet = false; onSelectOFCreator(id, h) },
+            onSelectPixivUser = { uid, name -> showMoreSheet = false; onSelectPixivUser(uid, name) },
+            onSelectFanboxCreator = { cid, name -> showMoreSheet = false; onSelectFanboxCreator(cid, name) },
             onMoreLikeThis = { showMoreSheet = false; onMoreLikeThis() },
             onDislike = { showMoreSheet = false; onDislike() },
             onShare = { showMoreSheet = false; onShare() },
@@ -1727,7 +1754,6 @@ fun FeedStateView(
     isEndOfFeed: Boolean = false,
     onOpenCategories: () -> Unit,
     onConnectX: () -> Unit,
-    onConnectIG: () -> Unit,
     onConnectReddit: () -> Unit = {},
     onConnectPixiv: () -> Unit = {}
 ) {
@@ -1768,13 +1794,6 @@ fun FeedStateView(
                 Button(onClick = onConnectX, colors = ButtonDefaults.buttonColors(containerColor = Theme.accent), shape = RoundedCornerShape(999.dp)) {
                     Text("Sign in with 𝕏", fontWeight = FontWeight.Bold)
                 }
-            } else if (src.isIGFeed && !userData.igSession.isConnected) {
-                BrandLogoInstagram(44.dp)
-                Text("Connect Personal Instagram", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("Sign in once to stream IG Reels, Following, and Saved clips.", color = Theme.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
-                Button(onClick = onConnectIG, colors = ButtonDefaults.buttonColors(containerColor = Theme.accent), shape = RoundedCornerShape(999.dp)) {
-                    Text("Sign in with Instagram", fontWeight = FontWeight.Bold)
-                }
             } else if (src.isRedditPersonalFeed && !userData.redditSession.isConnected) {
                 BrandLogoReddit(44.dp)
                 Text("Connect Personal Reddit", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -1787,7 +1806,7 @@ fun FeedStateView(
             ) {
                 BrandLogoPixiv(44.dp)
                 Text("Connect Pixiv & FANBOX", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text("Sign in once to unlock R-18 feeds, Following, Bookmarks, Ugoira MP4, and FANBOX creators.", color = Theme.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
+                Text("Sign in once to unlock R-18 feeds, Following, Bookmarks, and FANBOX creators.", color = Theme.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
                 Button(onClick = onConnectPixiv, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)), shape = RoundedCornerShape(999.dp)) {
                     Text("Sign in with Pixiv", fontWeight = FontWeight.Bold)
                 }
@@ -1822,8 +1841,9 @@ fun PostMoreSheet(
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
-    onSelectIGUser: (String) -> Unit,
     onSelectOFCreator: (String, String) -> Unit,
+    onSelectPixivUser: (String, String?) -> Unit = { _, _ -> },
+    onSelectFanboxCreator: (String, String?) -> Unit = { _, _ -> },
     onMoreLikeThis: () -> Unit = {},
     onDislike: () -> Unit = {},
     onShare: () -> Unit,
@@ -2016,8 +2036,7 @@ fun PostMoreSheet(
                 val isFollowed = when {
                     gif.isOnlyFansPost -> UserStore.shared.isFollowingOFCreator(gif.onlyFansCreatorId, u)
                     gif.isXPost -> UserStore.shared.isFollowingXUser(u)
-                    gif.isIGPost -> UserStore.shared.isFollowingIGUser(u)
-                    gif.isRule34Post -> false
+                    gif.isRule34Post || gif.isPixivPost || gif.isFanboxPost -> false
                     else -> UserStore.shared.isFollowingUser(u)
                 }
                 Row(
@@ -2029,7 +2048,15 @@ fun PostMoreSheet(
                             when {
                                 gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: u).let { onSelectOFCreator(it, u) }
                                 gif.isXPost -> onSelectXUser(u)
-                                gif.isIGPost -> onSelectIGUser(u)
+                                gif.isFanboxPost -> {
+                                    val cid = MediaMetaRegistry.creatorId(gif.id) ?: u
+                                    if (cid.isNotBlank()) onSelectFanboxCreator(cid, u)
+                                }
+                                gif.isPixivPost -> {
+                                    val uid = MediaMetaRegistry.creatorId(gif.id) ?: u
+                                    if (uid.isNotBlank()) onSelectPixivUser(uid, u)
+                                }
+                                gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
                                 gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true) && !u.equals("rule34video.com", true)) "user:$u" else "")
                                 !gif.isLongVideoPost -> onSelectUser(u)
                                 else -> {}
@@ -2039,18 +2066,24 @@ fun PostMoreSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (gif.isRule34Post) "Uploader: $u" else "@$u",
+                            if (gif.isRule34VideoPost) "Source: Rule34Video"
+                            else if (gif.isRule34Post) "Uploader: $u"
+                            else "@$u",
                             color = Color.White,
                             fontWeight = FontWeight.Bold,
                             fontSize = 14.5.sp
                         )
                         Text(
-                            if (gif.isRule34Post) "Tap to browse uploads (not artist tag)" else "Tap to open profile",
+                            when {
+                                gif.isRule34VideoPost -> "Rule34Video catalog"
+                                gif.isRule34Post -> "Tap to browse uploads (not artist tag)"
+                                else -> "Tap to open profile"
+                            },
                             color = Theme.textSecondary,
                             fontSize = 11.5.sp
                         )
                     }
-                    if (!gif.isRule34Post && !gif.isLongVideoPost) {
+                    if (!gif.isRule34Post && !gif.isLongVideoPost && !gif.isPixivPost && !gif.isFanboxPost) {
                         Box(
                             modifier = Modifier
                                 .liquidGlassCapsule(tinted, active = isFollowed)
@@ -2059,7 +2092,6 @@ fun PostMoreSheet(
                                     when {
                                         gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: u).let { UserStore.shared.toggleFollowOFCreator(it, u, null) }
                                         gif.isXPost -> UserStore.shared.toggleFollowXUser(u)
-                                        gif.isIGPost -> UserStore.shared.toggleFollowIGUser(u)
                                         else -> UserStore.shared.toggleFollowUser(u)
                                     }
                                     UserStore.shared.recordFollowSignal(gif, willFollow)
@@ -2073,7 +2105,7 @@ fun PostMoreSheet(
             }
 
             // Subreddit Card + Join/Joined Toggle
-            gif.subreddit?.takeIf { it.isNotBlank() && !gif.isLongVideoPost && !gif.isRule34Post }?.let { sub ->
+            gif.subreddit?.takeIf { it.isNotBlank() && !gif.isLongVideoPost && !gif.isRule34Post && !gif.isPixivPost && !gif.isFanboxPost }?.let { sub ->
                 val joined = UserStore.shared.isFollowingSubreddit(sub)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

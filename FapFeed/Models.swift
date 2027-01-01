@@ -109,7 +109,7 @@ struct Lossy<T: Decodable>: Decodable {
     init(from decoder: Decoder) throws { value = try? T(from: decoder) }
 }
 
-/// Unified post model supporting `api.gooned.app`, Personal X.com, Personal Instagram, Rule34.xxx, and Offline Vault.
+/// Unified post model supporting `api.gooned.app`, Personal X.com, Rule34.xxx, Pixiv, and Offline Vault.
 struct Gif: Codable, Identifiable, Hashable {
     let id: String
     var title: String?
@@ -133,22 +133,11 @@ struct Gif: Codable, Identifiable, Hashable {
     static func == (a: Gif, b: Gif) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
 
-    /// Stable, query-stripped identifier so repeating posts across rotating CDN tokens,
-    /// Instagram `_userId` suffixes, or cross-posted URLs are always deduplicated.
+    /// Stable, query-stripped identifier so repeating posts across rotating CDN tokens
+    /// or cross-posted URLs are always deduplicated.
     var canonicalDedupeKey: String {
         if isPixivPost {
             return "pixiv_\(id.lowercased())"
-        }
-        if isIGPost {
-            if let permalink,
-               let url = URL(string: permalink),
-               let code = url.pathComponents.last(where: { !$0.isEmpty && $0 != "reel" && $0 != "p" }),
-               code.count >= 5 {
-                return "ig_code_\(code)"
-            }
-            let raw = id.hasPrefix("ig_") ? String(id.dropFirst(3)) : id
-            let base = raw.split(separator: "_").first.map(String.init) ?? raw
-            return "ig_pk_\(base)"
         }
         let media = muxedUrlHd ?? muxedUrl ?? mediaUrl ?? posterUrl
         if let extraKey = MediaMetaRegistry.canonicalMediaFingerprint(for: self) {
@@ -177,7 +166,7 @@ struct Gif: Codable, Identifiable, Hashable {
         guard !cleanPath.isEmpty else { return "" }
 
         // Unwrap Pixiv ugoira proxy endpoint by its numeric ?id= parameter
-        if lowerPath.hasSuffix("/v1/pixiv/ugoira") || lowerPath.hasSuffix("/vps/pixiv/ugoira") {
+        if lowerPath.hasSuffix("/v1/pixiv/ugoira") {
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let idVal = comps.queryItems?.first(where: { $0.name == "id" })?.value,
                !idVal.isEmpty {
@@ -186,15 +175,10 @@ struct Gif: Codable, Identifiable, Hashable {
             return ""
         }
 
-        // Unwrap Worker/VPS media proxy, faststart, webm2mp4, and reddit-mux endpoints
+        // Unwrap Worker media proxy, faststart, and reddit-mux endpoints
         if lowerPath.hasSuffix("/v1/media/proxy")
-            || lowerPath.hasSuffix("/vps/media/proxy")
             || lowerPath.hasSuffix("/v1/media/faststart")
-            || lowerPath.hasSuffix("/vps/media/faststart")
-            || lowerPath.hasSuffix("/v1/media/webm2mp4")
-            || lowerPath.hasSuffix("/vps/media/webm2mp4")
-            || lowerPath.hasSuffix("/v1/media/reddit-mux")
-            || lowerPath.hasSuffix("/vps/media/reddit-mux") {
+            || lowerPath.hasSuffix("/v1/media/reddit-mux") {
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let innerRaw = comps.queryItems?.first(where: { $0.name == "url" || $0.name == "video" })?.value,
                let innerURL = URL(string: innerRaw) {
@@ -255,10 +239,6 @@ struct Gif: Codable, Identifiable, Hashable {
 
     var isXPost: Bool {
         id.hasPrefix("x_") || (sourceUrl?.contains("x.com") == true) || (permalink?.contains("x.com") == true)
-    }
-
-    var isIGPost: Bool {
-        id.hasPrefix("ig_") || (sourceUrl?.contains("instagram.com") == true) || (permalink?.contains("instagram.com") == true)
     }
 
     var isRule34Post: Bool {
@@ -337,8 +317,8 @@ struct Gif: Codable, Identifiable, Hashable {
         if ["mp4", "mov", "m4v", "m3u8"].contains(pathExt) || lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m4v") || lower.contains(".m3u8") {
             return true
         }
-        // Some CDN video URLs don't end in .mp4 (e.g. X/IG/Reddit v.redd.it without ext)
-        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/") || lower.contains("/v1/pixiv/ugoira") || lower.contains("pixiv/ugoira")
+        // Some CDN video URLs don't end in .mp4 (e.g. X/Reddit v.redd.it without ext)
+        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/") || lower.contains("/v1/pixiv/ugoira") || lower.contains("pixiv/ugoira")
     }
 
     private static func isRenderableImageURLString(_ s: String) -> Bool {
@@ -559,7 +539,7 @@ enum MediaMetaRegistry {
     private static var originalSourceLinks: [String: String] = [:]
 
     static let nonContentStopTags: Set<String> = [
-        "onlyfans", "of", "rule34", "r34", "reddit", "x", "twitter", "instagram", "ig",
+        "onlyfans", "of", "rule34", "r34", "reddit", "x", "twitter",
         "eporner", "pornhub", "xhamster", "spankbang", "xvideos", "tiktok", "tiktok_nsfw",
         "snapchat", "snapchat_nsfw", "fyp", "foryou", "foryoupage", "viral", "trending",
         "new", "free", "ppv", "customs", "linkinbio", "dm", "dms", "announcements",
@@ -726,7 +706,7 @@ enum MediaMetaRegistry {
         if let direct = postTags[postId], !direct.isEmpty {
             return direct
         }
-        // Creator-cluster inheritance for tagless videos (IG Reels / X / OF)
+        // Creator-cluster inheritance for tagless videos (X / OF)
         if let cid = postCreatorIds[postId], let inherited = creatorClusterTags["id:\(cid.lowercased())"], !inherited.isEmpty {
             return inherited
         }

@@ -760,17 +760,17 @@ object LicenseManager {
 
                 val local = UserStore.shared.data.value
                 val isTrulyEmpty = local.liked.isEmpty() && local.downloaded.isEmpty() &&
-                    !local.xSession.isConnected && !local.igSession.isConnected &&
+                    !local.xSession.isConnected &&
                     !local.redditSession.isConnected && !local.r34Credentials.isConnected &&
                     local.followedUsers.isEmpty() && local.followedXUsers.isEmpty() &&
-                    local.followedIGUsers.isEmpty() && local.followedSubreddits.isEmpty() &&
+                    local.followedSubreddits.isEmpty() &&
                     local.followedOFCreators.isEmpty() &&
                     local.removedLikedIDs.isEmpty() && local.removedDownloadedIDs.isEmpty() && local.removedFollows.isEmpty()
                 val remoteHasData = backup.userData.liked.isNotEmpty() || backup.userData.downloaded.isNotEmpty() ||
-                    backup.userData.xSession.isConnected || backup.userData.igSession.isConnected ||
+                    backup.userData.xSession.isConnected ||
                     backup.userData.redditSession.isConnected || backup.userData.r34Credentials.isConnected ||
                     backup.userData.followedUsers.isNotEmpty() || backup.userData.followedXUsers.isNotEmpty() ||
-                    backup.userData.followedIGUsers.isNotEmpty() || backup.userData.followedSubreddits.isNotEmpty() ||
+                    backup.userData.followedSubreddits.isNotEmpty() ||
                     backup.userData.followedOFCreators.isNotEmpty()
                 if (isTrulyEmpty && remoteHasData) {
                     UserStore.shared.replaceWithBackup(
@@ -832,8 +832,6 @@ object LicenseManager {
                         local.followedSubreddits.filter { keepLocalFollow("sub:${it.lowercase()}") }).distinct()
                     val mergedX = (backup.userData.followedXUsers.filter { "x:${it.lowercase()}" !in mergedRemovedFollows } +
                         local.followedXUsers.filter { keepLocalFollow("x:${it.lowercase()}") }).distinct()
-                    val mergedIG = (backup.userData.followedIGUsers.filter { "ig:${it.lowercase()}" !in mergedRemovedFollows } +
-                        local.followedIGUsers.filter { keepLocalFollow("ig:${it.lowercase()}") }).distinct()
                     val mergedOF = (backup.userData.followedOFCreators.filter { "of:${it.id.ifEmpty { it.handle }.lowercase()}" !in mergedRemovedFollows } +
                         local.followedOFCreators.filter { keepLocalFollow("of:${it.id.ifEmpty { it.handle }.lowercase()}") })
                         .distinctBy { it.id.ifEmpty { it.handle.lowercase() } }
@@ -857,7 +855,6 @@ object LicenseManager {
                             followedUsers = mergedU,
                             followedSubreddits = mergedSub,
                             followedXUsers = mergedX,
-                            followedIGUsers = mergedIG,
                             followedOFCreators = mergedOF,
                             algorithm = mergedAlgo,
                             removedLikedIDs = mergedRemovedLikes,
@@ -867,11 +864,6 @@ object LicenseManager {
                                 "session:x" in mergedRemovedFollows -> if (local.xSession.isConnected && keepLocalFollow("session:x")) local.xSession else XAccountSession()
                                 !local.xSession.isConnected && backup.userData.xSession.isConnected -> backup.userData.xSession
                                 else -> local.xSession
-                            },
-                            igSession = when {
-                                "session:ig" in mergedRemovedFollows -> if (local.igSession.isConnected && keepLocalFollow("session:ig")) local.igSession else InstagramAccountSession()
-                                !local.igSession.isConnected && backup.userData.igSession.isConnected -> backup.userData.igSession
-                                else -> local.igSession
                             },
                             redditSession = when {
                                 "session:reddit" in mergedRemovedFollows -> if (local.redditSession.isConnected && keepLocalFollow("session:reddit")) local.redditSession else RedditAccountSession()
@@ -890,9 +882,6 @@ object LicenseManager {
                 injectRestoredSocialCookies()
                 if (UserStore.shared.data.value.xSession.isConnected) {
                     scope.launch { XWebEngine.warmUp() }
-                }
-                if (UserStore.shared.data.value.igSession.isConnected) {
-                    scope.launch { InstagramWebEngine.warmUp() }
                 }
                 true
             }
@@ -913,16 +902,6 @@ object LicenseManager {
                     if (clean.isNotEmpty()) {
                         cm.setCookie("https://x.com", "$k=$clean; Domain=.x.com; Path=/; Max-Age=31536000; Secure")
                         cm.setCookie("https://twitter.com", "$k=$clean; Domain=.twitter.com; Path=/; Max-Age=31536000; Secure")
-                    }
-                }
-            }
-            val ig = UserStore.shared.data.value.igSession
-            if (ig.isConnected) {
-                for ((k, v) in listOf("sessionid" to ig.sessionId, "csrftoken" to ig.csrfToken, "ds_user_id" to ig.userId)) {
-                    val clean = v.replace(";", "").replace("\r", "").replace("\n", "")
-                    if (clean.isNotEmpty()) {
-                        cm.setCookie("https://www.instagram.com", "$k=$clean; Domain=.instagram.com; Path=/; Max-Age=31536000; Secure")
-                        cm.setCookie("https://i.instagram.com", "$k=$clean; Domain=.instagram.com; Path=/; Max-Age=31536000; Secure")
                     }
                 }
             }
@@ -948,9 +927,9 @@ object LicenseManager {
         }
         val d = UserStore.shared.data.value
         val hasData = d.liked.isNotEmpty() || d.downloaded.isNotEmpty() || d.xSession.isConnected ||
-            d.igSession.isConnected || d.redditSession.isConnected || d.r34Credentials.isConnected ||
+            d.redditSession.isConnected || d.r34Credentials.isConnected ||
             d.followedUsers.isNotEmpty() || d.followedXUsers.isNotEmpty() ||
-            d.followedIGUsers.isNotEmpty() || d.followedSubreddits.isNotEmpty() || d.followedOFCreators.isNotEmpty() ||
+            d.followedSubreddits.isNotEmpty() || d.followedOFCreators.isNotEmpty() ||
             d.removedLikedIDs.isNotEmpty() || d.removedDownloadedIDs.isNotEmpty() || d.removedFollows.isNotEmpty()
         if (hasData) {
             syncEncryptedBackupNow()
@@ -961,7 +940,6 @@ object LicenseManager {
         }
         val parts = mutableListOf("${d.liked.size} likes", "${d.downloaded.size} saved")
         if (d.xSession.isConnected) parts.add("X login")
-        if (d.igSession.isConnected) parts.add("IG login")
         "Synced: ${parts.joinToString(" · ")}"
     }
 

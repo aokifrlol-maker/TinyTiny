@@ -86,12 +86,19 @@ object PixivAPI {
         val sess = UserStore.shared.data.value.pixivSession
         if (subTab == PixivSubTab.FANBOX) {
             val op = if (sess.fanboxSessId.isNotEmpty()) "supporting" else "discover"
-            return@withContext postFanbox(op = op, creatorId = "", after = after, fanboxSessId = sess.fanboxSessId)
+            return@withContext postFanbox(
+                op = op,
+                creatorId = "",
+                after = after,
+                fanboxSessId = sess.fanboxSessId,
+                phpSessId = sess.phpSessId,
+                query = query
+            )
         }
 
         val page = maxOf(1, after?.toIntOrNull() ?: 1)
         val payload = JSONObject().apply {
-            put("op", subTab.key)
+            put("op", if (query.isBlank()) subTab.key else "search")
             put("phpSessId", sess.phpSessId)
             put("userId", sess.effectiveUserId)
             put("page", page)
@@ -137,7 +144,8 @@ object PixivAPI {
             op = "creator",
             creatorId = creatorId.removePrefix("@").trim(),
             after = after,
-            fanboxSessId = sess.fanboxSessId
+            fanboxSessId = sess.fanboxSessId,
+            phpSessId = sess.phpSessId
         )
     }
 
@@ -163,17 +171,29 @@ object PixivAPI {
         op: String,
         creatorId: String,
         after: String?,
-        fanboxSessId: String
+        fanboxSessId: String,
+        phpSessId: String = "",
+        query: String = ""
     ): GoonedFeedResponse {
         val url = "${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/fanbox"
-        val cursorParts = after?.split("|", limit = 2)
         val payload = JSONObject().apply {
             put("op", op)
             if (fanboxSessId.isNotEmpty()) put("fanboxSessId", fanboxSessId)
+            if (phpSessId.isNotEmpty()) put("phpSessId", phpSessId)
             if (creatorId.isNotEmpty()) put("creatorId", creatorId)
-            if (cursorParts != null && cursorParts.size == 2) {
-                put("maxPublishedDatetime", cursorParts[0])
-                put("maxId", cursorParts[1])
+            if (query.isNotBlank()) put("query", query.trim())
+            put("aiFilter", aiFilterParam())
+            put("blockMale", SmartTasteEngine.shared.hasMaleOrDickSuppression)
+            if (!after.isNullOrBlank()) {
+                if (after.contains("|")) {
+                    val cursorParts = after.split("|", limit = 2)
+                    put("maxPublishedDatetime", cursorParts[0])
+                    put("maxId", cursorParts[1])
+                } else {
+                    after.toIntOrNull()?.let { put("page", it) }
+                }
+            } else {
+                put("page", 1)
             }
         }
         val req = Request.Builder()
@@ -192,12 +212,16 @@ object PixivAPI {
         }
     }
 
+    private fun cleanCursorValue(raw: String?): String? {
+        val t = raw?.trim() ?: return null
+        return if (t.isEmpty() || t == "0" || t.equals("false", ignoreCase = true) || t.equals("null", ignoreCase = true)) null else t
+    }
+
     private fun parseFeedResponse(rawJson: String, isFanbox: Boolean): GoonedFeedResponse {
         val root = try { JSONObject(rawJson) } catch (_: Throwable) { return GoonedFeedResponse() }
         if (!root.optBoolean("ok", false)) return GoonedFeedResponse()
         val arr = root.optJSONArray("posts") ?: JSONArray()
-        val nextCursor = (if (isFanbox) root.optString("nextCursor") else root.optString("nextPage"))
-            .takeIf { it.isNotEmpty() && it != "null" }
+        val nextCursor = cleanCursorValue(root.optString("nextCursor")) ?: cleanCursorValue(root.optString("nextPage"))
 
         val posts = mutableListOf<Gif>()
         val seen = mutableSetOf<String>()
@@ -209,7 +233,7 @@ object PixivAPI {
 
             val mediaUrl = obj.optString("mediaUrl").trim().takeIf { it.isNotEmpty() } ?: continue
             val mediaType = obj.optString("mediaType", "image").lowercase()
-            val isVideo = mediaType == "video" || obj.optBoolean("isUgoira", false)
+            val isVideo = mediaType == "video"
             val posterUrl = obj.optString("posterUrl").trim().takeIf { it.isNotEmpty() } ?: mediaUrl
             val thumbUrl = obj.optString("thumbnailUrl").trim().takeIf { it.isNotEmpty() } ?: posterUrl
             val title = obj.optString("title").trim()
@@ -239,8 +263,7 @@ object PixivAPI {
                 for (a in 0 until albumArr.length()) {
                     val u = albumArr.optString(a).trim()
                     if (u.isNotEmpty()) {
-                        val lower = u.lowercase().substringBefore('?')
-                        val itemIsVid = lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm")
+                        val itemIsVid = Gif.isPlayableVideoURLString(u) || (isVideo && (albumArr.length() == 1 || u == mediaUrl))
                         albumItems.add(
                             AlbumMediaItem(
                                 id = "${id}_$a",
@@ -338,6 +361,7 @@ fun PixivLoginSheet(
 
     var capturedPhp by remember { mutableStateOf("") }
     var capturedFanbox by remember { mutableStateOf("") }
+    var phpCapturedAtMs by remember { mutableStateOf(0L) }
     var hoppedToFanbox by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("Sign in to Pixiv to enable R-18 feeds & FANBOX") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -363,16 +387,17 @@ fun PixivLoginSheet(
     }
 
     // Poll CookieManager every 900ms while WebView login is active
-    LaunchedEffect(manualMode, hoppedToFanbox, finished) {
+    LaunchedEffect(manualMode, finished) {
         if (manualMode || finished) return@LaunchedEffect
         val cm = CookieManager.getInstance()
         while (!manualMode && !finished) {
             delay(900)
             val pixivCookies = cm.getCookie("https://www.pixiv.net")
             val php = extractCookieValue(pixivCookies, "PHPSESSID")
-            if (php.isNotEmpty() && capturedPhp != php) {
+            if (php.contains("_") && capturedPhp != php) {
                 capturedPhp = php
                 phpInput = php
+                phpCapturedAtMs = System.currentTimeMillis()
                 if (!hoppedToFanbox) {
                     hoppedToFanbox = true
                     statusText = "Pixiv connected! Capturing FANBOX session..."
@@ -389,6 +414,13 @@ fun PixivLoginSheet(
                     saveAndFinish(capturedPhp, capturedFanbox)
                     break
                 }
+            }
+            if (capturedPhp.isNotEmpty() && capturedFanbox.isEmpty() && phpCapturedAtMs > 0L &&
+                System.currentTimeMillis() - phpCapturedAtMs >= 5000L
+            ) {
+                statusText = "Pixiv connected!"
+                saveAndFinish(capturedPhp, "")
+                break
             }
         }
     }

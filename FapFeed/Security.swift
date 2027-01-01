@@ -872,7 +872,7 @@ struct WelcomeOnboardingView: View {
                     icon: "square.stack.3d.up.fill",
                     accent: Color(red: 0.96, green: 0.28, blue: 0.56),
                     title: "6 Sites, 1 Spot",
-                    detail: "X, Instagram, OnlyFans, Reddit, Rule34, and Long Videos — all right here."
+                    detail: "X, OnlyFans, Reddit, Rule34, Pixiv, and Long Videos — all right here."
                 )
                 onboardingCard(
                     index: 1,
@@ -941,7 +941,7 @@ struct WelcomeOnboardingView: View {
                     icon: "key.icloud.fill",
                     accent: Color(red: 0.78, green: 0.36, blue: 0.96),
                     title: "Accounts & Lock",
-                    detail: "Sign into X/IG, turn on Auto-Scroll, or set a 4-digit passcode whenever you want."
+                    detail: "Sign into X or Pixiv, turn on Auto-Scroll, or set a 4-digit passcode whenever you want."
                 )
             }
             .padding(.horizontal, 20)

@@ -7,7 +7,6 @@ enum SourcePlatform: String, Codable, CaseIterable, Identifiable {
     case reddit
     case x
     case onlyfans
-    case instagram
     case rule34
     case long
 
@@ -18,7 +17,6 @@ enum SourcePlatform: String, Codable, CaseIterable, Identifiable {
         case .reddit: return "Reddit"
         case .x: return "𝕏"
         case .onlyfans: return "OnlyFans"
-        case .instagram: return "Instagram"
         case .rule34: return "Rule34"
         case .long: return "Long Videos"
         }
@@ -77,7 +75,6 @@ struct ForYouSourceSettings: Codable, Equatable {
     var includeReddit: Bool = true
     var includeX: Bool = true
     var includeOnlyFans: Bool = true
-    var includeInstagram: Bool = false
     var includeRule34: Bool = false
     var includeLongVideos: Bool = false
 
@@ -85,14 +82,12 @@ struct ForYouSourceSettings: Codable, Equatable {
         includeReddit: Bool = true,
         includeX: Bool = true,
         includeOnlyFans: Bool = true,
-        includeInstagram: Bool = false,
         includeRule34: Bool = false,
         includeLongVideos: Bool = false
     ) {
         self.includeReddit = includeReddit
         self.includeX = includeX
         self.includeOnlyFans = includeOnlyFans
-        self.includeInstagram = includeInstagram
         self.includeRule34 = includeRule34
         self.includeLongVideos = includeLongVideos
     }
@@ -102,7 +97,6 @@ struct ForYouSourceSettings: Codable, Equatable {
         includeReddit = (try? c.decodeIfPresent(Bool.self, forKey: .includeReddit)) ?? true
         includeX = (try? c.decodeIfPresent(Bool.self, forKey: .includeX)) ?? true
         includeOnlyFans = (try? c.decodeIfPresent(Bool.self, forKey: .includeOnlyFans)) ?? true
-        includeInstagram = (try? c.decodeIfPresent(Bool.self, forKey: .includeInstagram)) ?? false
         includeRule34 = (try? c.decodeIfPresent(Bool.self, forKey: .includeRule34)) ?? false
         includeLongVideos = (try? c.decodeIfPresent(Bool.self, forKey: .includeLongVideos)) ?? false
     }
@@ -126,7 +120,6 @@ struct TasteV2Data: Codable {
         "reddit": 1.0,
         "x": 1.0,
         "onlyfans": 1.0,
-        "instagram": 0.75,
         "rule34": 0.9,
         "long": 0.95
     ]
@@ -152,7 +145,7 @@ struct TasteV2Data: Codable {
         positiveVisualPrints = (try? c.decodeIfPresent([Data].self, forKey: .positiveVisualPrints)) ?? []
         negativeVisualPrints = (try? c.decodeIfPresent([Data].self, forKey: .negativeVisualPrints)) ?? []
         sourceWeights = (try? c.decodeIfPresent([String: Double].self, forKey: .sourceWeights)) ?? [
-            "reddit": 1.0, "x": 1.0, "onlyfans": 1.0, "instagram": 0.75, "rule34": 0.9, "long": 0.95
+            "reddit": 1.0, "x": 1.0, "onlyfans": 1.0, "rule34": 0.9, "long": 0.95
         ]
         sourceSettings = (try? c.decodeIfPresent(ForYouSourceSettings.self, forKey: .sourceSettings)) ?? ForYouSourceSettings()
         explorationRatio = min(max((try? c.decodeIfPresent(Double.self, forKey: .explorationRatio)) ?? 0.18, 0.0), 0.5)
@@ -258,7 +251,7 @@ actor VisualTasteAnalyzer {
     }
 }
 
-/// Instagram Reels / X-Grade Multi-Signal Recommendation Engine:
+/// Multi-Signal Recommendation Engine:
 /// - SimClusters Creator & Community Graph (recommends tagless videos via creator cluster inheritance + co-visitation)
 /// - Orthogonal Micro-Identity & Coupling Separation (never conflating Femboy / Trans / Futa with Masc Gay / Yaoi)
 /// - Contrastive Dislike Learning (protects tags/identities the user already likes while suppressing only the disliked dimension)
@@ -486,7 +479,6 @@ final class SmartTasteEngine: ObservableObject {
         if post.isLongVideoPost { return .long }
         if post.isOnlyFansPost { return .onlyfans }
         if post.isXPost { return .x }
-        if post.isIGPost { return .instagram }
         if post.isRule34Post { return .rule34 }
         return .reddit
     }
@@ -499,7 +491,7 @@ final class SmartTasteEngine: ObservableObject {
         }
         if let author = post.author?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !author.isEmpty,
-           !["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author) {
+           !["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author) {
             return "creator:\(author)"
         }
         if let sub = post.subreddit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -749,7 +741,7 @@ final class SmartTasteEngine: ObservableObject {
             return true
         }
         if let author = post.author?.lowercased(), !author.isEmpty,
-           !["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author),
+           !["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author),
            suppressedCreatorSet.contains(author) {
             return true
         }
@@ -812,7 +804,7 @@ final class SmartTasteEngine: ObservableObject {
 
         // Mute this specific creator from unrequested discovery feeds
         if let author = post.author?.lowercased(), !author.isEmpty,
-           !["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author),
+           !["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author),
            suppressedCreatorSet.insert(author).inserted {
             state.suppressedCreators.append(author)
         }
@@ -1108,7 +1100,7 @@ final class SmartTasteEngine: ObservableObject {
         let lower = creator.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             .replacingOccurrences(of: "@", with: "")
         guard !lower.isEmpty,
-              !["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(lower) else { return }
+              !["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(lower) else { return }
         if suppressedCreatorSet.insert(lower).inserted {
             state.suppressedCreators.append(lower)
         }
@@ -1180,7 +1172,7 @@ final class SmartTasteEngine: ObservableObject {
         state.sourceWeights[plat] = min(2.4, cur + boost)
     }
 
-    // MARK: - Instagram Reels / X Multi-Head Heavy Ranker Score Adjustment
+    // MARK: - Multi-Head Heavy Ranker Score Adjustment
 
     func scoreAdjustment(for post: Gif, categories: [GoonedCategory]) -> Double {
         if isDisliked(post) { return -1000.0 }

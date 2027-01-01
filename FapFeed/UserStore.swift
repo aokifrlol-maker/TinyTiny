@@ -90,7 +90,6 @@ struct UserData: Codable {
     var followedSubreddits: [String] = []
     var followedUsers: [String] = []
     var followedXUsers: [String] = []
-    var followedIGUsers: [String] = []
     var followedOFCreators: [FollowedOFCreator] = []
     var recentFeeds: [RecentFeedEntry] = []
     var seenIDs: [String] = []
@@ -98,7 +97,6 @@ struct UserData: Codable {
     var swipedTotal: Int = 0
     var settings = AppSettings()
     var xSession = XAccountSession()
-    var igSession = InstagramAccountSession()
     var redditSession = RedditAccountSession()
     var pixivSession = PixivSession()
     var r34Credentials = Rule34Credentials()
@@ -110,8 +108,8 @@ struct UserData: Codable {
     var savedRule34Tags: [String] = []        // R9: Followed/bookmarked R34 tags & combos
 
     enum CodingKeys: String, CodingKey {
-        case liked, downloaded, followedSubreddits, followedUsers, followedXUsers, followedIGUsers, followedOFCreators
-        case recentFeeds, seenIDs, savedCursors, swipedTotal, settings, xSession, igSession, redditSession, pixivSession, r34Credentials, algorithm
+        case liked, downloaded, followedSubreddits, followedUsers, followedXUsers, followedOFCreators
+        case recentFeeds, seenIDs, savedCursors, swipedTotal, settings, xSession, redditSession, pixivSession, r34Credentials, algorithm
         case removedLikedIDs, removedDownloadedIDs, removedFollows
         case r34AiFilterMode, savedRule34Tags
     }
@@ -125,7 +123,6 @@ struct UserData: Codable {
         followedSubreddits = (try? c.decode([String].self, forKey: .followedSubreddits)) ?? []
         followedUsers = (try? c.decode([String].self, forKey: .followedUsers)) ?? []
         followedXUsers = (try? c.decode([String].self, forKey: .followedXUsers)) ?? []
-        followedIGUsers = (try? c.decode([String].self, forKey: .followedIGUsers)) ?? []
         followedOFCreators = (try? c.decode([FollowedOFCreator].self, forKey: .followedOFCreators)) ?? []
         recentFeeds = (try? c.decode([RecentFeedEntry].self, forKey: .recentFeeds)) ?? []
         seenIDs = (try? c.decode([String].self, forKey: .seenIDs)) ?? []
@@ -133,7 +130,6 @@ struct UserData: Codable {
         swipedTotal = (try? c.decode(Int.self, forKey: .swipedTotal)) ?? 0
         settings = (try? c.decode(AppSettings.self, forKey: .settings)) ?? AppSettings()
         xSession = (try? c.decode(XAccountSession.self, forKey: .xSession)) ?? XAccountSession()
-        igSession = (try? c.decode(InstagramAccountSession.self, forKey: .igSession)) ?? InstagramAccountSession()
         redditSession = (try? c.decode(RedditAccountSession.self, forKey: .redditSession)) ?? RedditAccountSession()
         pixivSession = (try? c.decodeIfPresent(PixivSession.self, forKey: .pixivSession)) ?? PixivSession()
         r34Credentials = (try? c.decode(Rule34Credentials.self, forKey: .r34Credentials)) ?? Rule34Credentials()
@@ -161,10 +157,6 @@ final class UserStore: ObservableObject {
             if !oldValue.xSession.isConnected && data.xSession.isConnected {
                 data.removedFollows.removeValue(forKey: "session:x")
                 localAddedTimestamps["session:x"] = now
-            }
-            if !oldValue.igSession.isConnected && data.igSession.isConnected {
-                data.removedFollows.removeValue(forKey: "session:ig")
-                localAddedTimestamps["session:ig"] = now
             }
             if !oldValue.redditSession.isConnected && data.redditSession.isConnected {
                 data.removedFollows.removeValue(forKey: "session:reddit")
@@ -344,13 +336,11 @@ final class UserStore: ObservableObject {
             fresh.followedUsers = data.followedUsers
             fresh.followedSubreddits = data.followedSubreddits
             fresh.followedXUsers = data.followedXUsers
-            fresh.followedIGUsers = data.followedIGUsers
             fresh.followedOFCreators = data.followedOFCreators
         } else {
             for u in data.followedUsers { fresh.removedFollows["u:\(u.lowercased())"] = now }
             for s in data.followedSubreddits { fresh.removedFollows["sub:\(s.lowercased())"] = now }
             for x in data.followedXUsers { fresh.removedFollows["x:\(x.lowercased())"] = now }
-            for ig in data.followedIGUsers { fresh.removedFollows["ig:\(ig.lowercased())"] = now }
             for of in data.followedOFCreators { fresh.removedFollows["of:\(of.id.lowercased())"] = now }
             trimTombstones(&fresh.removedFollows)
         }
@@ -362,7 +352,6 @@ final class UserStore: ObservableObject {
         }
         if options.keepAccounts {
             fresh.xSession = data.xSession
-            fresh.igSession = data.igSession
             fresh.redditSession = data.redditSession
             fresh.pixivSession = data.pixivSession
             fresh.r34Credentials = data.r34Credentials
@@ -591,7 +580,7 @@ final class UserStore: ObservableObject {
         LicenseManager.shared.scheduleCloudSync()
     }
 
-    // MARK: - Follows (Subreddits, Reddit Creators, X Creators & Instagram Creators)
+    // MARK: - Follows (Subreddits, Reddit Creators & X Creators)
 
     func isFollowingSubreddit(_ sub: String) -> Bool {
         data.followedSubreddits.contains { $0.caseInsensitiveCompare(sub) == .orderedSame }
@@ -662,31 +651,6 @@ final class UserStore: ObservableObject {
         LicenseManager.shared.scheduleCloudSync()
     }
 
-    func isFollowingIGUser(_ handle: String) -> Bool {
-        let clean = handle.replacingOccurrences(of: "@", with: "")
-        return data.followedIGUsers.contains { $0.caseInsensitiveCompare(clean) == .orderedSame }
-    }
-
-    func toggleFollowIGUser(_ handle: String) {
-        let clean = handle
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "@", with: "")
-        guard !clean.isEmpty else { return }
-        let key = "ig:\(clean.lowercased())"
-        let now = Date().timeIntervalSince1970
-        if let i = data.followedIGUsers.firstIndex(where: { $0.caseInsensitiveCompare(clean) == .orderedSame }) {
-            data.followedIGUsers.remove(at: i)
-            data.removedFollows[key] = now
-            localAddedTimestamps.removeValue(forKey: "follow:\(key)")
-            trimTombstones(&data.removedFollows)
-        } else {
-            data.followedIGUsers.insert(clean, at: 0)
-            data.removedFollows.removeValue(forKey: key)
-            localAddedTimestamps["follow:\(key)"] = now
-        }
-        LicenseManager.shared.scheduleCloudSync()
-    }
-
     func isFollowingOFCreator(id: String?, handle: String?) -> Bool {
         if let id, !id.isEmpty, data.followedOFCreators.contains(where: { $0.id == id }) {
             return true
@@ -746,7 +710,7 @@ final class UserStore: ObservableObject {
         LicenseManager.shared.scheduleCloudSync()
     }
 
-    /// Toggles follow locally AND syncs Follow/Unfollow on the user's connected X or Instagram account.
+    /// Toggles follow locally AND syncs Follow/Unfollow on the user's connected X account.
     /// A1: Also emits Follow (+6.0) / Unfollow (-4.0) signal into the recommendation algorithm.
     func toggleFollowAndSync(for post: Gif) {
         let didFollow: Bool
@@ -761,14 +725,6 @@ final class UserStore: ObservableObject {
             let shouldUnfollow = !isFollowingXUser(u)
             if data.xSession.isConnected {
                 Task { _ = await XWebEngine.shared.followUser(u, unfollow: shouldUnfollow) }
-            }
-        } else if post.isIGPost, let u = post.author {
-            let was = isFollowingIGUser(u)
-            toggleFollowIGUser(u)
-            didFollow = !was
-            let shouldUnfollow = !isFollowingIGUser(u)
-            if data.igSession.isConnected {
-                Task { _ = await InstagramWebEngine.shared.followUser(u, unfollow: shouldUnfollow) }
             }
         } else if let sub = post.subreddit {
             let was = isFollowingSubreddit(sub)
@@ -811,32 +767,6 @@ final class UserStore: ObservableObject {
             await XWebEngine.shared.resetSession()
             await XWebEngine.home.resetSession()
         }
-    }
-
-    func updateIGSession(_ session: InstagramAccountSession) {
-        let now = Date().timeIntervalSince1970
-        var next = data
-        next.igSession = session
-        if session.isConnected {
-            next.removedFollows.removeValue(forKey: "session:ig")
-            localAddedTimestamps["session:ig"] = now
-        }
-        data = next
-        saveNow()
-        LicenseManager.shared.scheduleCloudSync()
-    }
-
-    func disconnectIG() {
-        let now = Date().timeIntervalSince1970
-        var next = data
-        next.igSession = InstagramAccountSession()
-        next.removedFollows["session:ig"] = now
-        trimTombstones(&next.removedFollows)
-        localAddedTimestamps.removeValue(forKey: "session:ig")
-        data = next
-        saveNow()
-        LicenseManager.shared.scheduleCloudSync()
-        Task { await InstagramWebEngine.shared.resetSession() }
     }
 
     func updateRedditSession(_ session: RedditAccountSession) {
@@ -984,7 +914,7 @@ final class UserStore: ObservableObject {
             next.algorithm.subredditWeights[sub] = min(max(cur + weight, -12), 45)
         }
         if let author = post.author?.lowercased(), !author.isEmpty,
-           !["instagram", "x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author) {
+           !["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(author) {
             let cur = next.algorithm.creatorWeights[author] ?? 0
             next.algorithm.creatorWeights[author] = min(max(cur + weight * 1.15, -12), 45)
         }
@@ -1164,7 +1094,6 @@ final class UserStore: ObservableObject {
             score += (data.algorithm.creatorWeights[authorLower] ?? 0) * 1.6
             if isFollowingUser(authorLower)
                 || isFollowingXUser(authorLower)
-                || isFollowingIGUser(authorLower)
                 || isFollowingOFCreator(id: post.onlyFansCreatorId, handle: authorLower) {
                 score += 4.0
             }
@@ -1394,7 +1323,7 @@ final class UserStore: ObservableObject {
         var result: [Gif] = []
         result.reserveCapacity(posts.count)
 
-        let genericAuthors: Set<String> = ["x_user", "instagram", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", ""]
+        let genericAuthors: Set<String> = ["x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", ""]
         let genericSubs: Set<String> = ["rule34.xxx", "rule34video.com", "onlyfans", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", ""]
 
         var primaryTagCache: [String: String] = [:]
@@ -1531,7 +1460,6 @@ final class UserStore: ObservableObject {
         }
         Task {
             await XWebEngine.shared.resetSession()
-            await InstagramWebEngine.shared.resetSession()
             await RedditPersonalAPI.clearCookies()
         }
     }
@@ -1833,25 +1761,6 @@ enum AdultContentClassifier {
         return hasAdultWarning || possiblySensitive || hasExplicitAdultIndicators(combined)
     }
 
-    static func isEligibleIGReel(caption: String, author: String, routeKey: String) -> Bool {
-        let combined = "\(caption) \(author)"
-        if containsSFWBlockedTerm(combined) { return false }
-        // Exclude blatantly non-adult everyday content across all IG feeds
-        let sfwIGNoise = [
-            "recipe", "cooking", "baby", "toddler", "kindergarten", "homework",
-            "stock market", "real estate", "mortgage", "nfl", "nba", "premier league",
-            "unboxing", "tech review", "sermon", "bible study", "tutorial", "coding",
-            "excel", "tax", "insurance", "dentist", "homework", "minecraft", "fortnite",
-            "politics", "election", "news", "weather forecast"
-        ]
-        let lower = combined.lowercased()
-        if sfwIGNoise.contains(where: { lower.contains($0) }) { return false }
-
-        // Keep SFW-clean IG reels across Reels, Following, Saved, and @user feeds
-        // instead of dropping captionless/emoji-captioned Reels and starving the feed.
-        return true
-    }
-
     @MainActor
     static func isEligible(_ post: Gif, source: FeedSource, categories: [GoonedCategory], store: UserStore) -> Bool {
         guard post.hasPlayableMedia else { return false }
@@ -1871,9 +1780,6 @@ enum AdultContentClassifier {
         }
         if post.isXPost {
             // Tweets already passed XTweetParser verification, re-check against blocked terms
-            return !containsSFWBlockedTerm(combinedText)
-        }
-        if post.isIGPost {
             return !containsSFWBlockedTerm(combinedText)
         }
         if post.isOnlyFansPost || post.isLongVideoPost || post.isPixivPost {

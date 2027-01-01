@@ -163,9 +163,6 @@ function smartMediaHeaders(rawUrl, explicitRef, inferReferer) {
       if (host.includes("twimg.com") || host.includes("x.com")) {
         ref = "https://x.com/";
         origin = "https://x.com";
-      } else if (host.includes("cdninstagram.com") || host.includes("fbcdn.net") || host.includes("instagram.com")) {
-        ref = "https://www.instagram.com/";
-        origin = "https://www.instagram.com";
       } else if (host.includes("redd.it") || host.includes("redditmedia.com") || host.includes("reddit.com")) {
         ref = "https://www.reddit.com/";
       } else if (host.includes("redgifs.com")) {

@@ -779,15 +779,15 @@ final class LicenseManager: ObservableObject {
         // Merge non-destructively so existing local likes/follows/sessions aren't overwritten if newer
         let local = UserStore.shared.data
         let isTrulyEmpty = local.liked.isEmpty && local.downloaded.isEmpty
-            && !local.xSession.isConnected && !local.igSession.isConnected && !local.redditSession.isConnected
+            && !local.xSession.isConnected && !local.redditSession.isConnected
             && local.followedUsers.isEmpty && local.followedXUsers.isEmpty
-            && local.followedIGUsers.isEmpty && local.followedSubreddits.isEmpty
+            && local.followedSubreddits.isEmpty
             && local.followedOFCreators.isEmpty
             && local.removedLikedIDs.isEmpty && local.removedDownloadedIDs.isEmpty && local.removedFollows.isEmpty
         let remoteHasData = !backup.userData.liked.isEmpty || !backup.userData.downloaded.isEmpty
-            || backup.userData.xSession.isConnected || backup.userData.igSession.isConnected || backup.userData.redditSession.isConnected
+            || backup.userData.xSession.isConnected || backup.userData.redditSession.isConnected
             || !backup.userData.followedUsers.isEmpty || !backup.userData.followedXUsers.isEmpty
-            || !backup.userData.followedIGUsers.isEmpty || !backup.userData.followedSubreddits.isEmpty
+            || !backup.userData.followedSubreddits.isEmpty
             || !backup.userData.followedOFCreators.isEmpty
         if isTrulyEmpty && remoteHasData {
             var deduped = backup.userData
@@ -863,7 +863,6 @@ final class LicenseManager: ObservableObject {
                 UserStore.shared.data.followedUsers.removeAll { shouldDropFollow("u:\($0.lowercased())") }
                 UserStore.shared.data.followedSubreddits.removeAll { shouldDropFollow("sub:\($0.lowercased())") }
                 UserStore.shared.data.followedXUsers.removeAll { shouldDropFollow("x:\($0.lowercased())") }
-                UserStore.shared.data.followedIGUsers.removeAll { shouldDropFollow("ig:\($0.lowercased())") }
                 UserStore.shared.data.followedOFCreators.removeAll { shouldDropFollow("of:\($0.id.lowercased())") }
             }
 
@@ -875,9 +874,6 @@ final class LicenseManager: ObservableObject {
             }
             for x in backup.userData.followedXUsers where mergedRemovedFollows["x:\(x.lowercased())"] == nil && !UserStore.shared.isFollowingXUser(x) {
                 UserStore.shared.data.followedXUsers.insert(x, at: 0)
-            }
-            for ig in backup.userData.followedIGUsers where mergedRemovedFollows["ig:\(ig.lowercased())"] == nil && !UserStore.shared.isFollowingIGUser(ig) {
-                UserStore.shared.data.followedIGUsers.insert(ig, at: 0)
             }
             for of in backup.userData.followedOFCreators where mergedRemovedFollows["of:\(of.id.lowercased())"] == nil && !UserStore.shared.isFollowingOFCreator(id: of.id, handle: of.name) {
                 UserStore.shared.data.followedOFCreators.insert(of, at: 0)
@@ -906,13 +902,6 @@ final class LicenseManager: ObservableObject {
                 }
             } else if !UserStore.shared.data.xSession.isConnected && backup.userData.xSession.isConnected {
                 UserStore.shared.data.xSession = backup.userData.xSession
-            }
-            if mergedRemovedFollows["session:ig"] != nil {
-                if UserStore.shared.data.igSession.isConnected && shouldDropFollow("session:ig") {
-                    UserStore.shared.data.igSession = InstagramAccountSession()
-                }
-            } else if !UserStore.shared.data.igSession.isConnected && backup.userData.igSession.isConnected {
-                UserStore.shared.data.igSession = backup.userData.igSession
             }
             if mergedRemovedFollows["session:reddit"] != nil {
                 if UserStore.shared.data.redditSession.isConnected && shouldDropFollow("session:reddit") {
@@ -950,26 +939,6 @@ final class LicenseManager: ObservableObject {
                     ]) {
                         await store.setCookie(cookie)
                     }
-                }
-            }
-        }
-        let ig = UserStore.shared.data.igSession
-        if ig.isConnected {
-            let igPairs: [(String, String)] = [
-                ("sessionid", ig.sessionId),
-                ("csrftoken", ig.csrfToken),
-                ("ds_user_id", ig.userId),
-            ]
-            for (name, val) in igPairs where !val.isEmpty {
-                if let cookie = HTTPCookie(properties: [
-                    .domain: ".instagram.com",
-                    .path: "/",
-                    .name: name,
-                    .value: val,
-                    .secure: "TRUE",
-                    .expires: Date().addingTimeInterval(365 * 86400)
-                ]) {
-                    await store.setCookie(cookie)
                 }
             }
         }
@@ -1011,11 +980,9 @@ final class LicenseManager: ObservableObject {
         let hasAnyData = !d.liked.isEmpty
             || !d.downloaded.isEmpty
             || d.xSession.isConnected
-            || d.igSession.isConnected
             || d.redditSession.isConnected
             || !d.followedUsers.isEmpty
             || !d.followedXUsers.isEmpty
-            || !d.followedIGUsers.isEmpty
             || !d.followedSubreddits.isEmpty
             || !d.followedOFCreators.isEmpty
             || !d.removedLikedIDs.isEmpty
@@ -1029,7 +996,6 @@ final class LicenseManager: ObservableObject {
         }
         var parts = ["\(d.liked.count) likes", "\(d.downloaded.count) saved"]
         if d.xSession.isConnected { parts.append("X login") }
-        if d.igSession.isConnected { parts.append("IG login") }
         return "Synced: " + parts.joined(separator: " · ")
     }
 

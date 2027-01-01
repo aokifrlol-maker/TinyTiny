@@ -34,9 +34,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigInteger
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
+import kotlin.random.Random
 
 enum class Rule34SubTab(val rawValue: String, val label: String) {
     ALL("all", "All"),
@@ -102,23 +104,9 @@ data class Rule34TagSuggestion(
 }
 
 object Rule34API {
-    private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
     private val client = FapFeedApplication.sharedHttpClient
     private val tasteTagPages = ConcurrentHashMap<String, Int>()
     private val savedTagPages = ConcurrentHashMap<String, Int>()
-
-    private fun vpsThumbUrl(imageUrl: String, width: Int = 420): String {
-        val lower = imageUrl.lowercase().substringBefore('?')
-        if (lower.endsWith(".mp4") || lower.endsWith(".m4v") || lower.endsWith(".mov") || lower.endsWith(".webm")) {
-            return imageUrl
-        }
-        val ub = "$VPS_BASE/v1/media/thumb".toHttpUrlOrNull()?.newBuilder() ?: return imageUrl
-        return ub
-            .addQueryParameter("url", imageUrl)
-            .addQueryParameter("w", width.toString())
-            .build()
-            .toString()
-    }
 
     // R1: ~21 known AI tags for client-side safety net across rule34.xxx & fallback boorus
     val aiTags: Set<String> = setOf(
@@ -266,29 +254,45 @@ object Rule34API {
             )
         }
 
-        // R3: Handle Saved Tags sub-tab
+        // R3: Handle Saved Tags sub-tab — advance to next saved tag when current is empty/exhausted
         if (subTab == Rule34SubTab.SAVED && userTags.isEmpty()) {
             val saved = d.savedRule34Tags.filter { it.isNotBlank() }
             if (saved.isEmpty()) {
                 return@coroutineScope GoonedFeedResponse(posts = emptyList(), after = null)
             }
-            val pickTag = saved[page % saved.size]
-            val tagPage = savedTagPages.compute(pickTag) { _, prev -> if (page == 0) 0 else (prev ?: 0) + 1 } ?: 0
-            val posts = fetchDirectRule34XXX(
-                tag = pickTag,
-                blockedTags = blocked,
-                sort = sort,
-                page = tagPage,
-                credentials = credentials,
-                aiFilterMode = aiFilterMode,
-                soundOnly = soundOnly,
-                minScore = minScore
-            )
-            val filtered = applyAiClientFilter(posts, aiFilterMode)
-            return@coroutineScope GoonedFeedResponse(
-                posts = filtered,
-                after = if (filtered.isEmpty()) null else "${page + 1}"
-            )
+            var tagIdx = 0
+            var tagPage = 0
+            if (after != null && after.startsWith("saved:")) {
+                val parts = after.removePrefix("saved:").split(":")
+                tagIdx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                tagPage = parts.getOrNull(1)?.toIntOrNull() ?: 0
+            } else if (after != null) {
+                tagIdx = (after.toIntOrNull() ?: 0) % saved.size
+                tagPage = 0
+            }
+            while (tagIdx < saved.size) {
+                val pickTag = saved[tagIdx]
+                val posts = fetchDirectRule34XXX(
+                    tag = pickTag,
+                    blockedTags = blocked,
+                    sort = sort,
+                    page = tagPage,
+                    credentials = credentials,
+                    aiFilterMode = aiFilterMode,
+                    soundOnly = soundOnly,
+                    minScore = minScore
+                )
+                val filtered = applyAiClientFilter(posts, aiFilterMode)
+                if (filtered.isNotEmpty()) {
+                    return@coroutineScope GoonedFeedResponse(
+                        posts = filtered,
+                        after = "saved:$tagIdx:${tagPage + 1}"
+                    )
+                }
+                tagIdx++
+                tagPage = 0
+            }
+            return@coroutineScope GoonedFeedResponse(posts = emptyList(), after = null)
         }
 
         // Build effective query tags with sub-tab media modifiers
@@ -380,7 +384,7 @@ object Rule34API {
             }
         }
 
-        if (combined.size < 12 && subTab != Rule34SubTab.VIDEOS) {
+        if (combined.size < 12 && subTab != Rule34SubTab.VIDEOS && (cleanUserTagString.isEmpty() || page == 0)) {
             val effectiveQuery = if (combined.isEmpty() && userTags.size > 1) (userTags.firstOrNull { !it.startsWith("-") } ?: "") else cleanUserTagString
             val booruPosts = fetchZeroAuthBooru(effectiveQuery, blocked, page)
             for (p in booruPosts) if (seen.add(p.id)) combined.add(p)
@@ -388,7 +392,12 @@ object Rule34API {
 
         val finalPosts = applyAiClientFilter(combined, aiFilterMode).let { list ->
             when (subTab) {
-                Rule34SubTab.IMAGES -> list.filter { it.isImage }
+                Rule34SubTab.IMAGES -> list.filter { post ->
+                    val mediaPath = (post.mediaUrl ?: "").lowercase().substringBefore('?')
+                    val origPath = (MediaMetaRegistry.originalFileUrl(post.id) ?: "").lowercase().substringBefore('?')
+                    val badge = MediaMetaRegistry.qualityBadge(post.id)
+                    post.isImage && !mediaPath.endsWith(".gif") && !origPath.endsWith(".gif") && badge != "GIF"
+                }
                 Rule34SubTab.VIDEOS -> list.filter { !it.isImage || it.isRule34VideoPost }
                 else -> list
             }
@@ -444,38 +453,52 @@ object Rule34API {
                 tagParts.add("-${b.replace(" ", "_")}")
             }
         }
-        when (sort) {
-            "top" -> tagParts.add("sort:score:desc")
-            "hot" -> tagParts.add("sort:score:desc")
-            "random" -> tagParts.add("sort:random")
-            "new" -> tagParts.add("sort:id:desc")
-        }
-
-        val ub = "https://api.rule34.xxx/index.php".toHttpUrlOrNull()!!.newBuilder()
-            .addQueryParameter("page", "dapi")
-            .addQueryParameter("s", "post")
-            .addQueryParameter("q", "index")
-            .addQueryParameter("json", "1")
-            .addQueryParameter("limit", "40")
-            .addQueryParameter("pid", "$page")
-            .addQueryParameter("tags", tagParts.joinToString(" "))
-            .addQueryParameter("user_id", credentials.effectiveUserId)
-            .addQueryParameter("api_key", credentials.effectiveApiKey)
-
-        try {
-            val req = Request.Builder()
-                .url(ub.build())
-                .header("User-Agent", "GoonedR34Client/2.0 (iOS; Mobile)")
-                .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext emptyList()
-                val body = resp.body?.string() ?: return@withContext emptyList()
-                val parsed = parseGelbooruStyleJSON(body, prefix = "r34", siteHost = "rule34.xxx")
-                if (sort == "random") parsed.shuffled() else parsed
+        val hasSortToken = tag.lowercase().contains("sort:")
+        if (!hasSortToken) {
+            when (sort) {
+                "hot" -> {
+                    if (minScore <= 0 && !tag.lowercase().contains("score:")) tagParts.add("score:>25")
+                    tagParts.add("sort:id:desc")
+                }
+                "top" -> tagParts.add("sort:score:desc")
+                "new" -> tagParts.add("sort:id:desc")
+                "random" -> { /* no sort token; randomized pid below */ }
             }
-        } catch (_: Throwable) {
-            emptyList()
         }
+
+        val tagsQuery = tagParts.joinToString(" ")
+        fun executePage(pid: Int): List<Gif> {
+            val ub = "https://api.rule34.xxx/index.php".toHttpUrlOrNull()!!.newBuilder()
+                .addQueryParameter("page", "dapi")
+                .addQueryParameter("s", "post")
+                .addQueryParameter("q", "index")
+                .addQueryParameter("json", "1")
+                .addQueryParameter("limit", "40")
+                .addQueryParameter("pid", "$pid")
+                .addQueryParameter("tags", tagsQuery)
+                .addQueryParameter("user_id", credentials.effectiveUserId)
+                .addQueryParameter("api_key", credentials.effectiveApiKey)
+            return try {
+                val req = Request.Builder()
+                    .url(ub.build())
+                    .header("User-Agent", "GoonedR34Client/2.0 (iOS; Mobile)")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return emptyList()
+                    val body = resp.body?.string() ?: return emptyList()
+                    parseGelbooruStyleJSON(body, prefix = "r34", siteHost = "rule34.xxx")
+                }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        val initialPid = if (sort == "random" && page == 0) Random.nextInt(0, 30) else page
+        var parsed = executePage(initialPid)
+        if (sort == "random" && initialPid != 0 && parsed.isEmpty()) {
+            parsed = executePage(0)
+        }
+        if (sort == "random") parsed.shuffled() else parsed
     }
 
     // Exact iOS Tier 2 Zero-Auth Booru engines: yande.re + hypnohub.net + realbooru.com (no unintended Reddit fallback)
@@ -565,9 +588,7 @@ object Rule34API {
             }
             // R4: Use sampleUrl for fast feed display (keep original fileUrl in MediaMetaRegistry for "Load Original HD")
             val preferredImg = if (isGif) fileUrl else (sampleUrl ?: fileUrl)
-            // Fast WebP grid thumbnail via VPS when preview_url is missing
-            val fastThumb = previewUrl ?: vpsThumbUrl(sampleUrl ?: fileUrl)
-            val poster = fastThumb
+            val poster = if (playableVideo != null) previewUrl else (previewUrl ?: sampleUrl ?: fileUrl)
             val score = item.optInt("score", 0)
             val w = item.optInt("width", 0).takeIf { it > 0 }
             val h = item.optInt("height", 0).takeIf { it > 0 }
@@ -649,7 +670,7 @@ object Rule34API {
             MediaMetaRegistry.registerQualityBadge(postId, if (isMp4) "MP4" else if (isGif) "GIF" else "IMG")
             if (algoTags.isNotEmpty()) MediaMetaRegistry.register(postId, algoTags.take(24), creatorName = author)
             val preferredImg = if (isGif) fileUrl else (sampleUrl ?: fileUrl)
-            val fastThumb = previewUrl ?: vpsThumbUrl(sampleUrl ?: fileUrl)
+            val fastThumb = if (isMp4) previewUrl else (previewUrl ?: sampleUrl ?: fileUrl)
             val permalink = "https://$siteHost/post/show/$idVal"
 
             posts.add(
@@ -681,129 +702,13 @@ object Rule34API {
  * and lazy MP4 resolution (flashvars video_url / video_alt_url + KVS function/0/ de-obfuscation).
  */
 object Rule34VideoAPI {
-    private const val VPS_BASE = "https://tinytiny-license.aokifrlol.workers.dev"
     private val client = FapFeedApplication.sharedHttpClient
-    private val vpsFeedClient by lazy {
-        client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
-            .build()
-    }
-    private val vpsResolveClient by lazy {
-        client.newBuilder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(10, TimeUnit.SECONDS)
-            .build()
-    }
     private val bgScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val resolvedCache = ConcurrentHashMap<String, Pair<List<String>, Long>>()
     private const val CACHE_TTL_MS = 20 * 60 * 1000L
 
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-
-    private fun fetchFeedViaVps(cleanQ: String, sort: String, page: Int): List<Gif> {
-        return try {
-            val vpsSort = when (sort) {
-                "top" -> "top"
-                "new" -> "latest"
-                else -> "popular"
-            }
-            val ub = "$VPS_BASE/v1/scrape/rule34video".toHttpUrlOrNull()?.newBuilder() ?: return emptyList()
-            ub.addQueryParameter("sort", vpsSort)
-            ub.addQueryParameter("page", page.toString())
-            if (cleanQ.isNotEmpty()) ub.addQueryParameter("q", cleanQ)
-
-            val req = Request.Builder()
-                .url(ub.build())
-                .header("Accept", "application/json")
-                .build()
-            vpsFeedClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
-                val body = resp.body?.string() ?: return emptyList()
-                val root = JSONObject(body)
-                if (!root.optBoolean("ok", false)) return emptyList()
-                val arr = root.optJSONArray("items") ?: return emptyList()
-                val out = mutableListOf<Gif>()
-                val seen = mutableSetOf<String>()
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val vidId = obj.optString("videoId").trim()
-                    val rawId = obj.optString("id").trim()
-                    val postId = when {
-                        rawId.isNotEmpty() -> rawId
-                        vidId.isNotEmpty() -> "r34v_$vidId"
-                        else -> continue
-                    }
-                    if (!seen.add(postId)) continue
-                    val pageUrl = obj.optString("pageUrl").trim()
-                    val thumb = obj.optString("thumbUrl").trim()
-                    if (pageUrl.isEmpty() || thumb.isEmpty()) continue
-                    val rawTitle = obj.optString("title").trim().ifEmpty { "Rule34Video #$vidId" }
-                    val title = Rule34API.decodeHtmlEntities(rawTitle).trim()
-                    val durSec = parseColonDuration(obj.optString("durationText"))
-
-                    val titleTags = PornTagCatalog.extractRecognizedTagsFromQuery(title)
-                    MediaMetaRegistry.registerFullTags(postId, (listOf("animated", "sound", "video") + titleTags).distinct())
-                    MediaMetaRegistry.register(postId, (listOf("animated", "sound") + titleTags).distinct(), creatorName = "rule34video.com")
-                    MediaMetaRegistry.registerQualityBadge(postId, "HD")
-
-                    out.add(
-                        Gif(
-                            id = postId,
-                            title = title,
-                            author = "rule34video.com",
-                            subreddit = "rule34video.com",
-                            duration = durSec,
-                            width = 1280,
-                            height = 720,
-                            mediaType = "video",
-                            posterUrl = thumb,
-                            thumbnailUrl = thumb,
-                            sourceUrl = pageUrl,
-                            permalink = pageUrl
-                        )
-                    )
-                    if (out.size >= 28) break
-                }
-                out
-            }
-        } catch (_: Throwable) {
-            emptyList()
-        }
-    }
-
-    private fun resolveViaVps(pageUrl: String): List<String> {
-        return try {
-            val ub = "$VPS_BASE/v1/scrape/rule34video/resolve".toHttpUrlOrNull()?.newBuilder() ?: return emptyList()
-            ub.addQueryParameter("url", pageUrl)
-            val req = Request.Builder()
-                .url(ub.build())
-                .header("Accept", "application/json")
-                .build()
-            vpsResolveClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return emptyList()
-                val body = resp.body?.string() ?: return emptyList()
-                val root = JSONObject(body)
-                if (!root.optBoolean("ok", false)) return emptyList()
-                val out = mutableListOf<String>()
-                val mp4 = root.optString("mp4Url").trim()
-                if (mp4.startsWith("http")) out.add(mp4)
-                val urlsArr = root.optJSONArray("urls")
-                if (urlsArr != null) {
-                    for (i in 0 until urlsArr.length()) {
-                        val u = urlsArr.optString(i).trim()
-                        if (u.startsWith("http") && !out.contains(u)) out.add(u)
-                    }
-                }
-                out
-            }
-        } catch (_: Throwable) {
-            emptyList()
-        }
-    }
 
     private suspend fun fetchHtml(url: String): String? = withContext(Dispatchers.IO) {
         try {
@@ -826,19 +731,6 @@ object Rule34VideoAPI {
         val p = maxOf(1, page)
         val cleanQ = (query ?: "").trim().replace("_", " ").replace(Regex("\\s+"), " ")
 
-        // 1. Try fast Redis-cached VPS scraper endpoint first (<150ms on hit, 5s timeout)
-        val vpsItems = fetchFeedViaVps(cleanQ, sort, p)
-        if (vpsItems.isNotEmpty()) {
-            val toPre = vpsItems.take(2)
-            bgScope.launch {
-                for (item in toPre) {
-                    try { resolvePlayableURLs(item) } catch (_: Throwable) {}
-                }
-            }
-            return@withContext vpsItems
-        }
-
-        // 2. Seamless fallback to direct scraping
         val url = if (cleanQ.isNotEmpty()) {
             val slug = URLEncoder.encode(cleanQ, "UTF-8").replace("+", "-")
             val sortSuffix = when (sort) {
@@ -846,7 +738,8 @@ object Rule34VideoAPI {
                 "new" -> "?sort_by=post_date"
                 else -> "?sort_by=video_viewed"
             }
-            "https://rule34video.com/search/$slug/$p/$sortSuffix"
+            if (p <= 1) "https://rule34video.com/search/$slug/$sortSuffix"
+            else "https://rule34video.com/search/$slug/$p/$sortSuffix"
         } else {
             when (sort) {
                 "top" -> if (p <= 1) "https://rule34video.com/top-rated/" else "https://rule34video.com/top-rated/$p/"
@@ -868,23 +761,37 @@ object Rule34VideoAPI {
         parsed
     }
 
+    private fun normalizeR34VUrl(raw: String): String {
+        val t = raw.trim()
+        return when {
+            t.startsWith("http://") || t.startsWith("https://") -> t
+            t.startsWith("//") -> "https:$t"
+            t.startsWith("/") -> "https://rule34video.com$t"
+            else -> "https://rule34video.com/$t"
+        }
+    }
+
     private fun parseListingHtml(html: String): List<Gif> {
         val out = mutableListOf<Gif>()
         val seen = mutableSetOf<String>()
-        // Match video cards linking to /video/<id>/<slug>/
+        // Match video cards linking to absolute or relative /video/<id>/<slug>/ without length cap
         val cardRegex = Regex(
-            """<a[^>]+href="(https?://(?:www\.)?rule34video\.com/video/(\d+)/[^"]*)"[^>]*>([\s\S]{0,1800}?)</a>""",
+            """<a[^>]+href="((?:https?://(?:www\.)?rule34video\.com)?/video/(\d+)/[^"]*)"[^>]*>([\s\S]*?)</a>""",
+            RegexOption.IGNORE_CASE
+        )
+        val thumbRegex = Regex(
+            """(?:data-original|data-src|data-webp|src)="((?:https?:)?//[^"]+\.(?:jpg|jpeg|png|webp)[^"]*|/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"""",
             RegexOption.IGNORE_CASE
         )
         for (m in cardRegex.findAll(html)) {
-            val pageUrl = m.groupValues[1]
+            val pageUrl = normalizeR34VUrl(m.groupValues[1])
             val vidId = m.groupValues[2]
             val inner = m.groupValues[3]
             val postId = "r34v_$vidId"
             if (!seen.add(postId)) continue
 
-            val thumb = Regex("""(?:data-original|data-src|src)="(https?://[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"""", RegexOption.IGNORE_CASE)
-                .find(inner)?.groupValues?.get(1) ?: continue
+            val rawThumb = thumbRegex.find(inner)?.groupValues?.get(1) ?: continue
+            val thumb = normalizeR34VUrl(rawThumb)
 
             val rawTitle = Regex("""title="([^"]+)"""").find(m.value)?.groupValues?.get(1)
                 ?: Regex("""alt="([^"]+)"""").find(inner)?.groupValues?.get(1)
@@ -901,14 +808,14 @@ object Rule34VideoAPI {
 
             val titleTags = PornTagCatalog.extractRecognizedTagsFromQuery(title)
             MediaMetaRegistry.registerFullTags(postId, (listOf("animated", "sound", "video") + titleTags).distinct())
-            MediaMetaRegistry.register(postId, (listOf("animated", "sound") + titleTags).distinct(), creatorName = "rule34video.com")
+            MediaMetaRegistry.register(postId, (listOf("animated", "sound") + titleTags).distinct(), creatorName = "Rule34Video")
             MediaMetaRegistry.registerQualityBadge(postId, if (is4K) "4K" else if (isHD) "HD" else "MP4")
 
             out.add(
                 Gif(
                     id = postId,
                     title = title,
-                    author = "rule34video.com",
+                    author = "Rule34Video",
                     subreddit = "rule34video.com",
                     upvotes = views,
                     duration = durSec,
@@ -926,22 +833,24 @@ object Rule34VideoAPI {
         return out
     }
 
+    private fun qualityPriority(label: String, url: String): Int {
+        val combined = "$label $url".lowercase()
+        return when {
+            combined.contains("720") -> 0
+            combined.contains("1080") -> 1
+            combined.contains("480") -> 2
+            combined.contains("360") -> 3
+            combined.contains("2160") || combined.contains("4k") -> 4
+            else -> 5
+        }
+    }
+
     suspend fun resolvePlayableURLs(post: Gif): List<String> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         resolvedCache[post.id]?.let { (urls, ts) ->
             if (now - ts < CACHE_TTL_MS && urls.isNotEmpty()) return@withContext urls
         }
         val pageUrl = post.permalink ?: post.sourceUrl ?: return@withContext emptyList()
-
-        // 1. Try VPS Redis-cached resolver first (15-min cache on VPS)
-        val vpsUrls = resolveViaVps(pageUrl)
-        if (vpsUrls.isNotEmpty()) {
-            resolvedCache[post.id] = vpsUrls to now
-            MediaMetaRegistry.register(post.id, extraVideoURLs = vpsUrls)
-            return@withContext vpsUrls
-        }
-
-        // 2. Seamless fallback to direct HTML flashvars parsing
         val html = fetchHtml(pageUrl) ?: return@withContext emptyList()
 
         // Extract tags from detail page and register them
@@ -953,32 +862,46 @@ object Rule34VideoAPI {
             .toList()
         if (pageTags.isNotEmpty()) {
             MediaMetaRegistry.registerFullTags(post.id, pageTags)
-            MediaMetaRegistry.register(post.id, pageTags.filter { !MediaMetaRegistry.isStopTag(it) }.take(20), creatorName = "rule34video.com")
+            MediaMetaRegistry.register(post.id, pageTags.filter { !MediaMetaRegistry.isStopTag(it) }.take(20), creatorName = "Rule34Video")
         }
 
         val licenseCode = Regex("""license_code\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1) ?: ""
-        val rawCandidates = mutableListOf<String>()
+        val flashvarFields = listOf("video_url", "video_alt_url", "video_alt_url2", "video_alt_url3", "video_alt_url4")
+        val scoredCandidates = mutableListOf<Pair<Int, String>>()
 
-        // 1. Parse flashvars video_alt_url3/2/1 (highest quality first) and video_url
-        for (field in listOf("video_alt_url3", "video_alt_url2", "video_alt_url", "video_url")) {
-            val m = Regex("""$field\s*:\s*['"]([^'"]+)['"]""").find(html)
-            val v = m?.groupValues?.get(1)?.trim()
-            if (!v.isNullOrEmpty() && (v.startsWith("http") || v.startsWith("function/0/"))) {
-                val decoded = if (v.startsWith("function/0/")) deobfuscateKvsUrl(v, licenseCode) else v
-                if (!decoded.isNullOrEmpty() && decoded.startsWith("http")) rawCandidates.add(decoded)
-            }
+        // 1. Parse flashvars video_url / video_alt_url* and their _text quality labels
+        for (field in flashvarFields) {
+            val rawVal = Regex("""\b$field\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1)?.trim()
+            if (rawVal.isNullOrEmpty() || (!rawVal.startsWith("http") && !rawVal.startsWith("function/0/"))) continue
+            val label = Regex("""\b${field}_text\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1)?.trim() ?: ""
+            val decoded = deobfuscateKvsUrl(rawVal, licenseCode)?.replace("&amp;", "&")?.trim()
+            if (decoded.isNullOrEmpty() || !decoded.startsWith("http")) continue
+            val lower = decoded.lowercase()
+            if (lower.contains("preview") || lower.contains("trailer")) continue
+            scoredCandidates.add(qualityPriority(label, decoded) to decoded)
         }
 
-        // 2. Direct MP4 / get_file links in HTML (e.g. download links)
-        val mp4Regex = Regex("""https?://[^"'\\\s<>]+(?:/get_file/[^"'\\\s<>]+|\.mp4(?:\?[^"'\\\s<>]*)?)""", RegexOption.IGNORE_CASE)
-        for (m in mp4Regex.findAll(html)) {
-            val u = m.value.replace("&amp;", "&")
-            if (!u.contains("preview", ignoreCase = true) && !rawCandidates.contains(u)) {
-                rawCandidates.add(u)
+        val sortedFromFlashvars = scoredCandidates
+            .sortedBy { it.first }
+            .map { it.second }
+            .distinct()
+
+        // 2. Fallback to /get_file/...mp4 regex ONLY if flashvars produced nothing
+        val finalUrls = if (sortedFromFlashvars.isNotEmpty()) {
+            sortedFromFlashvars
+        } else {
+            val fallback = mutableListOf<String>()
+            val mp4Regex = Regex("""https?://[^"'\\\s<>]+/get_file/[^"'\\\s<>]+\.mp4(?:\?[^"'\\\s<>]*)?""", RegexOption.IGNORE_CASE)
+            for (m in mp4Regex.findAll(html)) {
+                val u = m.value.replace("&amp;", "&")
+                val lower = u.lowercase()
+                if (!lower.contains("preview") && !lower.contains("trailer") && !fallback.contains(u)) {
+                    fallback.add(u)
+                }
             }
+            fallback.distinct()
         }
 
-        val finalUrls = rawCandidates.distinct()
         if (finalUrls.isNotEmpty()) {
             resolvedCache[post.id] = finalUrls to now
             MediaMetaRegistry.register(post.id, extraVideoURLs = finalUrls)
@@ -987,52 +910,61 @@ object Rule34VideoAPI {
     }
 
     /**
-     * Standard KVS (Kernel Video Sharing) `function/0/` URL de-obfuscator.
+     * Exact yt-dlp KVS (Kernel Video Sharing) `function/0/` URL de-obfuscator.
      */
-    private fun deobfuscateKvsUrl(raw: String, licenseCode: String): String? {
-        if (!raw.startsWith("function/0/")) return raw
-        val stripped = raw.removePrefix("function/0/")
-        if (licenseCode.isEmpty()) return stripped
-        return try {
-            val parts = stripped.split("/").toMutableList()
-            if (parts.size < 6) return stripped
-            val hash = parts[5]
-            if (hash.length < 32) return stripped
-
-            val cleanCode = licenseCode.filter { it.isDigit() }
-            if (cleanCode.isEmpty()) return stripped
-            var digits = ""
-            for (ch in cleanCode) {
-                val d = ch.digitToInt()
-                digits += if (d == 0) "1" else d.toString()
-            }
-            val half = digits.length / 2
-            val sumA = digits.substring(0, half).toLongOrNull() ?: 0L
-            val sumB = digits.substring(half).toLongOrNull() ?: 0L
-            val diff = kotlin.math.abs(sumA - sumB)
-            val keyStr = (diff * 2).toString()
-            if (keyStr.isEmpty()) return stripped
-
-            val chars = hash.substring(0, 32).toCharArray()
-            val tail = hash.substring(32)
-            val offsets = IntArray(32)
-            for (i in 0 until 32) {
-                var sum = 0
-                for (j in i until 32) {
-                    sum += keyStr[j % keyStr.length].digitToInt()
+    private fun kvsLicenseToken(license: String): IntArray {
+        val lic = license.replace("$", "")
+        val vals = lic.filter { it.isDigit() }.map { it.digitToInt() }
+        if (vals.isEmpty()) return IntArray(0)
+        val mod = lic.replace("0", "1")
+        val center = mod.length / 2
+        val front = BigInteger(mod.substring(0, center + 1))
+        val back = BigInteger(mod.substring(center))
+        val mod2 = front.subtract(back).abs().multiply(BigInteger.valueOf(4L)).toString().take(center + 1)
+        val token = ArrayList<Int>(mod2.length * 4)
+        for ((index, ch) in mod2.withIndex()) {
+            if (!ch.isDigit()) continue
+            val cur = ch.digitToInt()
+            for (offset in 0..3) {
+                if (index + offset < vals.size) {
+                    token.add((vals[index + offset] + cur) % 10)
                 }
-                offsets[i] = (sum + i) % 32
             }
-            for (i in 31 downTo 0) {
-                val swapIdx = offsets[i]
-                val tmp = chars[i]
-                chars[i] = chars[swapIdx]
-                chars[swapIdx] = tmp
+        }
+        return token.toIntArray()
+    }
+
+    private fun deobfuscateKvsUrl(videoUrl: String, license: String): String? {
+        if (!videoUrl.startsWith("function/0/")) return videoUrl
+        val u = videoUrl.removePrefix("function/0/")
+        if (license.isEmpty()) return u
+        return try {
+            val token = kvsLicenseToken(license)
+            if (token.size < 32) return u
+            val uri = URI(u)
+            val rawPath = uri.rawPath ?: return u
+            val parts = rawPath.split("/").toMutableList()
+            if (parts.size <= 3 || parts[3].length < 32) return u
+            val h = parts[3].substring(0, 32)
+            val idx = IntArray(32) { it }
+            var accum = 0
+            for (src in 31 downTo 0) {
+                accum += token[src]
+                val dest = (src + accum) % 32
+                val tmp = idx[src]
+                idx[src] = idx[dest]
+                idx[dest] = tmp
             }
-            parts[5] = String(chars) + tail
-            parts.joinToString("/")
+            val decodedHash = buildString(32) {
+                for (i in idx) append(h[i])
+            }
+            parts[3] = decodedHash + parts[3].substring(32)
+            val newPath = parts.joinToString("/")
+            val queryPart = uri.rawQuery?.let { "?$it" } ?: ""
+            val fragPart = uri.rawFragment?.let { "#$it" } ?: ""
+            "${uri.scheme}://${uri.rawAuthority}$newPath$queryPart$fragPart"
         } catch (_: Throwable) {
-            stripped
+            u
         }
     }
 

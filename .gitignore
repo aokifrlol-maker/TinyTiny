@@ -26,3 +26,7 @@ DirectStuff/*.avi
 .gradle/
 APK VERSION/.gradle/
 
+
+APK VERSION/.kotlin/
+**/__pycache__/
+*.admin_key

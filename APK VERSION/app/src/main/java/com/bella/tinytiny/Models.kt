@@ -88,9 +88,6 @@ data class Gif(
         get() = id.startsWith("x_") || hasHost(sourceUrl, "x.com") || hasHost(permalink, "x.com") ||
             hasHost(sourceUrl, "twitter.com") || hasHost(permalink, "twitter.com")
 
-    val isIGPost: Boolean
-        get() = id.startsWith("ig_") || (sourceUrl?.contains("instagram.com") == true) || (permalink?.contains("instagram.com") == true)
-
     val isRule34Post: Boolean
         get() = id.startsWith("r34") || (subreddit?.lowercase()?.contains("rule34") == true) ||
             (sourceUrl?.contains("rule34.xxx") == true) || (sourceUrl?.contains("rule34video.com") == true)
@@ -165,21 +162,9 @@ data class Gif(
     val canonicalDedupeKey: String
         get() {
             if (isPixivPost) return "pixiv_$id"
-            if (isIGPost) {
-                if (!permalink.isNullOrEmpty()) {
-                    try {
-                        val code = URI(permalink).path?.split("/")?.lastOrNull { it.isNotEmpty() && it != "reel" && it != "p" }
-                        if (!code.isNullOrEmpty() && code.length >= 5) return "ig_code_$code"
-                    } catch (_: Throwable) {}
-                }
-                val raw = id.removePrefix("ig_")
-                val base = raw.substringBefore("_")
-                return "ig_pk_$base"
-            }
             MediaMetaRegistry.canonicalMediaFingerprint(this)?.let { return it }
             val media = muxedUrlHd ?: muxedUrl ?: mediaUrl ?: posterUrl
             if (!media.isNullOrEmpty()) {
-                if (media.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_$id"
                 val unwrapped = unwrapProxyUrl(media)
                 try {
                     val u = URI(unwrapped)
@@ -192,7 +177,6 @@ data class Gif(
             }
             val poster = posterUrl ?: thumbnailUrl
             if (!poster.isNullOrEmpty()) {
-                if (poster.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_$id"
                 val unwrapped = unwrapProxyUrl(poster)
                 try {
                     val u = URI(unwrapped)
@@ -328,10 +312,9 @@ data class Gif(
             if (lower.contains("redgifs.com/watch/") || lower.contains("redgifs.com/ifr/")) return false
             if (lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m4v") || lower.contains(".m3u8") || lower.contains(".webm")) return true
             return lower.contains("video.twimg.com") || lower.contains("v.redd.it") ||
-                lower.contains("cdninstagram.com") || lower.contains("fbcdn.net") ||
                 lower.contains("eporner.com") || lower.contains("phncdn.com") ||
                 lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") ||
-                lower.contains("rule34video.com/get_file") || lower.contains("/v1/pixiv/ugoira")
+                lower.contains("rule34video.com/get_file")
         }
 
         fun unwrapProxyUrl(raw: String): String {
@@ -339,8 +322,7 @@ data class Gif(
                 val parsed = android.net.Uri.parse(raw)
                 val path = parsed.path?.lowercase() ?: ""
                 if (path.contains("/v1/media/proxy") || path.contains("/v1/media/faststart") ||
-                    path.contains("/v1/media/reddit-mux") || path.contains("/vps/media/proxy") ||
-                    path.contains("/vps/media/faststart") || path.contains("/vps/media/reddit-mux")
+                    path.contains("/v1/media/reddit-mux")
                 ) {
                     val inner = parsed.getQueryParameter("url") ?: parsed.getQueryParameter("video")
                     if (!inner.isNullOrBlank()) inner else raw
@@ -462,7 +444,7 @@ object MediaMetaRegistry {
 
     // Full 61-tag iOS stopTags parity
     private val stopTags = setOf(
-        "onlyfans", "of", "rule34", "r34", "reddit", "x", "twitter", "ig", "instagram",
+        "onlyfans", "of", "rule34", "r34", "reddit", "x", "twitter",
         "nsfw", "porn", "xxx", "18", "18+", "18plus", "adult", "sex", "video", "videos",
         "gif", "gifs", "image", "post", "fyp", "foryou", "foryoupage", "viral", "trending",
         "new", "free", "ppv", "customs", "linkinbio", "dm", "dms", "announcements", "vip",
@@ -641,7 +623,6 @@ object MediaMetaRegistry {
         if (gif.isPixivPost) return "pixiv_${gif.id}"
         fingerprintsById[gif.id]?.let { return it }
         val firstAlbum = albumItemsById[gif.id]?.firstOrNull()?.url ?: return null
-        if (firstAlbum.contains("/v1/pixiv/ugoira", ignoreCase = true)) return "pixiv_${gif.id}"
         return try {
             val u = URI(Gif.unwrapProxyUrl(firstAlbum))
             "album_${u.host}_${u.path?.substringBeforeLast('.')}"
@@ -666,7 +647,6 @@ object MediaHeaders {
             host.contains("rule34video") -> "https://rule34video.com/"
             host.contains("rule34") -> "https://rule34.xxx/"
             host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") -> "https://x.com/"
-            host.contains("cdninstagram.com") || host.contains("fbcdn.net") || host.contains("instagram.com") -> "https://www.instagram.com/"
             host.contains("eporner") -> "https://www.eporner.com/"
             host.contains("xvideos") -> "https://www.xvideos.com/"
             host.contains("phncdn") || host.contains("pornhub") -> "https://www.pornhub.com/"
@@ -679,10 +659,6 @@ object MediaHeaders {
             else -> Config.referer
         }
         h["Referer"] = referer
-        if (urlString.contains("/v1/pixiv/ugoira")) {
-            val sess = UserStore.shared.data.value.pixivSession.phpSessId
-            if (sess.isNotEmpty()) h["X-Pixiv-Session"] = sess
-        }
         return h
     }
 }

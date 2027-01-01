@@ -61,7 +61,6 @@ struct RootView: View {
     @EnvironmentObject var store: UserStore
     @ObservedObject private var license = LicenseManager.shared
     @Environment(\.scenePhase) private var phase
-    @State private var directIGPayload: DirectIGDropPayload?
     @State private var pendingOpenURL: URL?
 
     var body: some View {
@@ -146,11 +145,6 @@ struct RootView: View {
                 handleUnlockedOpenURL(pending)
             }
         }
-        .sheet(item: $directIGPayload) { payload in
-            IGDirectSendSheet(videoURL: payload.videoURL, title: payload.title, referer: payload.referer)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
         .onChange(of: phase) { _, p in
             if p == .active {
                 license.startLiveAutoSync()
@@ -163,7 +157,6 @@ struct RootView: View {
             } else if p == .background {
                 license.stopLiveAutoSync()
                 app.lock()
-                directIGPayload = nil
                 store.saveNow()
                 SmartTasteEngine.shared.saveNow()
                 var bgId: UIBackgroundTaskIdentifier = .invalid
@@ -188,14 +181,6 @@ struct RootView: View {
 
     private func handleUnlockedOpenURL(_ url: URL) {
         Task {
-            if url.scheme?.lowercased() == "tinytiny",
-               url.host?.lowercased() == "directig",
-               let dropId = url.pathComponents.last(where: { $0 != "/" }),
-               license.isAdmin,
-               let payload = await DirectIGDropPayload.fetchFromWorker(dropId: dropId) {
-                directIGPayload = payload
-                return
-            }
             _ = await ShareService.shared.handleIncomingShare(url.absoluteString)
         }
     }
@@ -216,7 +201,6 @@ enum HomeChannel: Hashable {
     case redditHome, redditPopular, redditSaved, redditUpvoted
     case rule34
     case pixiv
-    case igReels, igFollowing, igSaved
     case ofForYou, ofTrending, ofLatest, ofDMs
     case longAll, longEporner, longXVideos, longPornhub, longXHamster, longSpankBang, longErome
     case custom
@@ -287,9 +271,6 @@ private final class FeedModelRegistry: ObservableObject {
     lazy var redditUpvotedModel = FeedModel(source: .redditUpvoted)
     lazy var r34Model = FeedModel(source: .rule34(""))
     lazy var pixivModel = FeedModel(source: .pixivSub(.forYou, ""))
-    lazy var igReelsModel = FeedModel(source: .igReels)
-    lazy var igFollowingModel = FeedModel(source: .igFollowing)
-    lazy var igSavedModel = FeedModel(source: .igSaved)
     lazy var ofForYouModel = FeedModel(source: .ofForYou)
     lazy var ofTrendingModel = FeedModel(source: .ofTrending)
     lazy var ofLatestModel = FeedModel(source: .ofLatest)
@@ -322,9 +303,6 @@ struct GoonedMainShell: View {
     private var redditUpvotedModel: FeedModel { feeds.redditUpvotedModel }
     private var r34Model: FeedModel { feeds.r34Model }
     private var pixivModel: FeedModel { feeds.pixivModel }
-    private var igReelsModel: FeedModel { feeds.igReelsModel }
-    private var igFollowingModel: FeedModel { feeds.igFollowingModel }
-    private var igSavedModel: FeedModel { feeds.igSavedModel }
     private var ofForYouModel: FeedModel { feeds.ofForYouModel }
     private var ofTrendingModel: FeedModel { feeds.ofTrendingModel }
     private var ofLatestModel: FeedModel { feeds.ofLatestModel }
@@ -353,7 +331,6 @@ struct GoonedMainShell: View {
     @State private var activeChannel: HomeChannel = .forYou
     @State private var lastXChannel: HomeChannel = .xForYou
     @State private var lastRedditChannel: HomeChannel = .redditHome
-    @State private var lastIGChannel: HomeChannel = .igReels
     @State private var lastOFChannel: HomeChannel = .ofForYou
     @State private var lastLongChannel: HomeChannel = .longAll
     @State private var r34SubChannel: Rule34SubChannel = .all
@@ -369,7 +346,6 @@ struct GoonedMainShell: View {
     @State private var activeTab: GoonedDockTab = .home
     @State private var showSettingsModal = false
     @State private var showXLoginSheet = false
-    @State private var showIGLoginSheet = false
     @State private var showRedditLoginSheet = false
     @State private var showPixivLoginSheet = false
     @State private var showR34KeySheet = false
@@ -385,10 +361,6 @@ struct GoonedMainShell: View {
 
     private var isRedditChannel: Bool {
         activeChannel == .redditHome || activeChannel == .redditPopular || activeChannel == .redditSaved || activeChannel == .redditUpvoted
-    }
-
-    private var isIGChannel: Bool {
-        activeChannel == .igReels || activeChannel == .igFollowing || activeChannel == .igSaved
     }
 
     private var isOFChannel: Bool {
@@ -413,9 +385,6 @@ struct GoonedMainShell: View {
         case .redditUpvoted: return redditUpvotedModel
         case .rule34: return r34Model
         case .pixiv: return pixivModel
-        case .igReels: return igReelsModel
-        case .igFollowing: return igFollowingModel
-        case .igSaved: return igSavedModel
         case .ofForYou: return ofForYouModel
         case .ofTrending: return ofTrendingModel
         case .ofLatest: return ofLatestModel
@@ -447,7 +416,7 @@ struct GoonedMainShell: View {
             // 1. Main Full-Screen Feed Scroller (persistent per-channel models + instant horizontal swipe)
             FeedView(
                 model: activeModel,
-                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showIGLoginSheet && !showRedditLoginSheet && !showPixivLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
+                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showRedditLoginSheet && !showPixivLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
                 currentID: currentPostIDBinding,
                 onOpenCategories: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
@@ -463,22 +432,21 @@ struct GoonedMainShell: View {
                 onSelectXUser: { handle in
                     selectXFeedOrLogin(.xUser(handle))
                 },
-                onSelectIGUser: { handle in
-                    selectIGFeedOrLogin(.igUser(handle))
-                },
                 onSelectRule34Tag: { tag in
                     selectFeed(.rule34(tag))
                 },
                 onSelectOFCreator: { creatorId, handle in
                     selectFeed(.ofCreator(id: creatorId, handle: handle, displayName: nil))
                 },
+                onSelectPixivUser: { uid, name in
+                    selectFeed(.pixivUser(uid, name))
+                },
+                onSelectFanboxCreator: { cid, name in
+                    selectFeed(.fanboxCreator(cid, name))
+                },
                 onConnectX: {
                     pendingFeedAfterLogin = activeModel.source.isXFeed ? activeModel.source : .xForYou
                     showXLoginSheet = true
-                },
-                onConnectIG: {
-                    pendingFeedAfterLogin = activeModel.source.isIGFeed ? activeModel.source : .igReels
-                    showIGLoginSheet = true
                 },
                 onConnectReddit: {
                     pendingFeedAfterLogin = activeModel.source.isRedditPersonalFeed ? activeModel.source : .redditHome
@@ -495,7 +463,6 @@ struct GoonedMainShell: View {
                     isEnabled: activeTab == .home
                         && !showSettingsModal
                         && !showXLoginSheet
-                        && !showIGLoginSheet
                         && !showRedditLoginSheet
                         && !showPixivLoginSheet
                         && !showR34KeySheet
@@ -564,7 +531,6 @@ struct GoonedMainShell: View {
                     if activeChannel == .forYou,
                        !showSettingsModal,
                        !showXLoginSheet,
-                       !showIGLoginSheet,
                        !showRedditLoginSheet,
                        !showPixivLoginSheet,
                        !showR34KeySheet,
@@ -647,14 +613,13 @@ struct GoonedMainShell: View {
                 .transition(.opacity)
             }
 
-            // 4. Browse / Search / Categories / X / Instagram / Rule34 Fullscreen Overlay
+            // 4. Browse / Search / Categories / X / Rule34 Fullscreen Overlay
             if activeTab == .browse {
                 let defaultScope: GoonedBrowseOverlay.SearchScope = {
                     switch activeChannel {
                     case .longErome: return .erome
                     case .xForYou, .xFollowing, .xBookmarks, .xImages: return .x
                     case .redditHome, .redditPopular, .redditSaved, .redditUpvoted: return .reddit
-                    case .igReels, .igFollowing, .igSaved: return .ig
                     case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return .of
                     case .rule34: return .rule34
                     case .pixiv: return .pixiv
@@ -672,8 +637,6 @@ struct GoonedMainShell: View {
                     onSelectFeed: { src in
                         if src.isXFeed {
                             selectXFeedOrLogin(src)
-                        } else if src.isIGFeed {
-                            selectIGFeedOrLogin(src)
                         } else if src.isRedditPersonalFeed {
                             selectRedditFeedOrLogin(src)
                         } else {
@@ -686,10 +649,6 @@ struct GoonedMainShell: View {
                     onConnectX: {
                         pendingFeedAfterLogin = .xForYou
                         showXLoginSheet = true
-                    },
-                    onConnectIG: {
-                        pendingFeedAfterLogin = .igReels
-                        showIGLoginSheet = true
                     },
                     onSetupR34Key: {
                         showR34KeySheet = true
@@ -705,8 +664,6 @@ struct GoonedMainShell: View {
                     onSelectFeed: { src in
                         if src.isXFeed {
                             selectXFeedOrLogin(src)
-                        } else if src.isIGFeed {
-                            selectIGFeedOrLogin(src)
                         } else if src.isRedditPersonalFeed {
                             selectRedditFeedOrLogin(src)
                         } else {
@@ -716,10 +673,6 @@ struct GoonedMainShell: View {
                     onConnectX: {
                         pendingFeedAfterLogin = .xForYou
                         showXLoginSheet = true
-                    },
-                    onConnectIG: {
-                        pendingFeedAfterLogin = .igReels
-                        showIGLoginSheet = true
                     }
                 )
                 .transition(.opacity)
@@ -755,11 +708,6 @@ struct GoonedMainShell: View {
                         showSettingsModal = false
                         pendingFeedAfterLogin = nil
                         showXLoginSheet = true
-                    },
-                    onConnectIG: {
-                        showSettingsModal = false
-                        pendingFeedAfterLogin = nil
-                        showIGLoginSheet = true
                     },
                     onConnectReddit: {
                         showSettingsModal = false
@@ -820,14 +768,6 @@ struct GoonedMainShell: View {
         .sheet(isPresented: $showXLoginSheet) {
             XLoginSheet {
                 let target = pendingFeedAfterLogin ?? .xForYou
-                pendingFeedAfterLogin = nil
-                selectFeed(target, forceReload: true)
-            }
-            .environmentObject(store)
-        }
-        .sheet(isPresented: $showIGLoginSheet) {
-            InstagramLoginSheet {
-                let target = pendingFeedAfterLogin ?? .igReels
                 pendingFeedAfterLogin = nil
                 selectFeed(target, forceReload: true)
             }
@@ -984,7 +924,7 @@ struct GoonedMainShell: View {
 
     private func isCreatorProfileSource(_ src: FeedSource) -> Bool {
         switch src {
-        case .user, .xUser, .igUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator:
+        case .user, .xUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator:
             return true
         case .rule34(let tag):
             return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1106,30 +1046,6 @@ struct GoonedMainShell: View {
                 slotPostIDs[.pixiv] = nil
                 Task { await pixivModel.refresh(rotateCursor: forceReload) }
             }
-        case .igReels:
-            customBackStack.removeAll()
-            activeChannel = .igReels
-            lastIGChannel = .igReels
-            if forceReload {
-                slotPostIDs[.igReels] = nil
-                Task { await igReelsModel.refresh(rotateCursor: true) }
-            }
-        case .igFollowing:
-            customBackStack.removeAll()
-            activeChannel = .igFollowing
-            lastIGChannel = .igFollowing
-            if forceReload {
-                slotPostIDs[.igFollowing] = nil
-                Task { await igFollowingModel.refresh(rotateCursor: true) }
-            }
-        case .igSaved:
-            customBackStack.removeAll()
-            activeChannel = .igSaved
-            lastIGChannel = .igSaved
-            if forceReload {
-                slotPostIDs[.igSaved] = nil
-                Task { await igSavedModel.refresh(rotateCursor: true) }
-            }
         case .ofForYou:
             customBackStack.removeAll()
             activeChannel = .ofForYou
@@ -1209,16 +1125,6 @@ struct GoonedMainShell: View {
         }
     }
 
-    private func selectIGFeedOrLogin(_ src: FeedSource) {
-        if store.data.igSession.isConnected {
-            selectFeed(src)
-        } else {
-            if !isCreatorProfileSource(src) { selectFeed(src) }
-            pendingFeedAfterLogin = src
-            showIGLoginSheet = true
-        }
-    }
-
     private func selectRedditFeedOrLogin(_ src: FeedSource) {
         if store.data.redditSession.isConnected {
             selectFeed(src)
@@ -1237,10 +1143,9 @@ struct GoonedMainShell: View {
         case .redditHome, .redditPopular, .redditSaved, .redditUpvoted: return 3
         case .rule34: return 4
         case .pixiv: return 5
-        case .igReels, .igFollowing, .igSaved: return 6
-        case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return 7
-        case .longAll, .longEporner, .longXVideos, .longPornhub, .longXHamster, .longSpankBang: return 8
-        case .longErome: return 9
+        case .ofForYou, .ofTrending, .ofLatest, .ofDMs: return 6
+        case .longAll, .longEporner, .longXVideos, .longPornhub, .longXHamster, .longSpankBang: return 7
+        case .longErome: return 8
         }
     }
 
@@ -1248,9 +1153,9 @@ struct GoonedMainShell: View {
         if let pid = slotPostIDs[activeChannel], MediaMetaRegistry.albumItems(for: pid).count > 1 {
             return
         }
-        let channels: [FeedSource] = [.following, .forYou, .xForYou, .redditHome, .rule34(""), .pixivSub(pixivSubChannel, ""), .igReels, .ofForYou, .longVideos(.all), .longVideos(.erome)]
+        let channels: [FeedSource] = [.following, .forYou, .xForYou, .redditHome, .rule34(""), .pixivSub(pixivSubChannel, ""), .ofForYou, .longVideos(.all), .longVideos(.erome)]
         let cur = homeChannelIndex
-        // Swipe left (dx < 0) moves forward: Following -> For You -> X -> Reddit -> R34 -> IG -> OF -> Long Videos
+        // Swipe left (dx < 0) moves forward: Following -> For You -> X -> Reddit -> R34 -> Pixiv -> OF -> Long Videos
         // Swipe right (dx > 0) moves backward
         let nextIdx = dx < 0 ? cur + 1 : cur - 1
         guard channels.indices.contains(nextIdx) else { return }
@@ -1260,8 +1165,6 @@ struct GoonedMainShell: View {
             selectXFeedOrLogin(target)
         } else if target.isRedditPersonalFeed {
             selectRedditFeedOrLogin(target)
-        } else if target.isIGFeed {
-            selectIGFeedOrLogin(target)
         } else {
             selectFeed(target)
         }
@@ -1334,12 +1237,6 @@ struct GoonedMainShell: View {
                     (.redditSaved, "Saved", .redditSaved),
                     (.redditUpvoted, "Upvoted", .redditUpvoted)
                 ]) { selectRedditFeedOrLogin($0) }
-            } else if isIGChannel {
-                subChannelBar([
-                    (.igReels, "Reels", .igReels),
-                    (.igFollowing, "Following", .igFollowing),
-                    (.igSaved, "Saved", .igSaved)
-                ]) { selectIGFeedOrLogin($0) }
             } else if isOFChannel {
                 subChannelBar([
                     (.ofForYou, "For You", .ofForYou),
@@ -1425,18 +1322,7 @@ struct GoonedMainShell: View {
                             BrandLogoPixiv(active: activeChannel == .pixiv, connected: store.data.pixivSession.isConnected)
                         }
 
-                        brandChannelButton(id: 6, active: isIGChannel) {
-                            if isIGChannel && store.data.igSession.isConnected {
-                                selectFeed(activeModel.source, forceReload: true)
-                            } else {
-                                let target: FeedSource = lastIGChannel == .igFollowing ? .igFollowing : (lastIGChannel == .igSaved ? .igSaved : .igReels)
-                                selectIGFeedOrLogin(target)
-                            }
-                        } label: {
-                            BrandLogoInstagram(active: isIGChannel, connected: store.data.igSession.isConnected)
-                        }
-
-                        brandChannelButton(id: 7, active: isOFChannel) {
+                        brandChannelButton(id: 6, active: isOFChannel) {
                             if isOFChannel {
                                 selectFeed(activeModel.source, forceReload: true)
                             } else {
@@ -1453,7 +1339,7 @@ struct GoonedMainShell: View {
                             BrandLogoOnlyFans(active: isOFChannel)
                         }
 
-                        brandChannelButton(id: 8, active: isLongChannel) {
+                        brandChannelButton(id: 7, active: isLongChannel) {
                             if isLongChannel {
                                 selectFeed(activeModel.source, forceReload: true)
                             } else {
@@ -1472,7 +1358,7 @@ struct GoonedMainShell: View {
                             BrandLogoLongVideos(active: isLongChannel)
                         }
 
-                        brandChannelButton(id: 9, active: activeChannel == .longErome) {
+                        brandChannelButton(id: 8, active: activeChannel == .longErome) {
                             selectFeed(.longVideos(.erome), forceReload: activeChannel == .longErome)
                         } label: {
                             BrandLogoErome(active: activeChannel == .longErome)
@@ -1560,9 +1446,6 @@ struct GoonedMainShell: View {
         }
         if !store.data.savedRule34Tags.isEmpty {
             platforms.append(.rule34)
-        }
-        if !store.data.followedIGUsers.isEmpty || store.data.igSession.isConnected {
-            platforms.append(.instagram)
         }
         if !store.data.followedOFCreators.isEmpty {
             platforms.append(.onlyfans)
@@ -1709,7 +1592,7 @@ struct GoonedMainShell: View {
                 Rule34SearchFilterBar(activeQuery: $r34Query, activeSort: $r34Sort) { newQ, newSort in
                     r34Query = newQ
                     r34Sort = newSort
-                    let mappedSort: FeedSort = newSort == "top" ? .top : (newSort == "new" ? .new : .hot)
+                    let mappedSort: FeedSort = newSort == "top" ? .top : (newSort == "new" ? .new : (newSort == "random" ? .random : .hot))
                     r34Model.sort = mappedSort
                     slotPostIDs[.rule34] = nil
                     r34Model.switchSource(.rule34Sub(r34SubChannel, newQ))
@@ -1988,58 +1871,6 @@ struct BrandLogoPixiv: View {
                     Text("P")
                         .font(.system(size: 13.5, weight: .black, design: .rounded))
                         .foregroundStyle(.white)
-                )
-
-            if connected {
-                Circle()
-                    .fill(Theme.accentBright)
-                    .frame(width: 6, height: 6)
-                    .overlay(Circle().stroke(Color.black, lineWidth: 1))
-                    .offset(x: 1, y: -1)
-            }
-        }
-        .opacity(active ? 1.0 : 0.90)
-        .frame(width: 26, height: 26)
-    }
-}
-
-struct BrandLogoInstagram: View {
-    var active: Bool
-    var connected: Bool
-
-    var body: some View {
-        ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.99, green: 0.76, blue: 0.28),
-                            Color(red: 0.96, green: 0.27, blue: 0.34),
-                            Color(red: 0.76, green: 0.16, blue: 0.65),
-                            Color(red: 0.38, green: 0.24, blue: 0.88)
-                        ],
-                        startPoint: .bottomLeading,
-                        endPoint: .topTrailing
-                    )
-                )
-                .frame(width: 26, height: 26)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(active ? Color.white : Color.white.opacity(0.28), lineWidth: active ? 1.8 : 0.7)
-                )
-                .overlay(
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .stroke(Color.white, lineWidth: 1.5)
-                            .frame(width: 15, height: 15)
-                        Circle()
-                            .stroke(Color.white, lineWidth: 1.5)
-                            .frame(width: 7, height: 7)
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: 2.2, height: 2.2)
-                            .offset(x: 4.4, y: -4.4)
-                    }
                 )
 
             if connected {

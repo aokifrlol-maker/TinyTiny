@@ -70,10 +70,6 @@ enum FeedSource: Hashable {
     case xImages
     case xSearch(String)
     case xUser(String)
-    case igReels
-    case igFollowing
-    case igSaved
-    case igUser(String)
     case redditHome
     case redditPopular
     case redditSaved
@@ -109,10 +105,6 @@ enum FeedSource: Hashable {
         case .xImages: return "𝕏 Images"
         case .xSearch(let q): return "𝕏: \(q)"
         case .xUser(let u): return "@\(u.replacingOccurrences(of: "@", with: ""))"
-        case .igReels: return "IG Reels"
-        case .igFollowing: return "IG Following"
-        case .igSaved: return "IG Saved"
-        case .igUser(let u): return "IG @\(u.replacingOccurrences(of: "@", with: ""))"
         case .redditHome: return "Reddit Home"
         case .redditPopular: return "Reddit Following"
         case .redditSaved: return "Reddit Saved"
@@ -156,15 +148,6 @@ enum FeedSource: Hashable {
     var isXFeed: Bool {
         switch self {
         case .xForYou, .xFollowing, .xBookmarks, .xLikes, .xImages, .xSearch, .xUser:
-            return true
-        default:
-            return false
-        }
-    }
-
-    var isIGFeed: Bool {
-        switch self {
-        case .igReels, .igFollowing, .igSaved, .igUser:
             return true
         default:
             return false
@@ -244,10 +227,6 @@ enum FeedSource: Hashable {
         case .xImages: return ("ximages", "ximages")
         case .xSearch(let q): return ("xsearch", q)
         case .xUser(let u): return ("xuser", u)
-        case .igReels: return ("igreels", "igreels")
-        case .igFollowing: return ("igfollowing", "igfollowing")
-        case .igSaved: return ("igsaved", "igsaved")
-        case .igUser(let u): return ("iguser", u)
         case .redditHome: return ("reddithome", "reddithome")
         case .redditPopular: return ("redditpopular", "redditpopular")
         case .redditSaved: return ("redditsaved", "redditsaved")
@@ -276,6 +255,7 @@ enum FeedSort: String, CaseIterable, Identifiable {
     case hot = "hot"
     case new = "new"
     case top = "top"
+    case random = "random"
 
     var id: String { rawValue }
     var label: String {
@@ -283,6 +263,7 @@ enum FeedSort: String, CaseIterable, Identifiable {
         case .hot: return "Hot"
         case .new: return "New"
         case .top: return "Top"
+        case .random: return "Random"
         }
     }
     var icon: String {
@@ -290,6 +271,7 @@ enum FeedSort: String, CaseIterable, Identifiable {
         case .hot: return "flame"
         case .new: return "sparkles"
         case .top: return "trophy"
+        case .random: return "shuffle"
         }
     }
 }
@@ -299,7 +281,6 @@ enum FollowingPlatformFilter: String, CaseIterable, Identifiable, Hashable {
     case x
     case reddit
     case rule34
-    case instagram
     case onlyfans
     case pixiv
 
@@ -311,7 +292,6 @@ enum FollowingPlatformFilter: String, CaseIterable, Identifiable, Hashable {
         case .x: return "𝕏"
         case .reddit: return "r/"
         case .rule34: return "34"
-        case .instagram: return "IG"
         case .onlyfans: return "OF"
         case .pixiv: return "P"
         }
@@ -332,7 +312,6 @@ final class FeedModel: ObservableObject {
 
     private var afterCursor: String? = nil
     private var xMixAfterCursor: String? = nil
-    private var igMixAfterCursor: String? = nil
     private var ofMixAfterCursor: String? = nil
     private var redditMixAfterCursor: String? = nil
     private var r34MixAfterCursor: String? = nil
@@ -374,7 +353,7 @@ final class FeedModel: ObservableObject {
             let key = "\(source.swipeKey.kind):\(source.swipeKey.name.lowercased()):\(FeedSort.hot.rawValue)"
             let keepSeen: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .igUser, .igSaved, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
                     return true
                 default:
                     return false
@@ -442,7 +421,7 @@ final class FeedModel: ObservableObject {
     /// and ALWAYS show all posts (even ones you already watched while scrolling feeds).
     private var isProfileOrSavedSource: Bool {
         switch source {
-        case .xUser, .xBookmarks, .xLikes, .igUser, .igSaved, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+        case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
             return true
         default:
             return false
@@ -527,7 +506,6 @@ final class FeedModel: ObservableObject {
             isSwitching = false
             afterCursor = cursor
             xMixAfterCursor = nil
-            igMixAfterCursor = nil
             ofMixAfterCursor = nil
             redditMixAfterCursor = nil
             r34MixAfterCursor = nil
@@ -637,7 +615,6 @@ final class FeedModel: ObservableObject {
             afterCursor = UserStore.shared.savedCursor(for: cursorKey)
         }
         xMixAfterCursor = nil
-        igMixAfterCursor = nil
         ofMixAfterCursor = nil
         redditMixAfterCursor = nil
         r34MixAfterCursor = nil
@@ -735,7 +712,7 @@ final class FeedModel: ObservableObject {
             // Searches (xSearch, ofSearch, longSearch, multiSearch, rule34, subreddit) MUST skip watched videos!
             let isProfileOrSaved: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .igUser, .igSaved, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
                     return true
                 default:
                     return false
@@ -755,13 +732,15 @@ final class FeedModel: ObservableObject {
                     return false
                 }
             }()
-            let maxAttempts = isProfileOrSaved ? 5 : (isSearchOrSubreddit ? 5 : ((source.isXFeed || source.isIGFeed) ? 3 : (source == .following ? 2 : 4)))
+            let maxAttempts = isProfileOrSaved ? 5 : (isSearchOrSubreddit ? 5 : (source.isXFeed ? 3 : (source == .following ? 2 : 4)))
 
             while totalAddedThisCall < 8 && attempts < maxAttempts && hasMore {
                 if Task.isCancelled { return }
                 if source.isXFeed && XWebEngine.isRateLimitedNow { break }
                 attempts += 1
-                let resp = try await fetchPage(api: api, store: store, cursor: afterCursor)
+                let requestedCursor = afterCursor
+                let requestedPage = Int(requestedCursor ?? "0") ?? 0
+                let resp = try await fetchPage(api: api, store: store, cursor: requestedCursor)
 
                 afterCursor = resp.after
                 if !isProfileOrSavedSource {
@@ -770,7 +749,7 @@ final class FeedModel: ObservableObject {
 
                 let isDiscoverySource: Bool = {
                     switch source {
-                    case .forYou, .redditHome, .xForYou, .igReels, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                    case .forYou, .redditHome, .xForYou, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
                         return true
                     default:
                         return false
@@ -790,10 +769,14 @@ final class FeedModel: ObservableObject {
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...12) * 25)
                         } else if source.isRule34Feed {
-                            let nextP = (Int(afterCursor ?? "0") ?? 0) + 1
-                            afterCursor = "\(nextP)"
+                            emptyPageStreak += 1
+                            if emptyPageStreak >= 4 {
+                                hasMore = false
+                                break
+                            }
+                            afterCursor = "\(requestedPage + 1)"
                         } else if case .longVideos = source {
-                            let nextP = (Int(afterCursor ?? "1") ?? 1) + 1
+                            let nextP = (Int(requestedCursor ?? "1") ?? 1) + 1
                             afterCursor = "\(nextP)"
                         } else {
                             store.setSavedCursor(nil, for: cursorKey)
@@ -832,7 +815,7 @@ final class FeedModel: ObservableObject {
                     // fetchBalancedForYou already ranks per-bucket + diversity re-ranks; preserve balance!
                     SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(batchUnseen, categories: store.categories)
                     SmartTasteEngine.shared.precomputeVisualSimilarity(for: batchUnseen)
-                case .redditHome, .xForYou, .igReels, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                case .redditHome, .xForYou, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
                     batchUnseen = store.rankWithAlgorithm(batchUnseen)
                 default:
                     break
@@ -910,20 +893,33 @@ final class FeedModel: ObservableObject {
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...16) * 25)
                         } else if source.isRule34Feed {
-                            let nextP = (Int(afterCursor ?? "0") ?? 0) + 1
-                            afterCursor = "\(nextP)"
+                            if emptyPageStreak >= 4 {
+                                hasMore = false
+                                break
+                            }
+                            if resp.after == nil || resp.after?.isEmpty == true {
+                                afterCursor = "\(requestedPage + 1)"
+                            }
                         } else if case .longVideos = source {
-                            let nextP = (Int(afterCursor ?? "1") ?? 1) + 1
-                            afterCursor = "\(nextP)"
+                            if resp.after == nil || resp.after?.isEmpty == true {
+                                let nextP = (Int(requestedCursor ?? "1") ?? 1) + 1
+                                afterCursor = "\(nextP)"
+                            }
                         } else if case .longSearch = source {
-                            let nextP = (Int(afterCursor ?? "1") ?? 1) + 1
-                            afterCursor = "\(nextP)"
+                            if resp.after == nil || resp.after?.isEmpty == true {
+                                let nextP = (Int(requestedCursor ?? "1") ?? 1) + 1
+                                afterCursor = "\(nextP)"
+                            }
                         } else if case .multiSearch = source {
-                            let nextP = (Int(afterCursor ?? "1") ?? 1) + 1
-                            afterCursor = "\(nextP)"
+                            if resp.after == nil || resp.after?.isEmpty == true {
+                                let nextP = (Int(requestedCursor ?? "1") ?? 1) + 1
+                                afterCursor = "\(nextP)"
+                            }
                         } else if case .ofSearch = source {
-                            let nextOff = (Int(afterCursor ?? "0") ?? 0) + 20
-                            afterCursor = "\(nextOff)"
+                            if resp.after == nil || resp.after?.isEmpty == true {
+                                let nextOff = (Int(requestedCursor ?? "0") ?? 0) + 20
+                                afterCursor = "\(nextOff)"
+                            }
                         } else if source == .xForYou && store.data.xSession.isConnected && emptyPageStreak >= 2 {
                             let blocked = Set(store.data.algorithm.blockedTags + SmartTasteEngine.shared.state.suppressedTags)
                             let fallbackTag = store.data.algorithm.tagWeights
@@ -947,37 +943,20 @@ final class FeedModel: ObservableObject {
                                 isSwitching = false
                                 Self.saveDiskCache(isProfileOrSaved ? Array(items.prefix(30)) : Array(items.suffix(18)), for: cursorKey)
                             }
-                        } else if source == .igReels && store.data.igSession.isConnected && emptyPageStreak >= 2 {
-                            let igFallback = await InstagramAPI.reels(after: nil)
-                            let extra = igFallback.posts.filter {
-                                $0.hasPlayableMedia
-                                && !store.isBlockedByAlgorithm($0)
-                                && AdultContentClassifier.isEligible($0, source: source, categories: store.categories, store: store)
-                                && !store.isSeen($0)
-                                && ids.insert($0.id).inserted
-                                && mediaKeys.insert($0.canonicalDedupeKey).inserted
-                            }
-                            if !extra.isEmpty {
-                                emptyPageStreak = 0
-                                items.append(contentsOf: extra)
-                                totalAddedThisCall += extra.count
-                                isSwitching = false
-                                Self.saveDiskCache(isProfileOrSaved ? Array(items.prefix(30)) : Array(items.suffix(18)), for: cursorKey)
-                            }
                         } else if resp.after == nil || resp.after?.isEmpty == true {
                             afterCursor = nil
                         }
                     }
                 }
 
-                if (source.isXFeed || source.isIGFeed) && !batchUnseen.isEmpty && (!isProfileOrSaved || totalAddedThisCall >= 6) { break }
+                if source.isXFeed && !batchUnseen.isEmpty && (!isProfileOrSaved || totalAddedThisCall >= 6) { break }
                 if resp.after == nil || resp.after?.isEmpty == true {
                     if !isInfiniteSource { break }
                 }
             }
 
             // Never fall back to seen items on discovery / For You / main feeds (prevents repeating videos)
-            if items.isEmpty && !fallbackSeen.isEmpty && (isProfileOrSaved || isSearchOrSubreddit || source == .following) && !source.isIGFeed && !source.isXFeed {
+            if items.isEmpty && !fallbackSeen.isEmpty && (isProfileOrSaved || isSearchOrSubreddit || source == .following) && !source.isXFeed {
                 items.append(contentsOf: fallbackSeen.shuffled())
             }
 
@@ -985,14 +964,12 @@ final class FeedModel: ObservableObject {
                 errorText = "Connect your personal X account to load X videos."
             } else if items.isEmpty && source.isXFeed && XWebEngine.isRateLimitedNow {
                 errorText = "X rate limit reached — wait ~30s and tap Retry."
-            } else if items.isEmpty && source.isIGFeed && !store.data.igSession.isConnected {
-                errorText = "Connect your personal Instagram account to load Instagram Reels."
             } else if items.isEmpty && source.isRedditPersonalFeed && !store.data.redditSession.isConnected {
                 errorText = "Connect your personal Reddit account to load your Reddit feeds."
             } else if items.isEmpty && source.requiresPixivAuth && !store.data.pixivSession.isConnected {
                 errorText = "Connect your Pixiv account to unlock Pixiv Following & Bookmarks."
-            } else if items.isEmpty && (source == .xFollowing || source == .igFollowing || source == .following) {
-                errorText = "No recent videos from accounts you follow yet. Follow creators in For You / Reels or tap Retry."
+            } else if items.isEmpty && (source == .xFollowing || source == .following) {
+                errorText = "No recent videos from accounts you follow yet. Follow creators in For You or tap Retry."
             } else if items.isEmpty {
                 errorText = "Couldn't load \(source.displayTitle) yet. Tap Retry."
                 LicenseManager.shared.reportError(source: source.displayTitle, detail: "Empty feed load (\(source.swipeKey.kind))")
@@ -1060,14 +1037,6 @@ final class FeedModel: ObservableObject {
             return await XAPI.search(query, sort: sort.rawValue, after: cursor)
         case .xUser(let handle):
             return await XAPI.userMedia(handle, after: cursor)
-        case .igReels:
-            return await InstagramAPI.reels(after: cursor)
-        case .igFollowing:
-            return await InstagramAPI.following(after: cursor)
-        case .igSaved:
-            return await InstagramAPI.saved(after: cursor)
-        case .igUser(let handle):
-            return await InstagramAPI.userReels(handle, after: cursor)
         case .redditHome:
             return await fetchTailoredRedditHome(api: api, store: store, cursor: cursor)
         case .redditPopular:
@@ -1248,7 +1217,6 @@ final class FeedModel: ObservableObject {
         let subs = store.data.followedSubreddits
         let users = store.data.followedUsers
         let xUsers = store.data.followedXUsers
-        let igUsers = store.data.followedIGUsers
         let ofCreators = store.data.followedOFCreators
         let r34Tags = store.data.savedRule34Tags
         let r34Creds = store.data.r34Credentials
@@ -1258,10 +1226,6 @@ final class FeedModel: ObservableObject {
         if filter == .all || filter == .reddit {
             if !subs.isEmpty || !users.isEmpty { poolKeys.append("reddit") }
             if store.data.redditSession.isConnected { poolKeys.append("reddit_personal") }
-        }
-        if filter == .all || filter == .instagram {
-            if store.data.igSession.isConnected { poolKeys.append("ig_following") }
-            for iu in igUsers { poolKeys.append("ig_user:\(iu)") }
         }
         if filter == .all || filter == .x {
             if store.data.xSession.isConnected { poolKeys.append("x_following") }
@@ -1277,7 +1241,8 @@ final class FeedModel: ObservableObject {
             }
         }
         if filter == .all || filter == .pixiv {
-            if store.data.pixivSession.isConnected { poolKeys.append("pixiv_following") }
+            if !store.data.pixivSession.phpSessId.isEmpty { poolKeys.append("pixiv_following") }
+            if !store.data.pixivSession.fanboxSessId.isEmpty { poolKeys.append("fanbox_following") }
         }
 
         guard !poolKeys.isEmpty else {
@@ -1309,18 +1274,15 @@ final class FeedModel: ObservableObject {
                         resp = (try? await api.following(subreddits: subs, users: users, after: poolCursor)) ?? GoonedFeedResponse(posts: [], after: nil)
                     } else if poolKey == "reddit_personal" {
                         resp = (try? await RedditPersonalAPI.shared.followingFeed(after: poolCursor)) ?? GoonedFeedResponse(posts: [], after: nil)
-                    } else if poolKey == "ig_following" {
-                        resp = await InstagramAPI.following(after: poolCursor)
                     } else if poolKey == "x_following" {
                         resp = await XAPI.following(after: poolCursor)
                     } else if poolKey == "pixiv_following" {
                         resp = await PixivAPI.fetchSubChannel(.following, query: "", after: poolCursor)
+                    } else if poolKey == "fanbox_following" {
+                        resp = await PixivAPI.fetchSubChannel(.fanbox, query: "", after: poolCursor)
                     } else if poolKey.hasPrefix("x_user:") {
                         let handle = String(poolKey.dropFirst("x_user:".count))
                         resp = await XAPI.userMedia(handle, after: poolCursor)
-                    } else if poolKey.hasPrefix("ig_user:") {
-                        let handle = String(poolKey.dropFirst("ig_user:".count))
-                        resp = await InstagramAPI.userReels(handle, after: poolCursor)
                     } else if poolKey.hasPrefix("r34_tag:") {
                         let tag = String(poolKey.dropFirst("r34_tag:".count))
                         resp = await Rule34API.shared.fetchFeed(tag: tag, sort: sortRaw, after: poolCursor, credentials: r34Creds)
@@ -1364,14 +1326,12 @@ final class FeedModel: ObservableObject {
         let wantReddit = settings.includeReddit && health.isHealthy("reddit")
         let wantOF = settings.includeOnlyFans
         let wantX = settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou
-        let wantIG = settings.includeInstagram && store.data.igSession.isConnected && store.data.igSession.mixIntoForYou
         let wantRule34 = settings.includeRule34 && health.isHealthy("rule34video")
         let wantPixiv = store.data.pixivSession.isConnected && store.data.pixivSession.mixIntoForYou
         let wantLong = settings.includeLongVideos && health.isHealthy("eporner")
         let wantPersonalReddit = store.data.redditSession.isConnected && store.data.redditSession.mixIntoForYou
 
         let curX = self.xMixAfterCursor
-        let curIG = self.igMixAfterCursor
         let curOFCursor = self.ofMixAfterCursor
         let curR34Cursor = self.r34MixAfterCursor
         let curPixivCursor = self.pixivMixAfterCursor
@@ -1450,11 +1410,6 @@ final class FeedModel: ObservableObject {
                 await XAPI.forYou(after: curX)
             }
             : nil
-        async let igTask: GoonedFeedResponse? = wantIG
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                await InstagramAPI.reels(after: curIG)
-            }
-            : nil
         async let r34Task: GoonedFeedResponse? = wantRule34
             ? await withTimeoutOrNil(seconds: 2.8) {
                 await Rule34API.shared.fetchSubChannel(subChannel: .all, tag: nil, sort: sortRaw, after: curR34Cursor, credentials: r34Creds)
@@ -1479,12 +1434,11 @@ final class FeedModel: ObservableObject {
             }
             : nil
 
-        let (rResp, rTasteRes, ofResp, xResp, igResp, r34Resp, pixivResp, longResp, prResp) = await (
-            redditTask, redditTasteTask, ofTask, xTask, igTask, r34Task, pixivTask, longTask, personalRedditTask
+        let (rResp, rTasteRes, ofResp, xResp, r34Resp, pixivResp, longResp, prResp) = await (
+            redditTask, redditTasteTask, ofTask, xTask, r34Task, pixivTask, longTask, personalRedditTask
         )
 
         if let xa = xResp?.after { self.xMixAfterCursor = xa }
-        if let ia = igResp?.after { self.igMixAfterCursor = ia }
         if let ofa = ofResp?.after { self.ofMixAfterCursor = ofa }
         if let r34a = r34Resp?.after { self.r34MixAfterCursor = r34a }
         if let pxa = pixivResp?.after { self.pixivMixAfterCursor = pxa }
@@ -1508,7 +1462,6 @@ final class FeedModel: ObservableObject {
         let rPosts = prep((rTasteRes.posts + (rResp?.posts ?? [])))
         let ofPosts = prep(ofResp?.posts)
         let xPosts = prep(xResp?.posts)
-        let igPosts = prep(igResp?.posts)
         let r34Posts = prep(r34Resp?.posts)
         let pixivPosts = prep(pixivResp?.posts)
         let longPosts = prep(longResp?.posts)
@@ -1518,7 +1471,6 @@ final class FeedModel: ObservableObject {
         if !rPosts.isEmpty { rawActive.append(("reddit", max(0.20, rawWeights["reddit"] ?? 1.0), rPosts)) }
         if !ofPosts.isEmpty { rawActive.append(("onlyfans", max(0.20, rawWeights["onlyfans"] ?? 1.0), ofPosts)) }
         if !xPosts.isEmpty { rawActive.append(("x", max(0.20, rawWeights["x"] ?? 1.0), xPosts)) }
-        if !igPosts.isEmpty { rawActive.append(("instagram", max(0.15, rawWeights["instagram"] ?? 0.65), igPosts)) }
         if !r34Posts.isEmpty { rawActive.append(("rule34", max(0.20, rawWeights["rule34"] ?? 0.9), r34Posts)) }
         if !pixivPosts.isEmpty { rawActive.append(("pixiv", max(0.20, rawWeights["pixiv"] ?? 0.75), pixivPosts)) }
         if !longPosts.isEmpty { rawActive.append(("long", max(0.20, rawWeights["long"] ?? 0.9), longPosts)) }
@@ -1596,6 +1548,7 @@ final class FeedModel: ObservableObject {
         let r34Tag = Rule34API.parseTags(clean).joined(separator: " ")
         let pageNum = max(1, Int(cursor ?? "1") ?? 1)
         let xConnected = store.data.xSession.isConnected
+        let pixivConnected = store.data.pixivSession.isConnected
         let r34Creds = store.data.r34Credentials
         let categories = store.categories
         let sortVal = sort.rawValue
@@ -1613,6 +1566,11 @@ final class FeedModel: ObservableObject {
         async let xPostsTask: GoonedFeedResponse = xConnected
             ? await withSearchTimeout(seconds: 3.5, fallback: GoonedFeedResponse(posts: [], after: nil)) {
                 await XAPI.search(clean, sort: sortVal, after: pageNum > 1 ? "\(pageNum)" : nil)
+            }
+            : GoonedFeedResponse(posts: [], after: nil)
+        async let pixivPostsTask: GoonedFeedResponse = pixivConnected
+            ? await withSearchTimeout(seconds: 3.5, fallback: GoonedFeedResponse(posts: [], after: nil)) {
+                await PixivAPI.search(clean, after: "\(pageNum)")
             }
             : GoonedFeedResponse(posts: [], after: nil)
         async let redditSearchTask: [Gif] = withSearchTimeout(seconds: 3.5, fallback: [Gif]()) {
@@ -1640,8 +1598,8 @@ final class FeedModel: ObservableObject {
             return collected
         }
 
-        let (ofResp, r34Resp, longResp, xResp, redditPosts) = await (
-            ofPostsTask, r34PostsTask, longPostsTask, xPostsTask, redditSearchTask
+        let (ofResp, r34Resp, longResp, xResp, pixivResp, redditPosts) = await (
+            ofPostsTask, r34PostsTask, longPostsTask, xPostsTask, pixivPostsTask, redditSearchTask
         )
 
         var scoreCache: [String: Double] = [:]
@@ -1674,11 +1632,12 @@ final class FeedModel: ObservableObject {
         let r34Ranked = r34Resp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
         let ofRanked = ofResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
         let xRanked = xResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
+        let pixivRanked = pixivResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
         let longRanked = longResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
         let redditRanked = redditPosts.sorted { relevanceScore($0) > relevanceScore($1) }
 
         var combined: [Gif] = []
-        let buckets = [xRanked, ofRanked, r34Ranked, redditRanked, longRanked]
+        let buckets = [xRanked, ofRanked, r34Ranked, pixivRanked, redditRanked, longRanked]
         let maxLen = buckets.map(\.count).max() ?? 0
         for i in 0..<maxLen {
             for b in buckets where i < b.count {

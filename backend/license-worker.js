@@ -8,7 +8,93 @@
  *   wrangler secret put WEBHOOK_SECRET
  */
 
+import { PIXIV_UA, makeMemCache, workerFetch, handlePixivFeed, handleFanboxFeed } from "./pixiv-worker.js";
+
 const DAY_SEC = 86400;
+const PIXIV_MEM_CACHE = makeMemCache();
+
+async function handleWorkerMediaProxy(request, url, env) {
+  const target = String(url.searchParams.get("url") || "").trim();
+  if (!target) return json({ ok: false, error: "missing_url" }, 400);
+  let parsed;
+  try {
+    parsed = new URL(target);
+  } catch {
+    return json({ ok: false, error: "invalid_url" }, 400);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return json({ ok: false, error: "invalid_protocol" }, 400);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".local") ||
+    host.endsWith(".workers.dev") ||
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(host) ||
+    host.includes(":")
+  ) {
+    return json({ ok: false, error: "blocked_host" }, 400);
+  }
+
+  const hdrs = {
+    "User-Agent": PIXIV_UA,
+    Accept: "*/*",
+  };
+  if (host.includes("pximg.net") || host.includes("pixiv.net")) {
+    hdrs.Referer = "https://www.pixiv.net/";
+  } else if (host === "fanbox.cc" || host.endsWith(".fanbox.cc")) {
+    hdrs.Referer = "https://www.fanbox.cc/";
+    hdrs.Origin = "https://www.fanbox.cc";
+    const fsTok = String(url.searchParams.get("fs") || "").replace(/[^a-f0-9]/gi, "");
+    if (fsTok && env?.LICENSES) {
+      const sess = await env.LICENSES.get(`fbsess:${fsTok}`).catch(() => null);
+      if (sess) hdrs.Cookie = `FANBOXSESSID=${sess}`;
+    }
+  } else if (host.includes("rule34video")) {
+    hdrs.Referer = "https://rule34video.com/";
+  } else if (host.includes("rule34")) {
+    hdrs.Referer = "https://rule34.xxx/";
+  } else if (host.includes("yande.re")) {
+    hdrs.Referer = "https://yande.re/";
+  } else if (host.includes("hypnohub")) {
+    hdrs.Referer = "https://hypnohub.net/";
+  } else if (host.includes("realbooru")) {
+    hdrs.Referer = "https://realbooru.com/";
+  } else if (host.includes("gelbooru")) {
+    hdrs.Referer = "https://gelbooru.com/";
+  } else if (host.includes("redgifs")) {
+    hdrs.Referer = "https://www.redgifs.com/";
+  } else if (host.includes("twimg.com") || host.includes("x.com") || host.includes("twitter.com")) {
+    hdrs.Referer = "https://x.com/";
+  }
+
+  const rangeHdr = request.headers.get("Range");
+  if (rangeHdr) hdrs.Range = rangeHdr;
+
+  try {
+    const upstream = await fetch(parsed.toString(), {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: hdrs,
+      redirect: "follow",
+      signal: AbortSignal.timeout(20000),
+    });
+    const outHeaders = new Headers();
+    for (const hName of ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"]) {
+      const v = upstream.headers.get(hName);
+      if (v) outHeaders.set(hName, v);
+    }
+    if (upstream.status === 200 || upstream.status === 206) {
+      outHeaders.set("Cache-Control", "public, max-age=86400");
+    }
+    outHeaders.set("Access-Control-Allow-Origin", "*");
+    return new Response(request.method === "HEAD" ? null : upstream.body, {
+      status: upstream.status,
+      headers: outHeaders,
+    });
+  } catch (err) {
+    return json({ ok: false, error: `proxy_failed: ${String(err?.message || err).slice(0, 80)}` }, 502);
+  }
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -116,6 +202,14 @@ function canonicalizeLicenseKey(rawKey) {
     return `${alnum.slice(0, 2)}-${alnum.slice(2, 6)}-${alnum.slice(6, 10)}-${alnum.slice(10, 14)}`;
   }
   return cleaned.trim();
+}
+
+async function kvGet(env, key) {
+  return env.LICENSES.get(key);
+}
+
+async function kvPut(env, key, val, opts) {
+  return env.LICENSES.put(key, val, opts);
 }
 
 async function getLicense(env, rawKey) {
@@ -575,10 +669,9 @@ async function buildHomeMenu(env) {
       ],
       [
         { text: "📲 Latest APK & IPA", callback_data: "menu:builds" },
-        { text: "📤 Direct IG Drop", callback_data: "menu:directig" },
+        { text: "🆔 My ID", callback_data: "menu:myid" },
       ],
       [
-        { text: "🆔 My ID", callback_data: "menu:myid" },
         { text: "❓ All Commands", callback_data: "menu:help" },
       ],
     ],
@@ -999,14 +1092,6 @@ async function handleTelegramUpdate(env, update) {
         await answerCallbackQuery(env, cq.id);
         return new Response("ok");
       }
-      if (sub === "directig") {
-        await sendTelegram(env, chatId, "📤 <b>Direct IG Drop</b>\nReply to this message with an XVideos or direct MP4 URL:", {
-          force_reply: true,
-          input_field_placeholder: "https://...",
-        });
-        await answerCallbackQuery(env, cq.id);
-        return new Response("ok");
-      }
       if (sub === "builds") {
         await answerCallbackQuery(env, cq.id, "Uploading latest APK & IPA...");
         await sendLatestBuildsToTelegram(env, chatId);
@@ -1044,7 +1129,7 @@ async function handleTelegramUpdate(env, update) {
           "<code>/unbind KEY</code> · <code>/revoke KEY</code> · <code>/unrevoke KEY</code>",
           "<code>/note KEY text</code> · <code>/config</code> · <code>/errors</code> · <code>/alerts</code>",
           "<code>/announce text</code> · <code>/clearannounce</code> · <code>/maintenance text|off</code> · <code>/minversion 1.2|off</code>",
-          "<code>/watchitlist</code> · <code>/watchit</code> · <code>/directig URL</code>",
+          "<code>/watchitlist</code> · <code>/watchit</code>",
         ].join("\n");
         await editTelegramMessage(env, chatId, msgId, helpText, {
           inline_keyboard: [
@@ -1331,23 +1416,6 @@ async function handleTelegramUpdate(env, update) {
       return new Response("ok");
     }
 
-    if (parts[0] === "igdrop" && chatId) {
-      await answerCallbackQuery(env, cq.id, "Creating IG drop...");
-      const saved = await env.LICENSES.get(`admin:last_mp4:${senderId}`);
-      const mp4Info = safeJsonParse(saved, null);
-      if (!mp4Info?.mp4Url) {
-        await sendTelegram(env, chatId, "No recent MP4 found. Send an XVideos link first.");
-        return new Response("ok");
-      }
-      const dropId = randomId(10);
-      await env.LICENSES.put(`igdrop:${dropId}`, JSON.stringify({ mp4Url: mp4Info.mp4Url, title: mp4Info.title || "Video", createdAt: nowSec() }), { expirationTtl: DAY_SEC });
-      const openUrl = `${getPublicBaseUrl(env)}/ig/${dropId}`;
-      await sendTelegram(env, chatId, `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\n${openUrl}`, {
-        inline_keyboard: [[{ text: "📤 Open in FapFeed", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
-      });
-      return new Response("ok");
-    }
-
     await answerCallbackQuery(env, cq.id);
     return new Response("ok");
     } catch (err) {
@@ -1441,25 +1509,6 @@ async function handleTelegramUpdate(env, update) {
       await saveRemoteConfig(env, cfg);
       const c = await buildConfigMenu(env);
       await sendTelegram(env, chatId, c.text, c.keyboard);
-      return new Response("ok");
-    }
-    if (replyPrompt.includes("Direct IG Drop")) {
-      let mp4Info = null;
-      if (text.toLowerCase().includes("xvideos.com")) {
-        mp4Info = await extractXVideosMP4(text);
-      } else if (/^https?:\/\//i.test(text)) {
-        mp4Info = { mp4Url: text, title: "Direct Video", pageUrl: text };
-      }
-      if (!mp4Info?.mp4Url) {
-        await sendTelegram(env, chatId, "Could not extract an MP4 from that link.");
-        return new Response("ok");
-      }
-      const dropId = randomId(10);
-      await env.LICENSES.put(`igdrop:${dropId}`, JSON.stringify({ mp4Url: mp4Info.mp4Url, title: mp4Info.title || "Video", createdAt: nowSec() }), { expirationTtl: DAY_SEC });
-      const openUrl = `${getPublicBaseUrl(env)}/ig/${dropId}`;
-      await sendTelegram(env, chatId, `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\n${openUrl}`, {
-        inline_keyboard: [[{ text: "📤 Open in FapFeed", url: openUrl }], [{ text: "🏠 Menu", callback_data: "menu:home" }]],
-      });
       return new Response("ok");
     }
     const customGenMatch = replyPrompt.match(/Custom (ADMIN|STANDARD) Key \((\d+) dev\)/i);
@@ -1962,43 +2011,6 @@ async function handleTelegramUpdate(env, update) {
     return new Response("ok");
   }
 
-  if (cmd === "/directig") {
-    let mp4Info = null;
-    if (parts[1] && /^https?:\/\//i.test(parts[1])) {
-      if (parts[1].toLowerCase().includes("xvideos.com")) {
-        mp4Info = await extractXVideosMP4(parts[1]);
-      } else {
-        mp4Info = { mp4Url: parts[1], title: "Direct Video", pageUrl: parts[1] };
-      }
-    } else {
-      const saved = await env.LICENSES.get(`admin:last_mp4:${senderId}`);
-      if (saved) mp4Info = JSON.parse(saved);
-    }
-
-    if (!mp4Info || !mp4Info.mp4Url) {
-      await sendTelegram(
-        env,
-        chatId,
-        "No recent MP4 found. Send an XVideos link first, or run <code>/directig https://...</code>"
-      );
-      return new Response("ok");
-    }
-
-    const dropId = randomId(10);
-    await env.LICENSES.put(
-      `igdrop:${dropId}`,
-      JSON.stringify({ mp4Url: mp4Info.mp4Url, title: mp4Info.title || "Video", createdAt: nowSec() }),
-      { expirationTtl: DAY_SEC }
-    );
-    const openUrl = `${getPublicBaseUrl(env)}/ig/${dropId}`;
-    await sendTelegram(
-      env,
-      chatId,
-      `<b>Send MP4 to Instagram DM / Group</b>\n<code>${escapeHtmlTg(mp4Info.title || "Video")}</code>\n\nTap below to list your IG DMs &amp; Group Chats in FapFeed:\n${openUrl}`
-    );
-    return new Response("ok");
-  }
-
   // Auto-extract MP4 when Admin pastes an XVideos URL
   const xvMatch = text.match(/https?:\/\/(?:www\.)?xvideos\.com\/[^\s]+/i);
   if (xvMatch) {
@@ -2015,7 +2027,7 @@ async function handleTelegramUpdate(env, update) {
       env,
       chatId,
       `<b>XVideos MP4 Ready</b>\n<code>${escapeHtmlTg(info.title)}</code>\n\nMP4 Link:\n${proxyMp4}`,
-      { inline_keyboard: [[{ text: "📤 Send to Instagram DM / Group", callback_data: "igdrop:last" }], [{ text: "🏠 Menu", callback_data: "menu:home" }]] }
+      { inline_keyboard: [[{ text: "🏠 Menu", callback_data: "menu:home" }]] }
     );
     return new Response("ok");
   }
@@ -3839,7 +3851,7 @@ export default {
       });
     }
 
-    // 9. XVideos MP4 Proxy + DirectIG Drop Redirector
+    // 9. XVideos MP4 Proxy
     if ((request.method === "GET" || request.method === "HEAD") && path.startsWith("/xv/")) {
       const id = (path.slice(4).split("/")[0] || "").replace(/[^a-z0-9]/gi, "");
       const raw = id ? await env.LICENSES.get(`xv:${id}`) : null;
@@ -3871,147 +3883,6 @@ export default {
       });
     }
 
-    if (request.method === "GET" && path.startsWith("/v1/igdrop/")) {
-      const id = path.slice("/v1/igdrop/".length).replace(/[^a-z0-9]/gi, "");
-      const raw = id ? await env.LICENSES.get(`igdrop:${id}`) : null;
-      if (!raw) return json({ error: "Not found or expired" }, 404);
-      return json(JSON.parse(raw));
-    }
-
-    if (request.method === "GET" && path.startsWith("/ig/")) {
-      const id = path.slice(4).replace(/[^a-z0-9]/gi, "");
-      const deepLink = `tinytiny://directig/${id}`;
-      return new Response(
-        `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Open FapFeed</title><meta http-equiv="refresh" content="0;url=${deepLink}"><style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#070306;color:#fff;font-family:-apple-system,sans-serif;text-align:center;padding:24px;}a{display:inline-block;margin-top:16px;padding:14px 24px;border-radius:999px;background:#f73677;color:#fff;font-weight:700;text-decoration:none;}</style></head><body><div><h2>Send MP4 to Instagram</h2><p>Opening FapFeed IG DM/Group Picker...</p><a href="${deepLink}">Open in FapFeed</a></div><script>location.href="${deepLink}";</script></body></html>`,
-        { headers: { "Content-Type": "text/html; charset=utf-8" } }
-      );
-    }
-
-    if (request.method === "GET" && path.startsWith("/g/")) {
-      const id = path.slice(3).replace(/[^a-zA-Z0-9_-]/g, "");
-      if (!id || !env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return new Response("Expired or not found", { status: 404 });
-      const up = await vpsFetch(env, `/vps/gallery/${encodeURIComponent(id)}`);
-      if (!up.ok) return new Response("Gallery expired or not found", { status: 404 });
-      const data = await up.json().catch(() => null);
-      const gal = data?.gallery;
-      if (!gal) return new Response("Not found", { status: 404 });
-      const esc = (s) => String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-      const cards = (gal.items || []).map((it) => {
-        const media = it.mediaType === "video"
-          ? `<video controls playsinline preload="metadata" poster="${esc(it.thumbUrl)}" src="${esc(it.url)}" style="width:100%;max-height:75vh;border-radius:14px;background:#000"></video>`
-          : `<img src="${esc(it.url)}" loading="lazy" style="width:100%;border-radius:14px;display:block">`;
-        return `<div style="background:#111;border:1px solid rgba(255,255,255,0.08);border-radius:18px;padding:12px;margin-bottom:16px">${media}<div style="margin-top:8px;font-size:12px;color:#a1a1a6">${esc(it.source?.toUpperCase())} · ${esc(it.title)}</div></div>`;
-      }).join("");
-      return new Response(
-        `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Private Drop</title></head><body style="margin:0;background:#000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:16px;max-width:560px;margin-inline:auto"><h2 style="font-size:18px;margin:4px 0 14px">${esc((gal.tags || []).map((t) => "#" + t).join(" "))}</h2>${cards}</body></html>`,
-        { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" } }
-      );
-    }
-
-    if (path === "/v1/admin/ig-bot" || path === "/v1/admin/ig-bot/test") {
-      const dashAdmin = await requireAdminDashboardKey(request, env);
-      const licHeader = request.headers.get("X-License-Key") || "";
-      const licRec = licHeader ? await getLicense(env, licHeader) : null;
-      const isAuth = Boolean(dashAdmin) || isAdminApiAuthorized(request, env) || Boolean(licRec && licRec.isAdmin && !licRec.revoked);
-      if (!isAuth) return json({ ok: false, error: "unauthorized" }, 403);
-
-      const loadStored = async () => {
-        const raw = await kvGet(env, "config:ig_bot");
-        try { return raw ? JSON.parse(raw) : {}; } catch { return {}; }
-      };
-      const mask = (s) => (s && s.length > 4 ? `••••${s.slice(-4)}` : (s ? "••••" : ""));
-
-      if (request.method === "GET" && path === "/v1/admin/ig-bot") {
-        const cfg = await loadStored();
-        let vpsStatus = { running: false, enabled: Boolean(cfg.enabled) };
-        if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
-          const sr = await vpsFetch(env, "/vps/ig-bot/status").catch(() => null);
-          if (sr && sr.ok) {
-            const sj = await sr.json().catch(() => null);
-            if (sj?.status) vpsStatus = sj.status;
-          }
-        }
-        return json({
-          ok: true,
-          config: {
-            enabled: Boolean(cfg.enabled),
-            deliveryMode: cfg.deliveryMode === "link" ? "link" : "direct",
-            commandPrefix: cfg.commandPrefix || "!goon",
-            resultsPerCommand: Number(cfg.resultsPerCommand || 5),
-            cooldownSec: Number(cfg.cooldownSec || 30),
-            pollIntervalSec: Number(cfg.pollIntervalSec || 12),
-            sources: { x: cfg.sources?.x !== false, rule34: cfg.sources?.rule34 !== false },
-            ig: { username: cfg.ig?.username || "", hasPassword: Boolean(cfg.ig?.password), passwordMasked: mask(cfg.ig?.password) },
-            x: { hasAuth: Boolean(cfg.x?.authToken && cfg.x?.ct0), authMasked: mask(cfg.x?.authToken), ct0Masked: mask(cfg.x?.ct0) },
-            rule34: { userId: cfg.rule34?.userId || "", hasApiKey: Boolean(cfg.rule34?.apiKey), apiKeyMasked: mask(cfg.rule34?.apiKey) },
-          },
-          status: vpsStatus,
-        });
-      }
-
-      if (request.method === "POST" && path === "/v1/admin/ig-bot") {
-        const body = await request.json().catch(() => ({}));
-        const cur = await loadStored();
-        const next = {
-          enabled: body.enabled !== undefined ? Boolean(body.enabled) : Boolean(cur.enabled),
-          deliveryMode: body.deliveryMode === "link" ? "link" : (body.deliveryMode === "direct" ? "direct" : (cur.deliveryMode || "direct")),
-          commandPrefix: String(body.commandPrefix || cur.commandPrefix || "!goon").trim() || "!goon",
-          resultsPerCommand: Math.min(Math.max(Number(body.resultsPerCommand ?? cur.resultsPerCommand ?? 5) || 5, 1), 8),
-          cooldownSec: Math.min(Math.max(Number(body.cooldownSec ?? cur.cooldownSec ?? 30) || 30, 5), 300),
-          pollIntervalSec: Math.min(Math.max(Number(body.pollIntervalSec ?? cur.pollIntervalSec ?? 12) || 12, 6), 60),
-          sources: {
-            x: body.sources?.x !== undefined ? Boolean(body.sources.x) : (cur.sources?.x !== false),
-            rule34: body.sources?.rule34 !== undefined ? Boolean(body.sources.rule34) : (cur.sources?.rule34 !== false),
-          },
-          ig: {
-            username: body.ig?.username !== undefined ? String(body.ig.username).replace(/^@/, "").trim() : (cur.ig?.username || ""),
-            password: (body.ig?.password && String(body.ig.password).trim()) ? String(body.ig.password).trim() : (cur.ig?.password || ""),
-          },
-          x: {
-            authToken: (body.x?.authToken && String(body.x.authToken).trim()) ? String(body.x.authToken).trim() : (cur.x?.authToken || ""),
-            ct0: (body.x?.ct0 && String(body.x.ct0).trim()) ? String(body.x.ct0).trim() : (cur.x?.ct0 || ""),
-          },
-          rule34: {
-            userId: body.rule34?.userId !== undefined ? String(body.rule34.userId).trim() : (cur.rule34?.userId || ""),
-            apiKey: (body.rule34?.apiKey && String(body.rule34.apiKey).trim()) ? String(body.rule34.apiKey).trim() : (cur.rule34?.apiKey || ""),
-          },
-          updatedAt: Math.floor(Date.now() / 1000),
-        };
-        await kvPut(env, "config:ig_bot", JSON.stringify(next));
-        let vpsStatus = null;
-        if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
-          const sr = await vpsFetch(env, "/vps/ig-bot/config", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(next),
-          }).catch(() => null);
-          if (sr && sr.ok) {
-            const sj = await sr.json().catch(() => null);
-            vpsStatus = sj?.status || null;
-          }
-        }
-        return json({ ok: true, status: vpsStatus });
-      }
-
-      if (request.method === "POST" && path === "/v1/admin/ig-bot/test") {
-        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-        const body = await request.json().catch(() => ({}));
-        const cur = await loadStored();
-        // Ensure VPS has latest creds before dry-run test
-        await vpsFetch(env, "/vps/ig-bot/config", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(cur),
-        }).catch(() => null);
-        const up = await vpsFetch(env, "/vps/ig-bot/test", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ command: body.command || "!goon #nsfw", count: Number(cur.resultsPerCommand || 5) }),
-        });
-        return new Response(up.body, { status: up.status, headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } });
-      }
-    }
-
     if (request.method === "POST" && path === "/v1/admin/deliver-builds") {
       if (!isAdminApiAuthorized(request, env)) {
         return json({ ok: false, error: "unauthorized" }, 403);
@@ -4026,32 +3897,13 @@ export default {
       return json({ ok: Boolean(res.apk?.ok && res.ipa?.ok), ...res });
     }
 
-    // VPS Media & Cached Scraper Proxy Routes (HTTPS edge -> private VPS)
+    // Worker-native media proxy & fast fail for offline VPS transcode
     if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/webm2mp4") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const target = url.searchParams.get("url") || "";
-      if (!target) return json({ ok: false, error: "missing_url" }, 400);
-      const fwdHeaders = {};
-      const rangeHeader = request.headers.get("Range");
-      if (rangeHeader) fwdHeaders["Range"] = rangeHeader;
-      const upstream = await vpsFetch(env, `/vps/transcode/webm?url=${encodeURIComponent(target)}`, {
-        method: request.method,
-        headers: fwdHeaders,
-      });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+      return json({ ok: false, error: "transcode_unavailable" }, 501);
     }
 
-    if (request.method === "GET" && path === "/v1/media/thumb") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const target = url.searchParams.get("url") || "";
-      const w = url.searchParams.get("w") || "420";
-      if (!target) return json({ ok: false, error: "missing_url" }, 400);
-      const upstream = await vpsFetch(env, `/vps/thumb?url=${encodeURIComponent(target)}&w=${encodeURIComponent(w)}`);
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/thumb") {
+      return handleWorkerMediaProxy(request, url, env);
     }
 
     if (request.method === "GET" && path === "/v1/media/remux-hls") {
@@ -4097,9 +3949,9 @@ export default {
       const cfg = await getRemoteConfig(env);
       return json({
         ok: true,
-        latestVersion: "2.3.0",
+        latestVersion: "2.4.0",
         minVersion: cfg.minVersion || null,
-        releaseNotes: "Pixiv & FANBOX fixed, instant <1s feed loading, R34Video WARP resolver, Following platform filter bar, Rule34 Follow button, & Instagram !goon Auto-Responder Bot.",
+        releaseNotes: "v2.4.0: Rule34 scroll/pagination fixes, Rule34Video playback fix, Pixiv & FANBOX work without VPS, Instagram removed.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,
@@ -4148,54 +4000,35 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
-    if (request.method === "POST" && path === "/v1/feed/ig") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const rawBody = await request.text();
-      const upstream = await vpsFetch(env, "/vps/ig/feed", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: rawBody,
-      });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
-    }
-
     if (request.method === "POST" && path === "/v1/feed/pixiv") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const rawBody = await request.text();
-      const upstream = await vpsFetch(env, "/vps/pixiv/feed", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: rawBody,
-      });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      const body = await request.json().catch(() => ({}));
+      const out = await handlePixivFeed(body, PIXIV_MEM_CACHE, workerFetch);
+      return json(out, out.ok ? 200 : (out.status || 502));
     }
 
     if (request.method === "GET" && path === "/v1/pixiv/ugoira") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const fwd = {};
-      if (request.headers.get("Range")) fwd["Range"] = request.headers.get("Range");
-      if (request.headers.get("X-Pixiv-Session")) fwd["X-Pixiv-Session"] = request.headers.get("X-Pixiv-Session");
-      const upstream = await vpsFetch(env, `/vps/pixiv/ugoira${url.search}`, { headers: fwd });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      const id = String(url.searchParams.get("id") || "").replace(/[^0-9]/g, "");
+      if (!id) return json({ ok: false, error: "missing_id" }, 400);
+      const phpSess = String(request.headers.get("X-Pixiv-Session") || url.searchParams.get("sess") || "").trim();
+      const hdrs = { "User-Agent": PIXIV_UA, Referer: "https://www.pixiv.net/", Accept: "application/json" };
+      if (phpSess) hdrs.Cookie = `PHPSESSID=${phpSess}`;
+      try {
+        const r = await workerFetch(`https://www.pixiv.net/ajax/illust/${id}?lang=en`, { headers: hdrs });
+        if (r.ok) {
+          const j = await r.json().catch(() => null);
+          const imgUrl = j?.body?.urls?.regular || j?.body?.urls?.original || j?.body?.urls?.small || "";
+          if (imgUrl) {
+            return Response.redirect(`${url.origin}/v1/media/proxy?url=${encodeURIComponent(imgUrl)}`, 302);
+          }
+        }
+      } catch {}
+      return json({ ok: false, error: "ugoira_not_found" }, 404);
     }
 
     if (request.method === "POST" && path === "/v1/feed/fanbox") {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const rawBody = await request.text();
-      const upstream = await vpsFetch(env, "/vps/fanbox/feed", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: rawBody,
-      });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      const body = await request.json().catch(() => ({}));
+      const out = await handleFanboxFeed(body, PIXIV_MEM_CACHE, workerFetch, env);
+      return json(out, out.ok ? 200 : (out.status || 502));
     }
 
     if (request.method === "GET" && path === "/v1/media/reddit-mux") {
@@ -4342,16 +4175,8 @@ export default {
       }
     }
 
-    if (request.method === "GET" && (path === "/v1/media/faststart" || path === "/v1/media/proxy")) {
-      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const fwdHeaders = {};
-      const range = request.headers.get("Range");
-      if (range) fwdHeaders["Range"] = range;
-      const vpsPath = path === "/v1/media/faststart" ? "/vps/media/faststart" : "/vps/media/proxy";
-      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`, { headers: fwdHeaders });
-      const outHeaders = new Headers(upstream.headers);
-      outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    if ((request.method === "GET" || request.method === "HEAD") && (path === "/v1/media/faststart" || path === "/v1/media/proxy")) {
+      return handleWorkerMediaProxy(request, url, env);
     }
 
     if (request.method === "GET" && (path === "/v1/media/sprite" || path === "/v1/media/cover")) {
@@ -4393,6 +4218,245 @@ export default {
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    // Public Friend Hub (passcode-protected video search + Watchit link creator)
+    if (request.method === "GET" && (path === "/hub" || path === "/hub/")) {
+      return new Response(renderFriendHubHTML(), {
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    if (path.startsWith("/v1/hub/")) {
+      const expectedPass = String(env.HUB_PASSCODE || "mrfoishub").trim().toLowerCase();
+      const sentPass = String(request.headers.get("X-Hub-Pass") || url.searchParams.get("pass") || "").trim().toLowerCase();
+      const baseUrl = getPublicBaseUrl(env) || url.origin;
+
+      if (request.method === "POST" && path === "/v1/hub/auth") {
+        const body = await request.json().catch(() => ({}));
+        const p = String(body.passcode || sentPass || "").trim().toLowerCase();
+        if (!p || p !== expectedPass) return json({ ok: false, error: "Invalid passcode" }, 403);
+        return json({ ok: true });
+      }
+
+      if (!sentPass || sentPass !== expectedPass) {
+        return json({ ok: false, error: "Passcode required" }, 403);
+      }
+
+      if (request.method === "GET" && path === "/v1/hub/thumb") {
+        const target = String(url.searchParams.get("u") || "").trim();
+        if (!target.startsWith("https://") && !target.startsWith("http://")) {
+          return new Response("Bad url", { status: 400 });
+        }
+        let ref = "";
+        try {
+          const h = new URL(target).hostname.toLowerCase();
+          if (h.includes("phncdn") || h.includes("pornhub")) ref = "https://www.pornhub.com/";
+          else if (h.includes("xhcdn") || h.includes("xhamster")) ref = "https://xhamster.com/";
+          else if (h.includes("xvideos")) ref = "https://www.xvideos.com/";
+          else if (h.includes("xnxx")) ref = "https://www.xnxx.com/";
+          else if (h.includes("eporner")) ref = "https://www.eporner.com/";
+        } catch {}
+        try {
+          const hdrs = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+          };
+          if (ref) hdrs["Referer"] = ref;
+          const up = await fetch(target, { headers: hdrs, redirect: "follow" });
+          if (!up.ok) return new Response("Thumb error", { status: 502 });
+          return new Response(up.body, {
+            status: 200,
+            headers: {
+              "Content-Type": up.headers.get("content-type") || "image/jpeg",
+              "Cache-Control": "public, max-age=86400",
+            },
+          });
+        } catch {
+          return new Response("Thumb error", { status: 502 });
+        }
+      }
+
+      if (request.method === "POST" && path === "/v1/hub/search") {
+        const body = await request.json().catch(() => ({}));
+        const q = String(body.q || "").trim().slice(0, 100);
+        const source = String(body.source || "all").toLowerCase().trim();
+        const page = Math.min(Math.max(Number(body.page) || 1, 1), 10);
+        if (!q) return json({ ok: true, items: [], page });
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "VPS not configured" }, 503);
+        const vr = await vpsFetch(env, "/vps/watchit/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ q, source, page }),
+        });
+        const data = await vr.json().catch(() => ({ ok: false, error: "Search error" }));
+        return json(data, vr.ok ? 200 : 502);
+      }
+
+      if (request.method === "GET" && path === "/v1/hub/library") {
+        const raw = await env.LICENSES.get("hub:library:v1").catch(() => null);
+        const list = safeJsonParse(raw, []);
+        const now = nowSec();
+        const live = Array.isArray(list) ? list.filter((it) => it && it.id && (!it.expiresAt || Number(it.expiresAt) > now)) : [];
+        if (Array.isArray(list) && live.length !== list.length) {
+          await env.LICENSES.put("hub:library:v1", JSON.stringify(live)).catch(() => null);
+        }
+        return json({ ok: true, items: live });
+      }
+
+      if (request.method === "DELETE" && path.startsWith("/v1/hub/library/")) {
+        const delId = path.slice("/v1/hub/library/".length).replace(/[^a-z0-9_-]/gi, "");
+        const raw = await env.LICENSES.get("hub:library:v1").catch(() => null);
+        const list = safeJsonParse(raw, []);
+        const next = (Array.isArray(list) ? list : []).filter((it) => it && it.id !== delId);
+        await env.LICENSES.put("hub:library:v1", JSON.stringify(next)).catch(() => null);
+        return json({ ok: true, items: next });
+      }
+
+      if (request.method === "POST" && path === "/v1/hub/create") {
+        const body = await request.json().catch(() => ({}));
+        const targetUrl = String(body.url || "").trim();
+        const title = String(body.title || "").trim().slice(0, 90);
+        const thumb = String(body.thumb || "").trim().slice(0, 500);
+        const source = String(body.source || "").trim().slice(0, 40);
+        const rawQ = String(body.quality || "1080p").toLowerCase();
+        const quality = rawQ === "720p" ? "720p" : (rawQ === "best" ? "best" : "1080p");
+        const ttlSec = 3 * DAY_SEC;
+        if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) {
+          return json({ ok: false, error: "Valid http(s) URL required" }, 400);
+        }
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) {
+          return json({ ok: false, error: "VPS not configured" }, 503);
+        }
+        // Instant cache check: reuse existing Watchit link if already created for this URL + quality
+        const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${quality}:${targetUrl}`));
+        const urlHash = Array.from(new Uint8Array(hashBuf)).slice(0, 10).map((b) => b.toString(16).padStart(2, "0")).join("");
+        const cachedId = await env.LICENSES.get(`watchit:urlhash:${urlHash}`).catch(() => null);
+        if (cachedId) {
+          const exists = await env.LICENSES.get(`watchit:${cachedId}`).catch(() => null);
+          if (exists) {
+            const meta = safeJsonParse(exists, {});
+            return json({
+              ok: true,
+              cached: true,
+              status: "done",
+              id: cachedId,
+              title: meta.title || title,
+              thumb,
+              source,
+              sourceUrl: targetUrl,
+              duration: Number(meta.duration || 0),
+              sizeBytes: Number(meta.size || 0),
+              width: Number(meta.width || 0),
+              height: Number(meta.height || 0),
+              createdAt: Number(meta.createdAt || nowSec()),
+              expiresAt: Number(meta.createdAt || nowSec()) + ttlSec,
+              watchUrl: `${baseUrl}/w/${cachedId}`,
+              streamUrl: `${baseUrl}/w/${cachedId}/video`,
+              downloadUrl: `${baseUrl}/w/${cachedId}/download`,
+            });
+          }
+        }
+        const id = randomId(10);
+        const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
+        const vr = await vpsFetch(env, "/vps/watchit/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, url: targetUrl, title, quality, ttlSec, seedrAuth, async: true }),
+        });
+        const vData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+        if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
+        await env.LICENSES.put(`watchit:job:${id}`, JSON.stringify({ id, ttlSec, urlHash, thumb, source, sourceUrl: targetUrl }), { expirationTtl: 3600 });
+        return json({ ok: true, async: true, jobId: id });
+      }
+
+      if (request.method === "GET" && path.startsWith("/v1/hub/job/")) {
+        const jobId = path.slice("/v1/hub/job/".length).replace(/[^a-z0-9_-]/gi, "");
+        if (!jobId) return json({ ok: false, error: "Missing jobId" }, 400);
+        if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "VPS not configured" }, 503);
+        const vr = await vpsFetch(env, `/vps/watchit/job/${encodeURIComponent(jobId)}`);
+        const jData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+        if (!vr.ok || !jData.ok) return json({ ok: false, error: jData.error || `VPS HTTP ${vr.status}` }, 502);
+
+        if (jData.status === "done" && jData.result) {
+          const r = jData.result;
+          const id = r.id || jobId;
+          const jobMetaRaw = await env.LICENSES.get(`watchit:job:${id}`);
+          const jobMeta = safeJsonParse(jobMetaRaw, {});
+          const ttlSec = Math.min(Math.max(Number(jobMeta?.ttlSec) || 3 * DAY_SEC, 3600), 14 * DAY_SEC);
+          const createdAt = nowSec();
+          const expiresAt = createdAt + ttlSec;
+          const existingRaw = await env.LICENSES.get(`watchit:${id}`);
+          if (!existingRaw) {
+            const isSeedr = (r.storage === "seedr" || r.storage === "seedr_enc") && Boolean(r.davPath);
+            const vpsMeta = {
+              mode: isSeedr ? "seedr_enc" : "vps_enc",
+              ...(isSeedr ? { davPath: r.davPath } : {}),
+              ...(r.encKey ? { encKey: r.encKey, encIv: r.encIv } : {}),
+              title: r.title || `Video ${id}`,
+              filename: r.filename || `${id}.mp4`,
+              size: Number(r.sizeBytes || 0),
+              width: Number(r.width || 0),
+              height: Number(r.height || 0),
+              duration: Number(r.duration || 0),
+              contentType: "video/mp4",
+              createdAt,
+            };
+            await env.LICENSES.put(`watchit:${id}`, JSON.stringify(vpsMeta), { expirationTtl: ttlSec });
+            if (jobMeta?.urlHash) {
+              await env.LICENSES.put(`watchit:urlhash:${jobMeta.urlHash}`, id, { expirationTtl: ttlSec }).catch(() => null);
+            }
+            // Append to shared Hub Watch library so it stays in the Watch section across refreshes
+            try {
+              const libRaw = await env.LICENSES.get("hub:library:v1");
+              const lib = safeJsonParse(libRaw, []);
+              const entry = {
+                id,
+                title: r.title || `Video ${id}`,
+                thumb: jobMeta?.thumb || "",
+                source: jobMeta?.source || "Watchit",
+                sourceUrl: jobMeta?.sourceUrl || "",
+                duration: Number(r.duration || 0),
+                sizeBytes: Number(r.sizeBytes || 0),
+                width: Number(r.width || 0),
+                height: Number(r.height || 0),
+                createdAt,
+                expiresAt,
+                watchUrl: `${baseUrl}/w/${id}`,
+                streamUrl: `${baseUrl}/w/${id}/video`,
+                downloadUrl: `${baseUrl}/w/${id}/download`,
+              };
+              const nextLib = [entry, ...(Array.isArray(lib) ? lib.filter((x) => x && x.id !== id && (!x.expiresAt || x.expiresAt > createdAt)) : [])].slice(0, 60);
+              await env.LICENSES.put("hub:library:v1", JSON.stringify(nextLib));
+            } catch {}
+            await env.LICENSES.delete(`watchit:job:${id}`).catch(() => null);
+          }
+          return json({
+            ok: true,
+            status: "done",
+            stage: "Ready",
+            id,
+            title: r.title,
+            thumb: jobMeta?.thumb || "",
+            source: jobMeta?.source || "Watchit",
+            sourceUrl: jobMeta?.sourceUrl || "",
+            duration: Number(r.duration || 0),
+            sizeBytes: Number(r.sizeBytes || 0),
+            width: Number(r.width || 0),
+            height: Number(r.height || 0),
+            createdAt,
+            expiresAt,
+            watchUrl: `${baseUrl}/w/${id}`,
+            streamUrl: `${baseUrl}/w/${id}/video`,
+            downloadUrl: `${baseUrl}/w/${id}/download`,
+          });
+        }
+        return json({ ok: true, status: jData.status, stage: jData.stage || "Working...", error: jData.error || null });
+      }
+      return json({ ok: false, error: "Not found" }, 404);
     }
 
     // Private Web Admin Dashboard (authenticated via Admin License Key)
@@ -5532,10 +5596,27 @@ function renderWatchitHTML(id, meta) {
 }
 
 async function vpsFetch(env, vpsPath, init = {}) {
-  const origin = String(env.VPS_ORIGIN || "").replace(/\/+$/, "");
+  const origin = String(env?.VPS_ORIGIN || "").replace(/\/+$/, "");
+  if (!origin || !env?.VPS_SHARED_SECRET) {
+    return new Response(JSON.stringify({ ok: false, error: "vps_offline" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
   const headers = new Headers(init.headers || {});
   headers.set("X-VPS-Secret", String(env.VPS_SHARED_SECRET || ""));
-  return fetch(`${origin}${vpsPath}`, { ...init, headers });
+  try {
+    return await fetch(`${origin}${vpsPath}`, {
+      ...init,
+      headers,
+      signal: init.signal || AbortSignal.timeout(6000),
+    });
+  } catch {
+    return new Response(JSON.stringify({ ok: false, error: "vps_offline" }), {
+      status: 503,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
 }
 
 async function requireAdminDashboardKey(request, env) {
@@ -6257,7 +6338,6 @@ function renderAdminDashboardHTML() {
         <a href="#licenses">Licenses</a>
         <a href="#watchit">Watchit</a>
         <a href="#seedr">Seedr</a>
-      <a href="#ig-bot">IG Bot</a>
         <a href="#diagnostics">Diagnostics</a>
       </nav>
 
@@ -6430,58 +6510,6 @@ function renderAdminDashboardHTML() {
             <button type="button" class="btn btn-ghost" id="seedrResetBtn" title="Revert to Worker default environment secret">Reset Default</button>
           </div>
           <div id="seedrOut" class="hidden"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Instagram !goon Auto-Responder Bot Section -->
-    <section id="ig-bot" class="band">
-      <div class="container reveal">
-        <div class="section-head">
-          <div>
-            <h2 class="section-title">Instagram !goon Bot</h2>
-            <p class="section-desc">24/7 burner-account DM auto-responder. Users DM <code>!goon #tag</code> and the bot sends 5 videos or images directly from X &amp; Rule34.</p>
-          </div>
-          <div class="row-actions">
-            <label class="btn btn-ghost btn-sm" style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">
-              <input type="checkbox" id="igBotEnabled" style="accent-color:#ff2d55;width:16px;height:16px">
-              <span id="igBotToggleLabel">Bot Off</span>
-            </label>
-            <button type="button" class="btn btn-ghost btn-sm" id="igBotRefreshBtn">Refresh</button>
-          </div>
-        </div>
-
-        <div class="telemetry-strip" id="igBotStats" style="margin-bottom:24px">
-          <div class="metric"><div class="metric-label">Status</div><div class="metric-value" id="igBotStateVal">Stopped</div><div class="metric-sub" id="igBotAcctSub">No burner account linked</div></div>
-          <div class="metric"><div class="metric-label">Commands Served</div><div class="metric-value" id="igBotCmdVal">0</div><div class="metric-sub" id="igBotLastCmd">Waiting for !goon #tag</div></div>
-          <div class="metric"><div class="metric-label">Delivery</div><div class="metric-value" id="igBotModeVal">Direct Media</div><div class="metric-sub">5 permanent videos/images</div></div>
-        </div>
-
-        <div class="composer">
-          <div class="composer-label">Burner Instagram Login &amp; Source Credentials</div>
-          <div class="composer-row" style="margin-bottom:10px">
-            <input id="igBotUser" class="field" autocomplete="off" placeholder="Burner IG username" style="flex:1;min-width:170px">
-            <input id="igBotPass" class="field" type="password" autocomplete="new-password" placeholder="Burner IG password (leave blank to keep)" style="flex:1;min-width:200px">
-            <select id="igBotDelivery" class="field" style="min-width:170px">
-              <option value="direct">Direct Media (5 Videos/Images)</option>
-              <option value="link">Private Gallery Link (/g/...)</option>
-            </select>
-            <input id="igBotCount" class="field" type="number" min="1" max="8" value="5" style="width:90px" title="Items per command">
-          </div>
-          <div class="composer-row" style="margin-bottom:10px">
-            <input id="igBotXAuth" class="field" type="password" autocomplete="new-password" placeholder="X auth_token (leave blank to keep)" style="flex:1;min-width:180px">
-            <input id="igBotXCt0" class="field" type="password" autocomplete="new-password" placeholder="X ct0 (leave blank to keep)" style="flex:1;min-width:180px">
-          </div>
-          <div class="composer-row" style="margin-bottom:10px">
-            <input id="igBotR34Uid" class="field" autocomplete="off" placeholder="Rule34 User ID" style="flex:1;min-width:150px">
-            <input id="igBotR34Key" class="field" type="password" autocomplete="new-password" placeholder="Rule34 API Key (leave blank to keep)" style="flex:2;min-width:220px">
-            <button type="button" class="btn btn-primary" id="igBotSaveBtn">Save &amp; Sync Live</button>
-          </div>
-          <div class="composer-row">
-            <input id="igBotTestCmd" class="field" value="!goon #nsfw" placeholder="!goon #tag" style="flex:1;min-width:180px">
-            <button type="button" class="btn btn-ghost" id="igBotTestBtn">Test Dry Run</button>
-          </div>
-          <div id="igBotOut" class="hidden" style="margin-top:10px;font-size:13px;color:#a1a1a6"></div>
         </div>
       </div>
     </section>
@@ -7337,85 +7365,6 @@ if (noteEl) noteEl.addEventListener("keydown", (e) => { if (e.key === "Enter") {
 const spEl = document.getElementById("seedrPass");
 if (spEl) spEl.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveSeedrAccount(); } });
 
-async function loadIgBot() {
-  try {
-    const r = await api("/v1/admin/ig-bot");
-    if (!r || !r.ok) return;
-    const c = r.config || {};
-    const s = r.status || {};
-    const enEl = document.getElementById("igBotEnabled");
-    if (enEl) enEl.checked = Boolean(c.enabled);
-    const lbl = document.getElementById("igBotToggleLabel");
-    if (lbl) lbl.textContent = c.enabled ? "Bot On" : "Bot Off";
-    const stVal = document.getElementById("igBotStateVal");
-    if (stVal) stVal.textContent = s.running ? "Running" : (c.enabled ? "Starting..." : "Stopped");
-    const acctSub = document.getElementById("igBotAcctSub");
-    if (acctSub) acctSub.textContent = s.lastError ? ("Err: " + s.lastError) : (s.loggedInAs ? ("@" + s.loggedInAs) : (c.ig?.username ? ("@" + c.ig.username) : "No burner account linked"));
-    const cmdVal = document.getElementById("igBotCmdVal");
-    if (cmdVal) cmdVal.textContent = String(s.commandsServed || 0);
-    const lastCmd = document.getElementById("igBotLastCmd");
-    if (lastCmd) lastCmd.textContent = s.lastCommand || "Waiting for !goon #tag";
-    const modeVal = document.getElementById("igBotModeVal");
-    if (modeVal) modeVal.textContent = c.deliveryMode === "link" ? "Gallery Link" : "Direct Media";
-    const uEl = document.getElementById("igBotUser");
-    if (uEl && !uEl.value) uEl.value = c.ig?.username || "";
-    const delEl = document.getElementById("igBotDelivery");
-    if (delEl) delEl.value = c.deliveryMode === "link" ? "link" : "direct";
-    const cntEl = document.getElementById("igBotCount");
-    if (cntEl) cntEl.value = String(c.resultsPerCommand || 5);
-    const r34u = document.getElementById("igBotR34Uid");
-    if (r34u && !r34u.value) r34u.value = c.rule34?.userId || "";
-  } catch {}
-}
-
-async function saveIgBot() {
-  const out = document.getElementById("igBotOut");
-  if (out) { out.classList.remove("hidden"); out.textContent = "Saving & syncing live to VPS..."; }
-  const payload = {
-    enabled: Boolean(document.getElementById("igBotEnabled")?.checked),
-    deliveryMode: document.getElementById("igBotDelivery")?.value || "direct",
-    resultsPerCommand: Number(document.getElementById("igBotCount")?.value || 5),
-    ig: {
-      username: document.getElementById("igBotUser")?.value || "",
-      password: document.getElementById("igBotPass")?.value || "",
-    },
-    x: {
-      authToken: document.getElementById("igBotXAuth")?.value || "",
-      ct0: document.getElementById("igBotXCt0")?.value || "",
-    },
-    rule34: {
-      userId: document.getElementById("igBotR34Uid")?.value || "",
-      apiKey: document.getElementById("igBotR34Key")?.value || "",
-    },
-  };
-  try {
-    const r = await api("/v1/admin/ig-bot", { method: "POST", body: JSON.stringify(payload) });
-    if (out) out.textContent = r?.ok ? "Saved & synced live to VPS!" : ("Save failed: " + (r?.error || "unknown"));
-    ["igBotPass", "igBotXAuth", "igBotXCt0", "igBotR34Key"].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ""; });
-    await loadIgBot();
-  } catch (e) {
-    if (out) out.textContent = "Error: " + String(e);
-  }
-}
-
-async function testIgBot() {
-  const out = document.getElementById("igBotOut");
-  const cmd = document.getElementById("igBotTestCmd")?.value || "!goon #nsfw";
-  if (out) { out.classList.remove("hidden"); out.textContent = "Testing " + cmd + "..."; }
-  try {
-    const r = await api("/v1/admin/ig-bot/test", { method: "POST", body: JSON.stringify({ command: cmd }) });
-    if (out) out.textContent = r?.ok ? ("Matched " + (r.count || 0) + " items (" + (r.tags || []).join(", ") + ")" + (r.galleryUrl ? (" · Preview: " + r.galleryUrl) : "")) : ("Test failed: " + (r?.error || "error"));
-  } catch (e) {
-    if (out) out.textContent = "Test error: " + String(e);
-  }
-}
-
-document.getElementById("igBotEnabled")?.addEventListener("change", saveIgBot);
-document.getElementById("igBotSaveBtn")?.addEventListener("click", saveIgBot);
-document.getElementById("igBotRefreshBtn")?.addEventListener("click", loadIgBot);
-document.getElementById("igBotTestBtn")?.addEventListener("click", testIgBot);
-if (adminKey()) { setTimeout(loadIgBot, 600); }
-
 // Track active nav section on scroll
 window.addEventListener("scroll", () => {
   const sections = ["overview", "licenses", "watchit", "seedr", "diagnostics"];
@@ -7431,6 +7380,1174 @@ window.addEventListener("scroll", () => {
 
 if (adminKey()) {
   loadOverview(false).then(() => { loadSeedr(false); loadSourcesAndConfig(); }).catch(() => logout());
+}
+</script>
+</body>
+</html>`;
+}
+
+function renderFriendHubHTML() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Watchit</title>
+<style>
+  :root {
+    --bg-0: #000000;
+    --bg-1: #0A0A0A;
+    --bg-2: #111111;
+    --bg-3: #18181B;
+    --bg-hover: #1D1D21;
+    --text-1: #F5F5F7;
+    --text-2: #A1A1A6;
+    --text-3: #6E6E73;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --hairline-strong: rgba(255, 255, 255, 0.14);
+    --ok: #30D158;
+    --danger: #FF453A;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 18px;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html {
+    background: var(--bg-0);
+    color: var(--text-1);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  body { margin: 0; background: var(--bg-0); min-height: 100vh; overflow-x: hidden; }
+  a { color: inherit; text-decoration: none; }
+  button, input, select { font-family: inherit; }
+  .hidden { display: none !important; }
+
+  .ambient-light {
+    position: fixed;
+    inset: 0 0 auto 0;
+    height: 440px;
+    pointer-events: none;
+    background: radial-gradient(65% 55% at 50% 0%, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.012) 48%, transparent 100%);
+    z-index: 0;
+  }
+
+  /* Passcode Gate */
+  .gate-wrap { position: relative; z-index: 1; min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+  .gate-card { width: 100%; max-width: 360px; background: var(--bg-1); border: 1px solid var(--hairline); border-radius: var(--radius-lg); padding: 32px 28px; }
+  .gate-mark { width: 36px; height: 36px; border-radius: 10px; background: var(--text-1); color: var(--bg-0); display: grid; place-items: center; margin-bottom: 18px; }
+  .gate-card h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; letter-spacing: -0.025em; }
+  .gate-card p { margin: 0 0 22px; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+
+  /* Slim Translucent Apple Nav */
+  .nav {
+    position: sticky; top: 0; z-index: 40; height: 54px;
+    background: rgba(0, 0, 0, 0.78);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .nav-inner {
+    max-width: 1180px; margin: 0 auto; height: 100%; padding: 0 20px;
+    display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  }
+  .brand { display: inline-flex; align-items: center; gap: 10px; font-weight: 600; font-size: 15px; letter-spacing: -0.02em; color: var(--text-1); white-space: nowrap; }
+  .brand-mark { width: 22px; height: 22px; border-radius: 6px; background: var(--text-1); color: var(--bg-0); display: grid; place-items: center; }
+  .nav-center { display: flex; align-items: center; }
+  .nav-actions { display: flex; align-items: center; gap: 8px; }
+  .count-pill {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; margin-left: 6px;
+    border-radius: 999px; background: rgba(255,255,255,0.12); color: var(--text-1);
+    font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+
+  /* Main */
+  .main { position: relative; z-index: 1; max-width: 1180px; margin: 0 auto; padding: 24px 20px 96px; }
+
+  /* Inputs & Buttons */
+  .input {
+    background: var(--bg-2); color: var(--text-1); border: 1px solid var(--hairline);
+    border-radius: var(--radius-md); padding: 11px 14px; font-size: 14px; outline: none;
+    transition: border-color 0.2s var(--ease), background 0.2s var(--ease);
+  }
+  .input::placeholder { color: var(--text-3); }
+  .input:focus { border-color: var(--hairline-strong); background: var(--bg-3); }
+  .select-sm {
+    background: var(--bg-2); color: var(--text-1); border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm); padding: 6px 10px; font-size: 12px; font-weight: 500; outline: none; cursor: pointer;
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border-radius: var(--radius-md); padding: 11px 18px; font-size: 13px; font-weight: 600;
+    letter-spacing: -0.01em; border: 1px solid transparent; cursor: pointer; white-space: nowrap;
+    transition: background 0.18s var(--ease), border-color 0.18s var(--ease), opacity 0.18s var(--ease), transform 0.12s var(--ease);
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary { background: var(--text-1); color: var(--bg-0); }
+  .btn-primary:hover:not(:disabled) { background: #FFFFFF; }
+  .btn-ghost { background: rgba(255,255,255,0.04); border-color: var(--hairline); color: var(--text-1); }
+  .btn-ghost:hover:not(:disabled) { background: rgba(255,255,255,0.08); border-color: var(--hairline-strong); }
+  .btn-sm { padding: 7px 12px; font-size: 12px; border-radius: var(--radius-sm); }
+  .btn-ok { background: rgba(48,209,88,0.14); border-color: rgba(48,209,88,0.32); color: var(--ok); }
+  .btn-ok:hover { background: rgba(48,209,88,0.22); }
+  .btn-danger { background: rgba(255,69,58,0.1); border-color: rgba(255,69,58,0.25); color: var(--danger); }
+  .btn-danger:hover { background: rgba(255,69,58,0.18); }
+
+  /* Segmented Control */
+  .segmented { display: inline-flex; background: var(--bg-2); border: 1px solid var(--hairline); border-radius: 10px; padding: 3px; gap: 2px; overflow-x: auto; max-width: 100%; }
+  .seg-btn {
+    background: transparent; border: none; color: var(--text-2); font-size: 12px; font-weight: 500;
+    padding: 6px 13px; border-radius: 7px; cursor: pointer; white-space: nowrap;
+    transition: all 0.18s var(--ease); display: inline-flex; align-items: center;
+  }
+  .seg-btn:hover { color: var(--text-1); }
+  .seg-btn.active { background: #242428; color: var(--text-1); box-shadow: 0 1px 2px rgba(0,0,0,0.45); }
+
+  /* Search Panel */
+  .search-panel { background: var(--bg-1); border: 1px solid var(--hairline); border-radius: var(--radius-lg); padding: 16px; margin-bottom: 18px; }
+  .search-row { display: flex; gap: 10px; align-items: center; }
+  .search-input-wrap { position: relative; flex: 1; }
+  .search-input-wrap svg { position: absolute; left: 14px; top: 50%; transform: translateY(-50%); color: var(--text-3); pointer-events: none; }
+  .search-input-wrap .input { width: 100%; padding-left: 40px; }
+  .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+  .chips { display: flex; gap: 7px; flex-wrap: wrap; margin-top: 12px; }
+  .chip {
+    background: rgba(255,255,255,0.03); border: 1px solid var(--hairline); color: var(--text-2);
+    font-size: 12px; font-weight: 500; padding: 5px 11px; border-radius: 999px; cursor: pointer;
+    transition: all 0.16s var(--ease);
+  }
+  .chip:hover { background: rgba(255,255,255,0.08); color: var(--text-1); border-color: var(--hairline-strong); }
+  .meta-info { font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+
+  /* Direct URL Panel */
+  .url-panel { background: var(--bg-1); border: 1px solid var(--hairline); border-radius: var(--radius-lg); padding: 14px 16px; margin-bottom: 18px; }
+  .url-row { display: flex; gap: 10px; }
+  .url-row .input { flex: 1; }
+
+  /* Cinema Player (Custom Apple TV+ Frosted Controls) */
+  .cinema {
+    background: var(--bg-1); border: 1px solid var(--hairline); border-radius: var(--radius-lg);
+    overflow: hidden; margin-bottom: 24px;
+  }
+  .cinema-stage {
+    position: relative; width: 100%; aspect-ratio: 16 / 9; max-height: 74vh; background: #000;
+    display: flex; align-items: center; justify-content: center; overflow: hidden; user-select: none;
+  }
+  .cinema-stage:fullscreen { max-height: none; border-radius: 0; }
+  .cinema-stage video { width: 100%; height: 100%; object-fit: contain; background: #000; outline: none; display: block; cursor: pointer; }
+  .vp-spinner {
+    position: absolute; width: 42px; height: 42px; border-radius: 50%;
+    border: 2.5px solid rgba(255,255,255,0.16); border-top-color: #F5F5F7;
+    animation: vpSpin 0.75s linear infinite; pointer-events: none; z-index: 4;
+  }
+  @keyframes vpSpin { to { transform: rotate(360deg); } }
+  .vp-center-play {
+    position: absolute; width: 64px; height: 64px; border-radius: 999px;
+    background: rgba(18, 18, 22, 0.58);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #F5F5F7; display: grid; place-items: center; cursor: pointer; z-index: 5;
+    transition: transform 0.2s var(--ease), opacity 0.22s var(--ease), background 0.2s var(--ease);
+  }
+  .vp-center-play:hover { transform: scale(1.07); background: rgba(28, 28, 34, 0.78); }
+  .vp-center-play.hide { opacity: 0; pointer-events: none; transform: scale(0.92); }
+  .vp-flash {
+    position: absolute; top: 50%; transform: translateY(-50%); z-index: 5;
+    padding: 8px 14px; border-radius: 999px; font-size: 13px; font-weight: 600;
+    background: rgba(18, 18, 22, 0.72); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.12); color: #F5F5F7; pointer-events: none;
+    opacity: 0; transition: opacity 0.2s var(--ease);
+  }
+  .vp-flash.left { left: 16%; }
+  .vp-flash.right { right: 16%; }
+  .vp-flash.show { opacity: 1; }
+  .vp-hud {
+    position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 6;
+    background: rgba(16, 16, 20, 0.72);
+    backdrop-filter: saturate(180%) blur(24px);
+    -webkit-backdrop-filter: saturate(180%) blur(24px);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 14px; padding: 10px 14px 9px;
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55);
+    transition: opacity 0.25s var(--ease), transform 0.25s var(--ease);
+  }
+  .cinema-stage.idle .vp-hud { opacity: 0; transform: translateY(8px); pointer-events: none; }
+  .cinema-stage.idle { cursor: none; }
+  .vp-scrub-wrap {
+    position: relative; height: 18px; display: flex; align-items: center; cursor: pointer; margin-bottom: 6px;
+  }
+  .vp-track {
+    position: relative; width: 100%; height: 4px; border-radius: 99px;
+    background: rgba(255, 255, 255, 0.16); overflow: visible;
+    transition: height 0.15s var(--ease);
+  }
+  .vp-scrub-wrap:hover .vp-track { height: 6px; }
+  .vp-buf { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 99px; background: rgba(255, 255, 255, 0.28); width: 0%; pointer-events: none; }
+  .vp-prog { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 99px; background: #F5F5F7; width: 0%; pointer-events: none; }
+  .vp-thumb {
+    position: absolute; top: 50%; left: 0%; width: 13px; height: 13px; border-radius: 50%;
+    background: #FFFFFF; box-shadow: 0 1px 6px rgba(0,0,0,0.65);
+    transform: translate(-50%, -50%) scale(0); transition: transform 0.15s var(--ease); pointer-events: none;
+  }
+  .vp-scrub-wrap:hover .vp-thumb, .vp-scrub-wrap.dragging .vp-thumb { transform: translate(-50%, -50%) scale(1); }
+  .vp-tip {
+    position: absolute; bottom: 22px; left: 0; transform: translateX(-50%);
+    background: rgba(12, 12, 15, 0.92); border: 1px solid rgba(255,255,255,0.14);
+    color: #F5F5F7; font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    padding: 3px 7px; border-radius: 6px; pointer-events: none; opacity: 0; transition: opacity 0.12s;
+  }
+  .vp-scrub-wrap:hover .vp-tip, .vp-scrub-wrap.dragging .vp-tip { opacity: 1; }
+  .vp-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .vp-left, .vp-right { display: flex; align-items: center; gap: 4px; }
+  .vp-btn {
+    background: transparent; border: none; color: #F5F5F7; width: 32px; height: 32px;
+    border-radius: 8px; display: grid; place-items: center; cursor: pointer; padding: 0;
+    transition: background 0.15s var(--ease), transform 0.1s var(--ease);
+  }
+  .vp-btn:hover { background: rgba(255, 255, 255, 0.12); }
+  .vp-btn:active { transform: scale(0.92); }
+  .vp-speed {
+    background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.1);
+    color: #F5F5F7; font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+    padding: 4px 8px; border-radius: 7px; cursor: pointer;
+    transition: background 0.15s var(--ease);
+  }
+  .vp-speed:hover { background: rgba(255,255,255,0.15); }
+  .vp-time { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2); margin-left: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .vp-vol-wrap { display: inline-flex; align-items: center; gap: 4px; }
+  .vp-vol {
+    -webkit-appearance: none; appearance: none; width: 64px; height: 4px; border-radius: 99px;
+    background: rgba(255,255,255,0.2); outline: none; cursor: pointer;
+  }
+  .vp-vol::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none; width: 11px; height: 11px; border-radius: 50%;
+    background: #FFFFFF; cursor: pointer;
+  }
+  @media (max-width: 600px) {
+    .vp-vol { display: none; }
+    .vp-hud { left: 8px; right: 8px; bottom: 8px; padding: 8px 10px; }
+  }
+  .cinema-bar {
+    padding: 16px 20px; display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 16px; flex-wrap: wrap; border-top: 1px solid var(--hairline);
+  }
+  .cinema-title { font-size: 17px; font-weight: 600; letter-spacing: -0.02em; margin: 0 0 6px; color: var(--text-1); }
+  .cinema-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); font-family: var(--font-mono); }
+  .cinema-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+
+  .section-head { display: flex; align-items: center; justify-content: space-between; margin: 0 0 14px; }
+  .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.015em; color: var(--text-1); }
+
+  /* Cards Grid */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(255px, 1fr)); gap: 16px; }
+  .card {
+    background: var(--bg-1); border: 1px solid var(--hairline); border-radius: 14px;
+    overflow: hidden; display: flex; flex-direction: column;
+    transition: border-color 0.2s var(--ease), transform 0.2s var(--ease);
+  }
+  .card:hover { border-color: var(--hairline-strong); }
+  .card.playing { border-color: rgba(245, 245, 247, 0.45); }
+  .thumb-wrap { position: relative; aspect-ratio: 16 / 9; background: var(--bg-2); overflow: hidden; cursor: pointer; }
+  .thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.35s var(--ease); }
+  .card:hover .thumb-wrap img { transform: scale(1.03); }
+  .badge {
+    position: absolute; font-size: 11px; font-weight: 600; padding: 3px 7px; border-radius: 6px;
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); letter-spacing: -0.01em;
+  }
+  .badge-src { left: 8px; top: 8px; background: rgba(0,0,0,0.65); border: 1px solid rgba(255,255,255,0.1); color: var(--text-1); }
+  .badge-dur { right: 8px; bottom: 8px; background: rgba(0,0,0,0.8); color: var(--text-1); font-family: var(--font-mono); font-size: 10.5px; }
+  .badge-now { left: 8px; bottom: 8px; background: var(--text-1); color: var(--bg-0); font-size: 10px; font-weight: 700; }
+  .card-body { padding: 13px; display: flex; flex-direction: column; gap: 10px; flex: 1; }
+  .card-title { font-size: 13px; font-weight: 500; line-height: 1.4; letter-spacing: -0.01em; color: var(--text-1); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; min-height: 36px; }
+  .stage-txt { font-size: 11.5px; color: var(--text-2); line-height: 1.35; font-variant-numeric: tabular-nums; }
+  .card-actions { margin-top: auto; display: flex; gap: 7px; }
+  .card-actions .btn { flex: 1; padding: 8px 10px; font-size: 12px; border-radius: 9px; }
+
+  /* Empty State */
+  .empty-state { text-align: center; padding: 68px 20px; color: var(--text-3); background: var(--bg-1); border: 1px solid var(--hairline); border-radius: var(--radius-lg); }
+  .empty-state h2 { margin: 0 0 6px; font-size: 17px; font-weight: 600; letter-spacing: -0.02em; color: var(--text-2); }
+  .empty-state p { margin: 0 0 18px; font-size: 13px; }
+
+  /* Floating Background Queue Dock (Apple Dynamic Island feel) */
+  .queue-dock {
+    position: fixed; right: 20px; bottom: 20px; z-index: 60;
+    width: 320px; max-width: calc(100vw - 28px);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .q-item {
+    background: rgba(17, 17, 20, 0.92);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border: 1px solid var(--hairline-strong);
+    border-radius: 14px; padding: 12px 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .q-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .q-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .q-stage { font-size: 11.5px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+  .q-bar { height: 3px; border-radius: 99px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .q-bar-fill { height: 100%; background: var(--text-1); width: 25%; transition: width 0.35s var(--ease); }
+
+  /* Mobile Bottom Tab Bar */
+  .mobile-bar {
+    display: none; position: fixed; left: 0; right: 0; bottom: 0; z-index: 50;
+    background: rgba(10, 10, 12, 0.88);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-top: 1px solid var(--hairline);
+    padding: 8px 12px calc(8px + env(safe-area-inset-bottom));
+  }
+  .mobile-bar-inner { display: flex; justify-content: space-around; gap: 8px; }
+  .mob-tab {
+    flex: 1; background: transparent; border: none; color: var(--text-3);
+    font-size: 11px; font-weight: 600; display: flex; flex-direction: column; align-items: center; gap: 4px;
+    padding: 6px; border-radius: 10px; cursor: pointer;
+  }
+  .mob-tab.active { color: var(--text-1); background: rgba(255,255,255,0.06); }
+
+  .err-txt { font-size: 12px; color: var(--danger); margin-top: 10px; min-height: 16px; }
+  .more-wrap { text-align: center; margin-top: 28px; }
+
+  @keyframes pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 0.85; } }
+  .skel { background: var(--bg-2); border: 1px solid var(--hairline); border-radius: 14px; overflow: hidden; animation: pulse 1.4s ease-in-out infinite; }
+  .skel-thumb { aspect-ratio: 16 / 9; background: var(--bg-3); }
+  .skel-body { padding: 13px; display: flex; flex-direction: column; gap: 8px; }
+  .skel-line { height: 12px; border-radius: 6px; background: var(--bg-3); }
+
+  @media (max-width: 720px) {
+    .nav-center { display: none; }
+    .mobile-bar { display: block; }
+    .queue-dock { bottom: 76px; right: 14px; left: 14px; width: auto; }
+    .nav-inner { padding: 0 14px; }
+    .main { padding: 16px 14px 96px; }
+    .search-row, .url-row { flex-direction: column; align-items: stretch; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(162px, 1fr)); gap: 10px; }
+    .card-body { padding: 10px; }
+    .card-title { font-size: 12px; min-height: 33px; }
+  }
+</style>
+</head>
+<body>
+<div class="ambient-light"></div>
+
+<div id="gate" class="gate-wrap">
+  <div class="gate-card">
+    <div class="gate-mark">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+    </div>
+    <h1>Watchit</h1>
+    <p>Enter your passcode to discover videos and watch private streams.</p>
+    <input id="passInput" class="input" style="width:100%;" type="password" placeholder="Passcode" autocomplete="off" />
+    <button id="passBtn" class="btn btn-primary" style="width:100%;margin-top:12px;">Continue</button>
+    <div id="passErr" class="err-txt"></div>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand">
+        <span class="brand-mark">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+        </span>
+        <span>Watchit</span>
+      </div>
+      <div class="nav-center">
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" data-view="discover" type="button">Discover</button>
+          <button class="seg-btn" data-view="watch" type="button">Watch <span id="watchCountBadge" class="count-pill">0</span></button>
+        </div>
+      </div>
+      <div class="nav-actions">
+        <select id="qualitySel" class="select-sm" aria-label="Quality">
+          <option value="1080p" selected>1080p</option>
+          <option value="720p">720p</option>
+          <option value="best">Best</option>
+        </select>
+        <button id="toggleUrlBtn" class="btn btn-ghost btn-sm" type="button">Paste URL</button>
+        <button id="lockBtn" class="btn btn-ghost btn-sm" type="button">Lock</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <div id="urlBar" class="url-panel hidden">
+      <div class="url-row">
+        <input id="directUrlInput" class="input" type="url" placeholder="Paste any video URL (Pornhub, XVideos, xHamster, Eporner, XNXX...)" />
+        <button id="directCreateBtn" class="btn btn-primary" type="button">Create Link</button>
+      </div>
+    </div>
+
+    <!-- DISCOVER VIEW -->
+    <div id="viewDiscover">
+      <section class="search-panel">
+        <form id="searchForm" class="search-row">
+          <div class="search-input-wrap">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            <input id="qInput" class="input" type="text" placeholder="Search videos..." autocomplete="off" />
+          </div>
+          <button id="searchBtn" class="btn btn-primary" type="submit">Search</button>
+        </form>
+        <div class="chips" id="quickChips">
+          <button type="button" class="chip" data-q="trending">Trending</button>
+          <button type="button" class="chip" data-q="stepmom">Stepmom</button>
+          <button type="button" class="chip" data-q="latina">Latina</button>
+          <button type="button" class="chip" data-q="amateur">Amateur</button>
+          <button type="button" class="chip" data-q="pov">POV</button>
+          <button type="button" class="chip" data-q="milf">MILF</button>
+          <button type="button" class="chip" data-q="asian">Asian</button>
+          <button type="button" class="chip" data-q="threesome">Threesome</button>
+        </div>
+        <div class="toolbar">
+          <div class="segmented" role="tablist">
+            <button class="seg-btn active" data-src="all" type="button">All</button>
+            <button class="seg-btn" data-src="pornhub" type="button">Pornhub</button>
+            <button class="seg-btn" data-src="xvideos" type="button">XVideos</button>
+            <button class="seg-btn" data-src="eporner" type="button">Eporner</button>
+            <button class="seg-btn" data-src="xnxx" type="button">XNXX</button>
+          </div>
+          <span id="metaInfo" class="meta-info"></span>
+        </div>
+      </section>
+
+      <div id="emptyDiscover" class="empty-state">
+        <h2>Discover videos</h2>
+        <p>Search above or tap a category chip, then click Create Link to add it to Watch.</p>
+      </div>
+
+      <div id="results" class="grid"></div>
+      <div id="moreWrap" class="more-wrap hidden">
+        <button id="moreBtn" class="btn btn-ghost" type="button">Load More</button>
+      </div>
+    </div>
+
+    <!-- WATCH VIEW (Inline Cinema + Library) -->
+    <div id="viewWatch" class="hidden">
+      <section id="cinemaBox" class="cinema hidden">
+        <div id="cinemaStage" class="cinema-stage">
+          <video id="cinemaPlayer" playsinline preload="metadata"></video>
+          <div id="vpSpinner" class="vp-spinner hidden"></div>
+          <button id="vpCenterPlay" class="vp-center-play" type="button" aria-label="Play">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" style="margin-left:3px;"><polygon points="6,4 20,12 6,20"></polygon></svg>
+          </button>
+          <div id="vpFlashL" class="vp-flash left">-10s</div>
+          <div id="vpFlashR" class="vp-flash right">+10s</div>
+          <div id="vpHud" class="vp-hud">
+            <div id="vpScrub" class="vp-scrub-wrap">
+              <div id="vpTip" class="vp-tip">0:00</div>
+              <div class="vp-track">
+                <div id="vpBuf" class="vp-buf"></div>
+                <div id="vpProg" class="vp-prog"></div>
+                <div id="vpThumb" class="vp-thumb"></div>
+              </div>
+            </div>
+            <div class="vp-row">
+              <div class="vp-left">
+                <button id="vpPlayBtn" class="vp-btn" type="button" aria-label="Play/Pause">
+                  <svg id="vpPlayIcon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"></polygon></svg>
+                </button>
+                <button id="vpBack10" class="vp-btn" type="button" title="Back 10s">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path><path d="M3 3v5h5"></path></svg>
+                </button>
+                <button id="vpFwd10" class="vp-btn" type="button" title="Forward 10s">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"></path><path d="M21 3v5h-5"></path></svg>
+                </button>
+                <span id="vpTime" class="vp-time">0:00 / 0:00</span>
+              </div>
+              <div class="vp-right">
+                <div class="vp-vol-wrap">
+                  <button id="vpMuteBtn" class="vp-btn" type="button" aria-label="Mute">
+                    <svg id="vpVolIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path></svg>
+                  </button>
+                  <input id="vpVolRange" class="vp-vol" type="range" min="0" max="1" step="0.02" value="1" />
+                </div>
+                <button id="vpSpeedBtn" class="vp-speed" type="button" title="Playback Speed">1x</button>
+                <button id="vpPipBtn" class="vp-btn" type="button" title="Picture in Picture">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"></rect><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor"></rect></svg>
+                </button>
+                <button id="vpFsBtn" class="vp-btn" type="button" title="Fullscreen">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="cinema-bar">
+          <div>
+            <h1 id="cinemaTitle" class="cinema-title"></h1>
+            <div id="cinemaMeta" class="cinema-meta"></div>
+          </div>
+          <div class="cinema-actions">
+            <button id="cinemaCopyBtn" class="btn btn-primary btn-sm" type="button">Copy Watch URL</button>
+            <a id="cinemaOpenBtn" class="btn btn-ghost btn-sm" href="#" target="_blank" rel="noopener">Open Page</a>
+            <a id="cinemaDlBtn" class="btn btn-ghost btn-sm" href="#" download>Download</a>
+            <button id="cinemaDelBtn" class="btn btn-danger btn-sm" type="button">Remove</button>
+          </div>
+        </div>
+      </section>
+
+      <div class="section-head">
+        <h2 id="watchHeading">Watch Library</h2>
+        <button id="refreshLibBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+      </div>
+
+      <div id="emptyWatch" class="empty-state hidden">
+        <h2>Nothing in Watch yet</h2>
+        <p>Go to Discover and tap Create Link on any video to watch it here.</p>
+        <button id="goDiscoverBtn" class="btn btn-primary btn-sm" type="button">Browse Discover</button>
+      </div>
+
+      <div id="watchGrid" class="grid"></div>
+    </div>
+  </main>
+
+  <div id="queueDock" class="queue-dock"></div>
+
+  <nav class="mobile-bar">
+    <div class="mobile-bar-inner">
+      <button class="mob-tab active" data-view="discover" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+        <span>Discover</span>
+      </button>
+      <button class="mob-tab" data-view="watch" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+        <span id="mobWatchLabel">Watch</span>
+      </button>
+      <button class="mob-tab" id="mobPasteBtn" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+        <span>Paste URL</span>
+      </button>
+    </div>
+  </nav>
+</div>
+
+<script>
+const PASS_KEY = "watchit_hub_pass";
+const POS_KEY = "watchit_resume_v1";
+let curView = "discover";
+let curSource = "all";
+let curQuery = "";
+let curPage = 1;
+let library = [];
+let activeVideoId = null;
+
+function getPass() { return localStorage.getItem(PASS_KEY) || ""; }
+function esc(s) { return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function thumbProxyUrl(raw) { return raw ? ("/v1/hub/thumb?u=" + encodeURIComponent(raw) + "&pass=" + encodeURIComponent(getPass())) : ""; }
+function fmtSize(bytes) {
+  const b = Number(bytes || 0);
+  if (!b) return "";
+  if (b >= 1073741824) return (b / 1073741824).toFixed(2) + " GB";
+  return (b / 1048576).toFixed(1) + " MB";
+}
+function fmtDur(sec) {
+  const s = Math.round(Number(sec || 0));
+  if (!s) return "";
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return h ? (h + ":" + String(m).padStart(2, "0") + ":" + String(ss).padStart(2, "0")) : (m + ":" + String(ss).padStart(2, "0"));
+}
+function fmtExpiry(exp) {
+  const rem = Number(exp || 0) - Math.floor(Date.now() / 1000);
+  if (rem <= 0) return "Expired";
+  const d = Math.floor(rem / 86400);
+  const h = Math.floor((rem % 86400) / 3600);
+  return d ? (d + "d " + h + "h left") : (Math.max(1, h) + "h left");
+}
+function getResumeMap() {
+  try { return JSON.parse(localStorage.getItem(POS_KEY) || "{}"); } catch { return {}; }
+}
+function saveResumePos(id, sec) {
+  if (!id || !sec || sec < 3) return;
+  const m = getResumeMap();
+  m[id] = Math.floor(sec);
+  try { localStorage.setItem(POS_KEY, JSON.stringify(m)); } catch {}
+}
+
+async function hubApi(path, opts = {}) {
+  const headers = Object.assign({ "Content-Type": "application/json", "X-Hub-Pass": getPass() }, opts.headers || {});
+  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  const data = await r.json().catch(() => ({ ok: false, error: "HTTP " + r.status }));
+  if (r.status === 403) {
+    localStorage.removeItem(PASS_KEY);
+    showGate("Session locked. Enter passcode.");
+  }
+  return data;
+}
+
+function switchView(view) {
+  curView = view;
+  document.getElementById("viewDiscover").classList.toggle("hidden", view !== "discover");
+  document.getElementById("viewWatch").classList.toggle("hidden", view !== "watch");
+  document.querySelectorAll("[data-view]").forEach((el) => {
+    el.classList.toggle("active", el.dataset.view === view);
+  });
+  if (view === "watch") renderWatchLibrary();
+  else {
+    const vid = document.getElementById("cinemaPlayer");
+    if (vid && !vid.paused) vid.pause();
+  }
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function showGate(msg = "") {
+  document.getElementById("gate").classList.remove("hidden");
+  document.getElementById("app").classList.add("hidden");
+  document.getElementById("passErr").textContent = msg;
+}
+function showApp() {
+  document.getElementById("gate").classList.add("hidden");
+  document.getElementById("app").classList.remove("hidden");
+  loadLibrary();
+  document.getElementById("qInput").focus();
+}
+
+async function tryUnlock() {
+  const p = document.getElementById("passInput").value.trim();
+  const btn = document.getElementById("passBtn");
+  const err = document.getElementById("passErr");
+  if (!p) { err.textContent = "Enter passcode."; return; }
+  btn.disabled = true; err.textContent = "";
+  try {
+    const r = await fetch("/v1/hub/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passcode: p }) });
+    const d = await r.json().catch(() => ({}));
+    if (d && d.ok) {
+      localStorage.setItem(PASS_KEY, p);
+      showApp();
+    } else {
+      err.textContent = d.error || "Invalid passcode.";
+    }
+  } catch (e) {
+    err.textContent = "Network error.";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function loadLibrary() {
+  try {
+    const d = await hubApi("/v1/hub/library", { method: "GET" });
+    if (d && d.ok && Array.isArray(d.items)) {
+      library = d.items;
+      updateWatchBadges();
+      if (curView === "watch") renderWatchLibrary();
+    }
+  } catch {}
+}
+
+function updateWatchBadges() {
+  const n = library.length;
+  const b = document.getElementById("watchCountBadge");
+  const mob = document.getElementById("mobWatchLabel");
+  if (b) b.textContent = String(n);
+  if (mob) mob.textContent = n ? ("Watch (" + n + ")") : "Watch";
+}
+
+function upsertLibraryItem(item) {
+  if (!item || !item.id) return;
+  library = [item, ...library.filter((x) => x.id !== item.id)].slice(0, 60);
+  updateWatchBadges();
+  if (curView === "watch") renderWatchLibrary();
+}
+
+function openInCinema(item) {
+  if (!item) return;
+  activeVideoId = item.id;
+  switchView("watch");
+  const box = document.getElementById("cinemaBox");
+  const vid = document.getElementById("cinemaPlayer");
+  box.classList.remove("hidden");
+  document.getElementById("cinemaTitle").textContent = item.title || "Watchit Video";
+  const metaParts = [];
+  if (item.height) metaParts.push(item.height + "p");
+  if (item.duration) metaParts.push(fmtDur(item.duration));
+  if (item.sizeBytes) metaParts.push(fmtSize(item.sizeBytes));
+  if (item.source) metaParts.push(item.source);
+  if (item.expiresAt) metaParts.push(fmtExpiry(item.expiresAt));
+  document.getElementById("cinemaMeta").textContent = metaParts.join(" · ");
+
+  const streamUrl = "/w/" + item.id + "/video";
+  if (vid.getAttribute("src") !== streamUrl) {
+    vid.setAttribute("src", streamUrl);
+    vid.load();
+    const savedPos = getResumeMap()[item.id];
+    vid.onloadedmetadata = () => {
+      if (savedPos && vid.duration && savedPos < vid.duration - 10) {
+        try { vid.currentTime = savedPos; } catch {}
+      }
+      vid.play().catch(() => {});
+    };
+  }
+  vid.ontimeupdate = () => { saveResumePos(item.id, vid.currentTime); };
+
+  const copyBtn = document.getElementById("cinemaCopyBtn");
+  copyBtn.onclick = () => {
+    navigator.clipboard?.writeText(item.watchUrl).catch(() => {});
+    copyBtn.textContent = "Copied URL";
+    setTimeout(() => { copyBtn.textContent = "Copy Watch URL"; }, 1800);
+  };
+  document.getElementById("cinemaOpenBtn").href = item.watchUrl;
+  document.getElementById("cinemaDlBtn").href = item.downloadUrl || ("/w/" + item.id + "/download");
+  document.getElementById("cinemaDelBtn").onclick = async () => {
+    await hubApi("/v1/hub/library/" + encodeURIComponent(item.id), { method: "DELETE" });
+    library = library.filter((x) => x.id !== item.id);
+    updateWatchBadges();
+    activeVideoId = library[0] ? library[0].id : null;
+    if (!activeVideoId) {
+      vid.pause();
+      vid.removeAttribute("src");
+      box.classList.add("hidden");
+    } else {
+      openInCinema(library[0]);
+    }
+    renderWatchLibrary();
+  };
+  renderWatchLibrary();
+}
+
+// ─── Custom Apple TV+ Frosted Video Player Controller ───
+(function initCustomPlayer() {
+  const stage = document.getElementById("cinemaStage");
+  const vid = document.getElementById("cinemaPlayer");
+  const spin = document.getElementById("vpSpinner");
+  const centerPlay = document.getElementById("vpCenterPlay");
+  const playBtn = document.getElementById("vpPlayBtn");
+  const playIcon = document.getElementById("vpPlayIcon");
+  const back10 = document.getElementById("vpBack10");
+  const fwd10 = document.getElementById("vpFwd10");
+  const timeEl = document.getElementById("vpTime");
+  const scrub = document.getElementById("vpScrub");
+  const prog = document.getElementById("vpProg");
+  const buf = document.getElementById("vpBuf");
+  const thumb = document.getElementById("vpThumb");
+  const tip = document.getElementById("vpTip");
+  const muteBtn = document.getElementById("vpMuteBtn");
+  const volIcon = document.getElementById("vpVolIcon");
+  const volRange = document.getElementById("vpVolRange");
+  const speedBtn = document.getElementById("vpSpeedBtn");
+  const pipBtn = document.getElementById("vpPipBtn");
+  const fsBtn = document.getElementById("vpFsBtn");
+  const flashL = document.getElementById("vpFlashL");
+  const flashR = document.getElementById("vpFlashR");
+  const speeds = [1, 1.25, 1.5, 2, 0.75];
+  let speedIdx = 0;
+  let idleTimer = null;
+  let dragging = false;
+
+  const setIdleTimer = () => {
+    stage.classList.remove("idle");
+    if (idleTimer) clearTimeout(idleTimer);
+    if (!vid.paused && !dragging) {
+      idleTimer = setTimeout(() => { if (!vid.paused && !dragging) stage.classList.add("idle"); }, 2500);
+    }
+  };
+  const syncPlayIcons = () => {
+    const paused = vid.paused;
+    playIcon.innerHTML = paused
+      ? '<polygon points="6,4 20,12 6,20"></polygon>'
+      : '<rect x="6" y="4" width="4" height="16" rx="1"></rect><rect x="14" y="4" width="4" height="16" rx="1"></rect>';
+    centerPlay.classList.toggle("hide", !paused);
+    if (paused) stage.classList.remove("idle");
+    else setIdleTimer();
+  };
+  const togglePlay = () => { if (vid.paused) vid.play().catch(() => {}); else vid.pause(); };
+  const flash = (el) => { el.classList.add("show"); setTimeout(() => el.classList.remove("show"), 450); };
+  const skip = (delta) => {
+    if (!vid.duration) return;
+    vid.currentTime = Math.max(0, Math.min(vid.duration, vid.currentTime + delta));
+    flash(delta < 0 ? flashL : flashR);
+    setIdleTimer();
+  };
+  const updateTimeUI = () => {
+    const cur = vid.currentTime || 0;
+    const dur = vid.duration || 0;
+    const pct = dur ? Math.min(100, (cur / dur) * 100) : 0;
+    prog.style.width = pct + "%";
+    thumb.style.left = pct + "%";
+    timeEl.textContent = (fmtDur(cur) || "0:00") + " / " + (fmtDur(dur) || "0:00");
+    if (dur && vid.buffered && vid.buffered.length) {
+      const end = vid.buffered.end(vid.buffered.length - 1);
+      buf.style.width = Math.min(100, (end / dur) * 100) + "%";
+    }
+  };
+  const scrubAt = (clientX, commit) => {
+    const rect = scrub.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+    tip.style.left = (ratio * 100) + "%";
+    if (vid.duration) {
+      tip.textContent = fmtDur(ratio * vid.duration) || "0:00";
+      if (commit) vid.currentTime = ratio * vid.duration;
+    }
+  };
+
+  scrub.addEventListener("pointerdown", (e) => {
+    dragging = true;
+    scrub.classList.add("dragging");
+    scrub.setPointerCapture?.(e.pointerId);
+    scrubAt(e.clientX, true);
+  });
+  scrub.addEventListener("pointermove", (e) => { scrubAt(e.clientX, dragging); });
+  scrub.addEventListener("pointerup", () => { dragging = false; scrub.classList.remove("dragging"); setIdleTimer(); });
+  scrub.addEventListener("pointercancel", () => { dragging = false; scrub.classList.remove("dragging"); });
+
+  playBtn.addEventListener("click", togglePlay);
+  centerPlay.addEventListener("click", togglePlay);
+  vid.addEventListener("click", togglePlay);
+  vid.addEventListener("dblclick", (e) => {
+    const rect = vid.getBoundingClientRect();
+    skip((e.clientX - rect.left) < rect.width / 2 ? -10 : 10);
+  });
+  back10.addEventListener("click", () => skip(-10));
+  fwd10.addEventListener("click", () => skip(10));
+
+  const syncVol = () => {
+    const muted = vid.muted || vid.volume === 0;
+    volRange.value = muted ? 0 : vid.volume;
+    volIcon.innerHTML = muted
+      ? '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line>'
+      : '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path><path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>';
+  };
+  muteBtn.addEventListener("click", () => { vid.muted = !vid.muted; if (!vid.muted && vid.volume === 0) vid.volume = 0.8; syncVol(); });
+  volRange.addEventListener("input", () => { vid.volume = Number(volRange.value); vid.muted = vid.volume === 0; syncVol(); });
+
+  speedBtn.addEventListener("click", () => {
+    speedIdx = (speedIdx + 1) % speeds.length;
+    vid.playbackRate = speeds[speedIdx];
+    speedBtn.textContent = speeds[speedIdx] + "x";
+  });
+  pipBtn.addEventListener("click", () => {
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else if (vid.requestPictureInPicture) vid.requestPictureInPicture().catch(() => {});
+  });
+  fsBtn.addEventListener("click", () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+    else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();
+  });
+
+  vid.addEventListener("play", syncPlayIcons);
+  vid.addEventListener("pause", syncPlayIcons);
+  vid.addEventListener("waiting", () => spin.classList.remove("hidden"));
+  vid.addEventListener("playing", () => spin.classList.add("hidden"));
+  vid.addEventListener("canplay", () => spin.classList.add("hidden"));
+  vid.addEventListener("timeupdate", updateTimeUI);
+  vid.addEventListener("progress", updateTimeUI);
+  vid.addEventListener("loadedmetadata", updateTimeUI);
+
+  stage.addEventListener("mousemove", setIdleTimer);
+  stage.addEventListener("touchstart", setIdleTimer, { passive: true });
+  document.addEventListener("keydown", (e) => {
+    if (curView !== "watch" || !activeVideoId) return;
+    if (["INPUT", "TEXTAREA", "SELECT"].includes((document.activeElement || {}).tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+    else if (e.code === "ArrowLeft") { e.preventDefault(); skip(-10); }
+    else if (e.code === "ArrowRight") { e.preventDefault(); skip(10); }
+    else if (e.key === "f" || e.key === "F") { fsBtn.click(); }
+    else if (e.key === "m" || e.key === "M") { muteBtn.click(); }
+  });
+})();
+
+function renderWatchLibrary() {
+  const grid = document.getElementById("watchGrid");
+  const empty = document.getElementById("emptyWatch");
+  const heading = document.getElementById("watchHeading");
+  heading.textContent = library.length ? ("Watch Library (" + library.length + ")") : "Watch Library";
+  grid.innerHTML = "";
+  empty.classList.toggle("hidden", library.length > 0);
+  for (const item of library) {
+    const card = document.createElement("article");
+    card.className = "card" + (item.id === activeVideoId ? " playing" : "");
+    const imgSrc = thumbProxyUrl(item.thumb);
+    card.innerHTML =
+      '<div class="thumb-wrap">' +
+        (imgSrc ? '<img loading="lazy" src="' + esc(imgSrc) + '" alt="">' : '') +
+        '<span class="badge badge-src">' + esc(item.source || "Watchit") + '</span>' +
+        (item.id === activeVideoId ? '<span class="badge badge-now">NOW PLAYING</span>' : '') +
+        (item.duration ? '<span class="badge badge-dur">' + esc(fmtDur(item.duration)) + '</span>' : '') +
+      '</div>' +
+      '<div class="card-body">' +
+        '<div class="card-title">' + esc(item.title || "Watchit Video") + '</div>' +
+        '<div class="stage-txt">' + esc([item.height ? item.height + "p" : "", fmtSize(item.sizeBytes), fmtExpiry(item.expiresAt)].filter(Boolean).join(" · ")) + '</div>' +
+        '<div class="card-actions">' +
+          '<button type="button" class="btn btn-primary play-btn">Play</button>' +
+          '<button type="button" class="btn btn-ghost copy-btn">Copy URL</button>' +
+        '</div>' +
+      '</div>';
+    const imgEl = card.querySelector("img");
+    if (imgEl) imgEl.addEventListener("error", () => { imgEl.style.display = "none"; });
+    card.querySelector(".thumb-wrap").addEventListener("click", () => openInCinema(item));
+    card.querySelector(".play-btn").addEventListener("click", () => openInCinema(item));
+    card.querySelector(".copy-btn").addEventListener("click", (ev) => {
+      navigator.clipboard?.writeText(item.watchUrl).catch(() => {});
+      ev.target.textContent = "Copied";
+      setTimeout(() => { ev.target.textContent = "Copy URL"; }, 1800);
+    });
+    grid.appendChild(card);
+  }
+}
+
+// Floating Queue Dock item
+function addQueueToast(title) {
+  const dock = document.getElementById("queueDock");
+  const el = document.createElement("div");
+  el.className = "q-item";
+  el.innerHTML =
+    '<div class="q-top"><div class="q-title">' + esc(title || "Creating Watchit Link") + '</div><button type="button" class="btn btn-ghost btn-sm q-close" style="padding:3px 7px;font-size:11px;">x</button></div>' +
+    '<div class="q-stage">Starting...</div>' +
+    '<div class="q-bar"><div class="q-bar-fill"></div></div>';
+  el.querySelector(".q-close").addEventListener("click", () => el.remove());
+  dock.prepend(el);
+  return {
+    update(stage) {
+      el.querySelector(".q-stage").textContent = stage;
+      const m = String(stage || "").match(/(\d+)%/);
+      const fill = el.querySelector(".q-bar-fill");
+      if (m) fill.style.width = Math.max(8, Math.min(95, Number(m[1]))) + "%";
+      else if (String(stage).toLowerCase().includes("encrypt")) fill.style.width = "88%";
+      else if (String(stage).toLowerCase().includes("seedr")) fill.style.width = "95%";
+    },
+    done(item) {
+      el.querySelector(".q-bar-fill").style.width = "100%";
+      el.querySelector(".q-bar-fill").style.background = "var(--ok)";
+      el.querySelector(".q-stage").style.color = "var(--ok)";
+      el.querySelector(".q-stage").textContent = item.cached ? "Ready (cached)" : "Ready in Watch";
+      const act = document.createElement("div");
+      act.style.cssText = "display:flex;gap:6px;margin-top:4px;";
+      act.innerHTML = '<button type="button" class="btn btn-ok btn-sm" style="flex:1;">Watch Now</button><button type="button" class="btn btn-ghost btn-sm">Copy URL</button>';
+      act.children[0].addEventListener("click", () => { openInCinema(item); el.remove(); });
+      act.children[1].addEventListener("click", (ev) => {
+        navigator.clipboard?.writeText(item.watchUrl).catch(() => {});
+        ev.target.textContent = "Copied";
+      });
+      el.appendChild(act);
+      setTimeout(() => { if (el.parentNode) el.remove(); }, 25000);
+    },
+    fail(msg) {
+      el.querySelector(".q-bar-fill").style.width = "100%";
+      el.querySelector(".q-bar-fill").style.background = "var(--danger)";
+      el.querySelector(".q-stage").style.color = "var(--danger)";
+      el.querySelector(".q-stage").textContent = String(msg || "Failed").slice(0, 110);
+    },
+  };
+}
+
+async function pollJob(jobId, onStage) {
+  for (let i = 0; i < 240; i++) {
+    await new Promise((res) => setTimeout(res, 1500));
+    const d = await hubApi("/v1/hub/job/" + encodeURIComponent(jobId), { method: "GET" });
+    if (!d || !d.ok) throw new Error((d && d.error) || "Job error");
+    if (d.status === "done") return d;
+    if (d.status === "error") throw new Error(d.error || "Failed to create link");
+    if (onStage) onStage(d.stage || "Processing...");
+  }
+  throw new Error("Timed out waiting for video");
+}
+
+async function createWatchitLink(item, onStage) {
+  const quality = document.getElementById("qualitySel").value || "1080p";
+  const toast = addQueueToast(item.title || item.url);
+  const report = (st) => {
+    toast.update(st);
+    if (onStage) onStage(st);
+  };
+  try {
+    report("Preparing (" + quality + ")...");
+    const d = await hubApi("/v1/hub/create", {
+      method: "POST",
+      body: JSON.stringify({
+        url: item.url,
+        title: item.title || "",
+        thumb: item.thumb || "",
+        source: item.source || "",
+        quality,
+      }),
+    });
+    if (!d || !d.ok) throw new Error((d && d.error) || "Create failed");
+    const finalRes = (d.cached || d.status === "done") ? d : await pollJob(d.jobId, report);
+    upsertLibraryItem(finalRes);
+    toast.done(finalRes);
+    return finalRes;
+  } catch (err) {
+    toast.fail(err.message || err);
+    throw err;
+  }
+}
+
+function renderDiscoverCard(item) {
+  const card = document.createElement("article");
+  card.className = "card";
+  const imgSrc = thumbProxyUrl(item.thumb);
+  const existing = library.find((x) => x.sourceUrl && x.sourceUrl === item.url);
+  card.innerHTML =
+    '<div class="thumb-wrap">' +
+      (imgSrc ? '<img loading="lazy" src="' + esc(imgSrc) + '" alt="">' : '') +
+      '<span class="badge badge-src">' + esc(item.source || "Video") + '</span>' +
+      (item.duration ? '<span class="badge badge-dur">' + esc(item.duration) + '</span>' : '') +
+    '</div>' +
+    '<div class="card-body">' +
+      '<div class="card-title">' + esc(item.title || "Untitled") + '</div>' +
+      '<div class="stage-txt hidden"></div>' +
+      '<div class="card-actions">' +
+        (existing
+          ? '<button type="button" class="btn btn-ok watch-now-btn">Watch Now</button><button type="button" class="btn btn-ghost copy-btn">Copy URL</button>'
+          : '<button type="button" class="btn btn-primary create-btn">Create Link</button>') +
+      '</div>' +
+    '</div>';
+  const imgEl = card.querySelector("img");
+  if (imgEl) imgEl.addEventListener("error", () => { imgEl.style.display = "none"; });
+
+  const stageEl = card.querySelector(".stage-txt");
+  const actionsEl = card.querySelector(".card-actions");
+
+  const bindReady = (res) => {
+    actionsEl.innerHTML =
+      '<button type="button" class="btn btn-ok watch-now-btn">Watch Now</button>' +
+      '<button type="button" class="btn btn-ghost copy-btn">Copy URL</button>';
+    actionsEl.querySelector(".watch-now-btn").addEventListener("click", () => openInCinema(res));
+    actionsEl.querySelector(".copy-btn").addEventListener("click", (ev) => {
+      navigator.clipboard?.writeText(res.watchUrl).catch(() => {});
+      ev.target.textContent = "Copied";
+      setTimeout(() => { ev.target.textContent = "Copy URL"; }, 1800);
+    });
+  };
+
+  if (existing) {
+    bindReady(existing);
+    return card;
+  }
+
+  const btn = card.querySelector(".create-btn");
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    btn.textContent = "Creating...";
+    stageEl.classList.remove("hidden");
+    stageEl.style.color = "var(--text-2)";
+    try {
+      const res = await createWatchitLink(item, (st) => { stageEl.textContent = st; });
+      stageEl.style.color = "var(--ok)";
+      stageEl.textContent = res.cached ? "Ready (cached)" : "Ready in Watch";
+      bindReady(res);
+    } catch (err) {
+      stageEl.style.color = "var(--danger)";
+      stageEl.textContent = String(err.message || err).slice(0, 110);
+      btn.disabled = false;
+      btn.textContent = "Retry";
+    }
+  });
+  return card;
+}
+
+function showSkeletons(grid) {
+  grid.innerHTML = "";
+  for (let i = 0; i < 8; i++) {
+    const s = document.createElement("div");
+    s.className = "skel";
+    s.innerHTML = '<div class="skel-thumb"></div><div class="skel-body"><div class="skel-line" style="width:85%;"></div><div class="skel-line" style="width:55%;"></div></div>';
+    grid.appendChild(s);
+  }
+}
+
+async function runSearch(append = false) {
+  const q = document.getElementById("qInput").value.trim();
+  if (!q) return;
+  curQuery = q;
+  const grid = document.getElementById("results");
+  const empty = document.getElementById("emptyDiscover");
+  const info = document.getElementById("metaInfo");
+  const moreWrap = document.getElementById("moreWrap");
+  const btn = document.getElementById("searchBtn");
+  empty.classList.add("hidden");
+  if (!append) { curPage = 1; showSkeletons(grid); }
+  btn.disabled = true;
+  info.textContent = "Searching...";
+  try {
+    const d = await hubApi("/v1/hub/search", {
+      method: "POST",
+      body: JSON.stringify({ q: curQuery, source: curSource, page: curPage }),
+    });
+    if (!append) grid.innerHTML = "";
+    if (!d || !d.ok) {
+      info.textContent = (d && d.error) || "Search failed";
+      moreWrap.classList.add("hidden");
+      return;
+    }
+    const items = Array.isArray(d.items) ? d.items : [];
+    for (const it of items) grid.appendChild(renderDiscoverCard(it));
+    info.textContent = grid.children.length ? (grid.children.length + " results") : "No results";
+    moreWrap.classList.toggle("hidden", items.length < 8);
+  } catch (e) {
+    if (!append) grid.innerHTML = "";
+    info.textContent = "Search error";
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("passBtn").addEventListener("click", tryUnlock);
+document.getElementById("passInput").addEventListener("keydown", (e) => { if (e.key === "Enter") tryUnlock(); });
+document.getElementById("lockBtn").addEventListener("click", () => { localStorage.removeItem(PASS_KEY); showGate(); });
+document.getElementById("toggleUrlBtn").addEventListener("click", () => { document.getElementById("urlBar").classList.toggle("hidden"); });
+document.getElementById("mobPasteBtn").addEventListener("click", () => {
+  const bar = document.getElementById("urlBar");
+  bar.classList.toggle("hidden");
+  if (!bar.classList.contains("hidden")) document.getElementById("directUrlInput").focus();
+});
+document.getElementById("goDiscoverBtn").addEventListener("click", () => switchView("discover"));
+document.getElementById("refreshLibBtn").addEventListener("click", loadLibrary);
+
+document.querySelectorAll("[data-view]").forEach((el) => {
+  el.addEventListener("click", () => switchView(el.dataset.view));
+});
+
+document.querySelectorAll("#quickChips .chip").forEach((el) => {
+  el.addEventListener("click", () => {
+    document.getElementById("qInput").value = el.dataset.q || "";
+    runSearch(false);
+  });
+});
+
+document.getElementById("directCreateBtn").addEventListener("click", async () => {
+  const inp = document.getElementById("directUrlInput");
+  const u = inp.value.trim();
+  const btn = document.getElementById("directCreateBtn");
+  if (!u) return;
+  btn.disabled = true;
+  try {
+    await createWatchitLink({ url: u, title: "", source: "Direct" });
+    inp.value = "";
+  } catch {} finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("searchForm").addEventListener("submit", (e) => { e.preventDefault(); runSearch(false); });
+document.getElementById("moreBtn").addEventListener("click", () => { curPage += 1; runSearch(true); });
+document.querySelectorAll(".seg-btn[data-src]").forEach((el) => {
+  el.addEventListener("click", () => {
+    document.querySelectorAll(".seg-btn[data-src]").forEach((p) => p.classList.remove("active"));
+    el.classList.add("active");
+    curSource = el.dataset.src || "all";
+    if (curQuery) runSearch(false);
+  });
+});
+
+if (getPass()) {
+  fetch("/v1/hub/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ passcode: getPass() }) })
+    .then((r) => r.json())
+    .then((d) => { if (d && d.ok) showApp(); else showGate(); })
+    .catch(() => showGate());
 }
 </script>
 </body>

@@ -88,8 +88,6 @@ enum MediaHeaders {
             h["Referer"] = "https://rule34.xxx/"
         } else if host.contains("twimg.com") || host.contains("x.com") || host.contains("twitter.com") {
             h["Referer"] = "https://x.com/"
-        } else if host.contains("cdninstagram.com") || host.contains("fbcdn.net") || host.contains("instagram.com") {
-            h["Referer"] = "https://www.instagram.com/"
         } else if host.contains("eporner") {
             h["Referer"] = "https://www.eporner.com/"
         } else if host.contains("xvideos") {
@@ -888,11 +886,11 @@ struct FeedView: View {
     var onSelectSubreddit: (String) -> Void
     var onSelectUser: (String) -> Void
     var onSelectXUser: (String) -> Void
-    var onSelectIGUser: (String) -> Void
     var onSelectRule34Tag: (String) -> Void
     var onSelectOFCreator: (String, String) -> Void
+    var onSelectPixivUser: (String, String) -> Void = { _, _ in }
+    var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onConnectX: () -> Void
-    var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
     var onConnectPixiv: () -> Void = {}
 
@@ -962,14 +960,18 @@ struct FeedView: View {
                                 store.recordProfileVisitSignal(for: gif)
                                 onSelectXUser(u)
                             },
-                            onSelectIGUser: { u in
-                                store.recordProfileVisitSignal(for: gif)
-                                onSelectIGUser(u)
-                            },
                             onSelectRule34Tag: onSelectRule34Tag,
                             onSelectOFCreator: { cid, handle in
                                 store.recordProfileVisitSignal(for: gif)
                                 onSelectOFCreator(cid, handle)
+                            },
+                            onSelectPixivUser: { uid, name in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectPixivUser(uid, name)
+                            },
+                            onSelectFanboxCreator: { cid, name in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectFanboxCreator(cid, name)
                             },
                             onClipFinished: {
                                 if !store.data.settings.autoScroll {
@@ -1009,7 +1011,6 @@ struct FeedView: View {
                             model: model,
                             onOpenCategories: onOpenCategories,
                             onConnectX: onConnectX,
-                            onConnectIG: onConnectIG,
                             onConnectReddit: onConnectReddit,
                             onConnectPixiv: onConnectPixiv
                         )
@@ -1361,7 +1362,6 @@ struct FeedStateView: View {
     @ObservedObject var model: FeedModel
     var onOpenCategories: () -> Void
     var onConnectX: () -> Void
-    var onConnectIG: () -> Void
     var onConnectReddit: () -> Void = {}
     var onConnectPixiv: () -> Void = {}
     @EnvironmentObject var store: UserStore
@@ -1386,38 +1386,6 @@ struct FeedStateView: View {
                     .padding(.horizontal, 36)
                 Button(action: onConnectX) {
                     Text("Sign in with X")
-                        .font(.subheadline.bold())
-                        .padding(.horizontal, 26)
-                        .padding(.vertical, 12)
-                        .liquidGlassCapsule(tinted: true, active: true)
-                }
-            } else if model.source.isIGFeed && !store.data.igSession.isConnected {
-                ZStack {
-                    Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.98, green: 0.35, blue: 0.35),
-                                    Color(red: 0.85, green: 0.18, blue: 0.56),
-                                    Color(red: 0.55, green: 0.22, blue: 0.85)
-                                ],
-                                startPoint: .bottomLeading,
-                                endPoint: .topTrailing
-                            )
-                        )
-                        .frame(width: 68, height: 68)
-                    Image(systemName: "camera.fill")
-                        .font(.system(size: 28, weight: .bold))
-                }
-                Text("Connect Instagram")
-                    .font(.title3.bold())
-                Text("Sign in once to stream your personal Instagram Reels, Following, Saved Reels, and creator feeds.")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.textSecondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-                Button(action: onConnectIG) {
-                    Text("Sign in with Instagram")
                         .font(.subheadline.bold())
                         .padding(.horizontal, 26)
                         .padding(.vertical, 12)
@@ -1450,7 +1418,7 @@ struct FeedStateView: View {
                 ProgressView()
                     .tint(Theme.accent)
                     .controlSize(.large)
-                if model.source.isXFeed || model.source.isIGFeed || model.source.isRule34Feed || model.source.isPixivFeed {
+                if model.source.isXFeed || model.source.isRule34Feed || model.source.isPixivFeed {
                     Text("Loading \(model.source.displayTitle)...")
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.6))
@@ -1544,9 +1512,10 @@ struct GoonedReelCell: View {
     var onSelectSubreddit: (String) -> Void
     var onSelectUser: (String) -> Void
     var onSelectXUser: (String) -> Void
-    var onSelectIGUser: (String) -> Void
     var onSelectRule34Tag: (String) -> Void
     var onSelectOFCreator: (String, String) -> Void
+    var onSelectPixivUser: (String, String) -> Void = { _, _ in }
+    var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onClipFinished: () -> Void
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
@@ -1620,15 +1589,19 @@ struct GoonedReelCell: View {
         return ratio < 0.68
     }
 
+    private var isFanboxPost: Bool {
+        gif.id.hasPrefix("fanbox_") || (gif.subreddit?.lowercased() == "fanbox") || (gif.sourceUrl?.contains("fanbox.cc") == true)
+    }
+
     private var isFollowed: Bool {
+        if gif.isPixivPost || gif.isRule34Post {
+            return false
+        }
         if gif.isOnlyFansPost {
             return store.isFollowingOFCreator(id: gif.onlyFansCreatorId, handle: gif.author)
         }
         if gif.isXPost, let u = gif.author {
             return store.isFollowingXUser(u)
-        }
-        if gif.isIGPost, let u = gif.author {
-            return store.isFollowingIGUser(u)
         }
         if let sub = gif.subreddit, store.isFollowingSubreddit(sub) { return true }
         if let u = gif.author, store.isFollowingUser(u) { return true }
@@ -1955,10 +1928,6 @@ struct GoonedReelCell: View {
                     showMoreSheet = false
                     onSelectXUser(u)
                 },
-                onSelectIGUser: { u in
-                    showMoreSheet = false
-                    onSelectIGUser(u)
-                },
                 onSelectRule34Tag: { tag in
                     showMoreSheet = false
                     onSelectRule34Tag(tag)
@@ -1966,6 +1935,14 @@ struct GoonedReelCell: View {
                 onSelectOFCreator: { cid, handle in
                     showMoreSheet = false
                     onSelectOFCreator(cid, handle)
+                },
+                onSelectPixivUser: { uid, name in
+                    showMoreSheet = false
+                    onSelectPixivUser(uid, name)
+                },
+                onSelectFanboxCreator: { cid, name in
+                    showMoreSheet = false
+                    onSelectFanboxCreator(cid, name)
                 },
                 onDislike: {
                     showMoreSheet = false
@@ -2200,10 +2177,18 @@ struct GoonedReelCell: View {
                     onSelectOFCreator(cid, gif.author ?? cid)
                 } else if gif.isXPost, let u = gif.author {
                     onSelectXUser(u)
-                } else if gif.isIGPost, let u = gif.author {
-                    onSelectIGUser(u)
+                } else if gif.isPixivPost {
+                    let cid = MediaMetaRegistry.creatorId(for: gif.id) ?? gif.author ?? ""
+                    let name = gif.author ?? ""
+                    if isFanboxPost {
+                        if !cid.isEmpty { onSelectFanboxCreator(cid, name) }
+                    } else {
+                        if !cid.isEmpty { onSelectPixivUser(cid, name) }
+                    }
+                } else if gif.isRule34VideoPost {
+                    showMoreSheet = true
                 } else if gif.isRule34Post {
-                    if let u = gif.author, !u.isEmpty, u.lowercased() != "rule34" {
+                    if let u = gif.author, !u.isEmpty, u.lowercased() != "rule34", u.lowercased() != "rule34video" {
                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
                     } else {
                         onSelectRule34Tag("")
@@ -2259,24 +2244,22 @@ struct GoonedReelCell: View {
                             .font(.system(size: 17, weight: .black))
                             .foregroundStyle(.white)
                     }
-                } else if gif.isIGPost {
+                } else if gif.isPixivPost {
                     ZStack {
                         Circle()
                             .fill(
                                 LinearGradient(
-                                    colors: [
-                                        Color(red: 0.98, green: 0.35, blue: 0.35),
-                                        Color(red: 0.85, green: 0.18, blue: 0.56),
-                                        Color(red: 0.55, green: 0.22, blue: 0.85)
-                                    ],
-                                    startPoint: .bottomLeading,
-                                    endPoint: .topTrailing
+                                    colors: isFanboxPost
+                                        ? [Color(red: 1.0, green: 0.72, blue: 0.18), Color(red: 0.95, green: 0.48, blue: 0.12)]
+                                        : [Color(red: 0.0, green: 0.588, blue: 0.98), Color(red: 0.0, green: 0.42, blue: 0.86)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
                                 )
                             )
                             .frame(width: 40, height: 40)
                             .overlay(Circle().stroke(Color.white.opacity(0.42), lineWidth: 1))
-                        Image(systemName: "camera.fill")
-                            .font(.system(size: 15, weight: .bold))
+                        Text(isFanboxPost ? "FB" : "P")
+                            .font(.system(size: isFanboxPost ? 13 : 16, weight: .black, design: .rounded))
                             .foregroundStyle(.white)
                     }
                 } else if gif.isRule34Post {
@@ -2443,10 +2426,17 @@ struct GoonedReelCell: View {
                                 onSelectOFCreator(cid, author)
                             } else if gif.isXPost {
                                 onSelectXUser(author)
-                            } else if gif.isIGPost {
-                                onSelectIGUser(author)
+                            } else if gif.isPixivPost {
+                                let cid = MediaMetaRegistry.creatorId(for: gif.id) ?? author
+                                if isFanboxPost {
+                                    if !cid.isEmpty { onSelectFanboxCreator(cid, author) }
+                                } else {
+                                    if !cid.isEmpty { onSelectPixivUser(cid, author) }
+                                }
+                            } else if gif.isRule34VideoPost {
+                                showMoreSheet = true
                             } else if gif.isRule34Post {
-                                if !author.isEmpty, author.lowercased() != "rule34" {
+                                if !author.isEmpty, author.lowercased() != "rule34", author.lowercased() != "rule34video" {
                                     onSelectRule34Tag(author.hasPrefix("user:") ? author : "user:\(author)")
                                 } else {
                                     onSelectRule34Tag("")
@@ -2455,7 +2445,10 @@ struct GoonedReelCell: View {
                                 onSelectUser(author)
                             }
                         } label: {
-                            Text((gif.isXPost || gif.isIGPost || gif.isOnlyFansPost) ? "@\(author)" : author)
+                            let authorDisplay = gif.isRule34VideoPost
+                                ? "Rule34Video"
+                                : ((gif.isXPost || gif.isOnlyFansPost) ? "@\(author)" : author)
+                            Text(authorDisplay)
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(.white)
                         }
@@ -2467,9 +2460,14 @@ struct GoonedReelCell: View {
                     } else if gif.isXPost {
                         Text("·").foregroundStyle(.white.opacity(0.65))
                         Text("𝕏").font(.system(size: 14, weight: .black)).foregroundStyle(.white.opacity(0.9))
-                    } else if gif.isIGPost {
+                    } else if gif.isPixivPost {
                         Text("·").foregroundStyle(.white.opacity(0.65))
-                        Text("Instagram").font(.system(size: 14, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
+                        Text(isFanboxPost ? "FANBOX" : "Pixiv")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(isFanboxPost ? Color(red: 1.0, green: 0.76, blue: 0.24) : Color(red: 0.25, green: 0.76, blue: 1.0))
+                    } else if gif.isRule34VideoPost {
+                        Text("·").foregroundStyle(.white.opacity(0.65))
+                        Text("Rule34Video").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.67, green: 0.90, blue: 0.64))
                     } else if gif.isRule34Post {
                         Text("·").foregroundStyle(.white.opacity(0.65))
                         Text("rule34.xxx").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color(red: 0.67, green: 0.90, blue: 0.64))
@@ -2778,7 +2776,12 @@ struct GoonedReelCell: View {
                             .font(.system(size: 28, weight: .light))
                             .foregroundStyle(.white.opacity(0.5))
                         Button {
-                            player.retry()
+                            if gif.isRule34VideoPost || gif.isLongVideoPost {
+                                player.allFailed = false
+                                scheduleActivePrepare()
+                            } else {
+                                player.retry()
+                            }
                         } label: {
                             Text("Tap to retry")
                                 .font(.caption.bold())
@@ -2880,7 +2883,7 @@ struct GranularNotInterestedSheet: View {
     private var creatorName: String? {
         guard let a = gif.author?.trimmingCharacters(in: .whitespacesAndNewlines),
               !a.isEmpty,
-              !["x_user", "instagram", "rule34", "rule34video", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(a.lowercased()) else {
+              !["x_user", "rule34", "rule34video", "eporner", "pornhub", "xhamster", "spankbang", "xvideos"].contains(a.lowercased()) else {
             return nil
         }
         return a
@@ -3278,9 +3281,10 @@ struct PostMoreSheet: View {
     var onSelectSubreddit: (String) -> Void
     var onSelectUser: (String) -> Void
     var onSelectXUser: (String) -> Void
-    var onSelectIGUser: (String) -> Void
     var onSelectRule34Tag: (String) -> Void
     var onSelectOFCreator: (String, String) -> Void
+    var onSelectPixivUser: (String, String) -> Void = { _, _ in }
+    var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
@@ -3383,7 +3387,7 @@ struct PostMoreSheet: View {
                         Rule34InspectorCard(gif: gif, onSelectRule34Tag: onSelectRule34Tag)
                     }
 
-                    if let sub = gif.subreddit, !gif.isRule34Post {
+                    if let sub = gif.subreddit, !gif.isRule34Post, !gif.isPixivPost {
                         HStack {
                             Button {
                                 onSelectSubreddit(sub)
@@ -3411,14 +3415,22 @@ struct PostMoreSheet: View {
                     }
 
                     if let u = gif.author, !u.isEmpty {
+                        let isFanbox = gif.id.hasPrefix("fanbox_") || (gif.subreddit?.lowercased() == "fanbox") || (gif.sourceUrl?.contains("fanbox.cc") == true)
                         HStack {
                             Button {
                                 if gif.isOnlyFansPost, let cid = gif.onlyFansCreatorId {
                                     onSelectOFCreator(cid, u)
                                 } else if gif.isXPost {
                                     onSelectXUser(u)
-                                } else if gif.isIGPost {
-                                    onSelectIGUser(u)
+                                } else if gif.isPixivPost {
+                                    let cid = MediaMetaRegistry.creatorId(for: gif.id) ?? u
+                                    if isFanbox {
+                                        if !cid.isEmpty { onSelectFanboxCreator(cid, u) }
+                                    } else {
+                                        if !cid.isEmpty { onSelectPixivUser(cid, u) }
+                                    }
+                                } else if gif.isRule34VideoPost {
+                                    // Rule34Video has no rule34.xxx user: search
                                 } else if gif.isRule34Post {
                                     if u.lowercased() != "rule34" && u.lowercased() != "rule34video" {
                                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
@@ -3433,28 +3445,29 @@ struct PostMoreSheet: View {
                                     let labelText: String = {
                                         if gif.isOnlyFansPost { return "OF  @\(u)" }
                                         if gif.isXPost { return "𝕏  @\(u)" }
-                                        if gif.isIGPost { return "IG  @\(u)" }
+                                        if gif.isPixivPost { return isFanbox ? "FANBOX · \(u)" : "Pixiv · \(u)" }
+                                        if gif.isRule34VideoPost { return "Rule34Video" }
                                         // R8: Fix u/owner mislabeling on Rule34 posts
                                         if gif.isRule34Post { return "Uploader: \(u)" }
                                         return "u/\(u)"
                                     }()
                                     Text(labelText)
                                         .font(.headline)
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.bold())
+                                    if !gif.isRule34VideoPost {
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.bold())
+                                    }
                                 }
                             }
                             Spacer()
-                            // R8: Do not follow Rule34 uploaders as Reddit users!
-                            if !gif.isRule34Post {
+                            // R8: Do not follow Rule34 uploaders or Pixiv/FANBOX artists as Reddit users!
+                            if !gif.isRule34Post && !gif.isPixivPost {
                                 Button {
                                     store.toggleFollowAndSync(for: gif)
                                 } label: {
                                     let following = gif.isOnlyFansPost
                                         ? store.isFollowingOFCreator(id: gif.onlyFansCreatorId, handle: u)
-                                        : (gif.isXPost
-                                            ? store.isFollowingXUser(u)
-                                            : (gif.isIGPost ? store.isFollowingIGUser(u) : store.isFollowingUser(u)))
+                                        : (gif.isXPost ? store.isFollowingXUser(u) : store.isFollowingUser(u))
                                     Text(following ? "Following" : "Follow")
                                         .font(.subheadline.bold())
                                         .padding(.horizontal, 16)

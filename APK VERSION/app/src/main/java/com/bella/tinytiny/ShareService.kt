@@ -56,13 +56,6 @@ data class ShareDropPayload(
     val inlineBase64: String? = null
 )
 
-data class DirectIGDropPayload(
-    val id: String,
-    val videoUrl: String,
-    val title: String,
-    val referer: String?
-)
-
 object ShareService {
     private val client = FapFeedApplication.longTransferHttpClient
 
@@ -530,22 +523,6 @@ object ShareService {
             null
         }
     }
-
-    suspend fun fetchDirectIGDrop(dropId: String): DirectIGDropPayload? = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder().url("${LicenseManager.normalizedBaseURL}/v1/igdrop/$dropId").build()
-            client.newCall(req).execute().use { resp ->
-                if (resp.code != 200) return@withContext null
-                val json = JSONObject(resp.body?.string() ?: return@withContext null)
-                val mp4 = json.optString("mp4Url").takeIf { it.isNotEmpty() } ?: return@withContext null
-                val title = json.optString("title", "Video")
-                val ref = MediaHeaders.headers(mp4)["Referer"]
-                DirectIGDropPayload(dropId, mp4, title, ref)
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
 }
 
 @Composable
@@ -558,7 +535,6 @@ fun ShareItemSheet(gif: Gif, onDismiss: () -> Unit) {
     var isGenerating by remember { mutableStateOf(true) }
     var statusNote by remember { mutableStateOf<String?>(null) }
     var copied by remember { mutableStateOf(false) }
-    var showIGDirect by remember { mutableStateOf(false) }
     var watchitWatchUrl by remember { mutableStateOf<String?>(null) }
     var watchitDownloadUrl by remember { mutableStateOf<String?>(null) }
     var isCreatingWatchit by remember { mutableStateOf(false) }
@@ -582,20 +558,6 @@ fun ShareItemSheet(gif: Gif, onDismiss: () -> Unit) {
     }
 
     LaunchedEffect(gif.id) { generate() }
-
-    if (showIGDirect) {
-        val videoUrl = gif.videoURL(settings.settings.hd) ?: gif.mediaUrl ?: ""
-        IGDirectSendSheet(
-            payload = DirectIGDropPayload(
-                id = gif.id,
-                videoUrl = videoUrl,
-                title = gif.title ?: gif.author ?: "Video",
-                referer = MediaHeaders.headers(videoUrl)["Referer"]
-            ),
-            onDismiss = { showIGDirect = false }
-        )
-        return
-    }
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,
@@ -727,19 +689,6 @@ fun ShareItemSheet(gif: Gif, onDismiss: () -> Unit) {
                             Text(if (watchitWatchUrl == null) "Create Watch & Download URL" else "Regenerate Watchit URL", fontWeight = FontWeight.Bold)
                         }
                     }
-                }
-            }
-
-            if (LicenseManager.isAdmin && settings.igSession.isConnected && !gif.isImage) {
-                Button(
-                    onClick = { showIGDirect = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFC13584)),
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Send MP4 to IG DM / Group (Admin)", fontWeight = FontWeight.Bold)
                 }
             }
 
@@ -988,95 +937,6 @@ fun ReceiveDropSheet(onDismiss: () -> Unit, onOpenPost: ((Gif) -> Unit)? = null)
                 Spacer(Modifier.width(8.dp))
                 Text("Share a Video or File (AES-256 Encrypted)", color = Color.White, fontSize = 13.sp)
             }
-            }
-        }
-    }
-}
-
-@Composable
-fun IGDirectSendSheet(payload: DirectIGDropPayload, onDismiss: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    val settings by UserStore.shared.data.collectAsState()
-    var threads by remember { mutableStateOf<List<InstagramWebEngine.IGDirectThread>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
-    var sendingId by remember { mutableStateOf<String?>(null) }
-    var statusMsg by remember { mutableStateOf<String?>(null) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-
-    LaunchedEffect(payload.id) {
-        try {
-            threads = InstagramWebEngine.fetchDirectInboxThreads()
-        } catch (e: Throwable) {
-            errorMsg = e.localizedMessage ?: "Failed to load inbox."
-        }
-        loading = false
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .liquidGlassBackground(tinted = settings.settings.tintedGlass)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(20.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Send MP4 to Instagram", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                    Text(payload.title, color = Theme.textSecondary, fontSize = 12.sp, maxLines = 1)
-                }
-                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White) }
-            }
-
-            statusMsg?.let { Text(it, color = Color(0xFF4ADE80), fontWeight = FontWeight.Bold) }
-            errorMsg?.let { Text(it, color = Color(0xFFFF6B6B), fontSize = 12.sp) }
-
-            if (loading) {
-                Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Theme.accentBright)
-                }
-            } else if (threads.isEmpty()) {
-                Text("No Instagram chats loaded. Make sure you are signed into Instagram.", color = Theme.textSecondary)
-            } else {
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(threads, key = { it.id }) { t ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .liquidGlassCard(cornerRadius = 14.dp, tinted = settings.settings.tintedGlass)
-                                .clickable(enabled = sendingId == null) {
-                                    scope.launch {
-                                        sendingId = t.id
-                                        errorMsg = null
-                                        val res = InstagramWebEngine.sendVideoToDirectThread(t.id, payload.videoUrl, payload.referer, payload.title)
-                                        sendingId = null
-                                        res.onSuccess { statusMsg = "Sent to ${t.title}!" }
-                                            .onFailure { errorMsg = it.localizedMessage ?: "Send failed" }
-                                    }
-                                }
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = if (t.isGroup) Icons.Default.Groups else Icons.Default.Person,
-                                contentDescription = null,
-                                tint = Theme.textSecondary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(t.title, color = Color.White, fontWeight = FontWeight.Bold)
-                                Text(t.subtitle, color = Theme.textSecondary, fontSize = 12.sp)
-                            }
-                            if (sendingId == t.id) {
-                                CircularProgressIndicator(color = Theme.accentBright, modifier = Modifier.size(18.dp))
-                            } else {
-                                Icon(Icons.Default.Send, contentDescription = "Send", tint = Theme.accentBright)
-                            }
-                        }
-                    }
-                }
             }
         }
     }

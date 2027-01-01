@@ -375,7 +375,7 @@ fun AgeGateView() {
 @Composable
 fun WelcomeOnboardingView(onContinue: () -> Unit) {
     val steps = listOf(
-        Triple("Welcome to FapFeed", "One Encrypted Vault", "Stream Reddit, 𝕏, Instagram, Rule34, OnlyFans, Erome, and Long Videos in a fast Liquid Glass feed."),
+        Triple("Welcome to FapFeed", "One Encrypted Vault", "Stream Reddit, 𝕏, Rule34, Pixiv, OnlyFans, Erome, and Long Videos in a fast Liquid Glass feed."),
         Triple("Smart Taste Engine", "Learns What You Love", "Like, loop, or hide any tag. Your personal algorithm adapts across every platform in real time."),
         Triple("Precision Gestures", "Control Every Frame", "Hold & drag left/right to scrub with live preview. Hold still for 2x speed, pull down to lock 2x, double-tap center to Like or edges to Skip."),
         Triple("Private & Synced", "AES-256-GCM Encrypted", "Your likes, follows, accounts, and offline vault are encrypted on-device and synced seamlessly between iOS and Android.")
@@ -421,7 +421,6 @@ fun WelcomeOnboardingView(onContinue: () -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         BrandLogoX(24.dp)
                         BrandLogoRule34(24.dp)
-                        BrandLogoInstagram(24.dp)
                         BrandLogoOnlyFans(24.dp)
                         BrandLogoErome(24.dp)
                     }
