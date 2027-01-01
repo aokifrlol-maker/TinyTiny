@@ -204,6 +204,21 @@ final class OfflineManager: ObservableObject {
             }
         }
 
+        if rawCandidates.isEmpty && (gif.isRule34VideoPost || (gif.sourceUrl ?? gif.permalink ?? "").lowercased().contains("rule34video.com/video/")) {
+            if let resolvedURL = await Rule34VideoAPI.shared.resolveVideo(for: gif, hd: hd) {
+                var all = [resolvedURL]
+                for extra in MediaMetaRegistry.extraVideoURLs(for: gif.id) {
+                    if let u = URL(string: extra), !all.contains(u) { all.append(u) }
+                }
+                rawCandidates = all
+            }
+        }
+
+        // Route video candidates so .webm (VPS webm2mp4) and downloads.fanbox.cc (VPS proxy) download cleanly
+        if !gif.isImage {
+            rawCandidates = rawCandidates.map { MediaRoutingPrefs.routeVideoURL($0) }
+        }
+
         // Always prefer direct downloadable MP4/MOV/M4V/image URLs before any .m3u8 playlist
         let directCandidates = rawCandidates.filter { !$0.absoluteString.lowercased().contains(".m3u8") }
         let candidates = directCandidates.isEmpty ? rawCandidates : directCandidates
@@ -452,12 +467,42 @@ final class OfflineManager: ObservableObject {
         return items.count
     }
 
+    private func fetchCloudVaultIDs(licenseKey: String) async -> Set<String> {
+        guard !licenseKey.isEmpty,
+              let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/vault/list") else {
+            return []
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue(licenseKey, forHTTPHeaderField: "X-License-Key")
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse,
+              http.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (obj["ok"] as? Bool) == true,
+              let items = obj["items"] as? [[String: Any]] else {
+            return []
+        }
+        var ids = Set<String>()
+        for item in items {
+            if let vid = (item["id"] as? String) ?? (item["vaultId"] as? String) ?? (item["vault_id"] as? String),
+               !vid.isEmpty {
+                ids.insert(vid)
+            }
+        }
+        return ids
+    }
+
     func backupVaultToCloud() async -> (uploaded: Int, failed: Int) {
         let key = LicenseManager.shared.status.licenseKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty,
               let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/vault/upload") else {
             return (0, 0)
         }
+        let existingRemoteIDs = await fetchCloudVaultIDs(licenseKey: key)
         let downloaded = UserStore.shared.data.downloaded
         var uploaded = 0
         var failed = 0
@@ -467,15 +512,17 @@ final class OfflineManager: ObservableObject {
             let ext = localURL.pathExtension.lowercased()
             guard ext == "mp4" || ext == "mov" || ext == "m4v" else { continue }
 
-            let fileData: Data? = await Task.detached(priority: .utility) {
-                try? Data(contentsOf: localURL, options: [.mappedIfSafe])
-            }.value
-            guard let fileData, !fileData.isEmpty else {
+            let vaultId = Self.safeFileStem(for: gif.id)
+            if existingRemoteIDs.contains(vaultId) {
+                continue
+            }
+
+            let fileSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard fileSize > 0 else {
                 failed += 1
                 continue
             }
 
-            let vaultId = Self.safeFileStem(for: gif.id)
             let rawTitle = (gif.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
                 ? gif.title!
                 : (gif.author ?? "Saved Video")
@@ -488,14 +535,14 @@ final class OfflineManager: ObservableObject {
 
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
-            req.timeoutInterval = 120
+            req.timeoutInterval = 180
             req.setValue(key, forHTTPHeaderField: "X-License-Key")
             req.setValue(vaultId, forHTTPHeaderField: "X-Vault-Id")
             req.setValue(cleanTitle, forHTTPHeaderField: "X-Vault-Title")
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
 
             do {
-                let (respData, resp) = try await session.upload(for: req, from: fileData)
+                let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: localURL)
                 if let http = resp as? HTTPURLResponse,
                    (200..<300).contains(http.statusCode),
                    let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],

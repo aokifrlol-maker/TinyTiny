@@ -13,6 +13,7 @@ struct OFCreator: Codable, Identifiable, Hashable {
     let videoCount: Int?
     let imageCount: Int?
     let gender: String?
+    var banner: String? = nil
     let creatorTags: [String]?
 
     var displayTitle: String {
@@ -27,7 +28,8 @@ struct OFCreator: Codable, Identifiable, Hashable {
     }
 
     var headerURL: URL? {
-        URL(string: "https://img.cum.st/creator/\(service ?? "onlyfans")/\(id)/header.webp")
+        if let banner, !banner.isEmpty, let url = URL(string: banner) { return url }
+        return URL(string: "https://img.cum.st/creator/\(service ?? "onlyfans")/\(id)/banner.webp")
     }
 }
 

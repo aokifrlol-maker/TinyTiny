@@ -242,7 +242,7 @@ actor Rule34API {
         return cs
     }()
 
-    private var tasteTagPages: [String: Int] = [:]
+    private var filteredPageOffsets: [String: [Int: Int]] = [:]
     private var savedTagPages: [String: Int] = [:]
     private var exhaustedSavedTags: Set<String> = []
 
@@ -310,6 +310,7 @@ actor Rule34API {
     /// Live tag autocomplete from `https://api.rule34.xxx/autocomplete.php?q=...` (R5: proper percent-encoding + HTML entity decode).
     func autocomplete(_ rawQuery: String) async -> [Rule34TagSuggestion] {
         let tags = Self.parseTags(rawQuery)
+        let prefix = tags.last?.hasPrefix("-") == true ? "-" : ""
         let activeWord = (tags.last ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         guard !activeWord.isEmpty,
               let encoded = activeWord.addingPercentEncoding(withAllowedCharacters: Self.queryValueAllowed),
@@ -321,8 +322,8 @@ actor Rule34API {
             let decoded = (try? JSONDecoder().decode([Rule34TagSuggestion].self, from: data)) ?? []
             return decoded.map { item in
                 Rule34TagSuggestion(
-                    label: Self.decodeHTMLEntities(item.label),
-                    value: Self.decodeHTMLEntities(item.value)
+                    label: prefix + Self.decodeHTMLEntities(item.label),
+                    value: prefix + Self.decodeHTMLEntities(item.value)
                 )
             }
         } catch {
@@ -361,19 +362,21 @@ actor Rule34API {
         let isFirstPage = (after == nil)
         let page = Int(after ?? "0") ?? 0
         if isFirstPage {
-            tasteTagPages.removeAll()
             savedTagPages.removeAll()
+            filteredPageOffsets.removeAll()
             exhaustedSavedTags.removeAll()
         }
 
         let cleanQuery = Self.parseTags(tag ?? "").joined(separator: " ")
+        let requiresBooru = cleanQuery.split(separator: " ").contains { $0 == "sound" || $0.hasPrefix("score:") }
+        if requiresBooru && subChannel == .r34Video { return GoonedFeedResponse(posts: [], after: nil) }
 
         switch subChannel {
         case .all:
             if cleanQuery.isEmpty {
                 // Blend Rule34.xxx + Rule34Video.com (capped at 2.0s so Rule34 All never stalls)
                 async let r34Task = fetchFeed(tag: nil, sort: sort, after: after, credentials: credentials)
-                async let vidTask = fetchRule34VideoWithTimeout(query: nil, sort: sort, page: page + 1, seconds: 2.0)
+                async let vidTask = requiresBooru ? [] : fetchRule34VideoWithTimeout(query: nil, sort: sort, page: page + 1, seconds: 2.0)
                 let (r34Resp, vidPosts) = await (r34Task, vidTask)
                 var merged: [Gif] = []
                 var seen = Set<String>()
@@ -392,7 +395,7 @@ actor Rule34API {
             } else {
                 // Specific search: run Rule34.xxx + Rule34Video search in parallel (2.0s cap on R34Video)
                 async let r34Task = fetchFeed(tag: cleanQuery, sort: sort, after: after, credentials: credentials)
-                async let vidTask = fetchRule34VideoWithTimeout(query: cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
+                async let vidTask = requiresBooru ? [] : fetchRule34VideoWithTimeout(query: cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
                 let (r34Resp, vidPosts) = await (r34Task, vidTask)
                 var merged: [Gif] = []
                 var seen = Set<String>()
@@ -419,8 +422,8 @@ actor Rule34API {
 
         case .videos:
             // Primary: rule34video.com HD MP4s (2.0s cap) + rule34.xxx .mp4 videos
-            let mp4Query = cleanQuery.isEmpty ? "mp4" : "\(cleanQuery) mp4"
-            async let vidTask = fetchRule34VideoWithTimeout(query: cleanQuery.isEmpty ? nil : cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
+            let mp4Query = cleanQuery.isEmpty ? "video" : "\(cleanQuery) video"
+            async let vidTask = requiresBooru ? [] : fetchRule34VideoWithTimeout(query: cleanQuery.isEmpty ? nil : cleanQuery, sort: sort, page: page + 1, seconds: 2.0)
             async let r34Mp4Task = fetchFeed(tag: mp4Query, sort: sort, after: after, credentials: credentials)
             let (vidPosts, r34Resp) = await (vidTask, r34Mp4Task)
             var merged: [Gif] = []
@@ -431,7 +434,8 @@ actor Rule34API {
                 if i < vidPosts.count, seen.insert(vidPosts[i].id).inserted { merged.append(vidPosts[i]) }
                 if i < r34Videos.count, seen.insert(r34Videos[i].id).inserted { merged.append(r34Videos[i]) }
             }
-            return GoonedFeedResponse(posts: merged, after: merged.isEmpty ? nil : "\(page + 1)")
+            let next = merged.isEmpty ? r34Resp.after : "\(page + 1)"
+            return GoonedFeedResponse(posts: merged, after: next)
 
         case .animated:
             let animQuery = cleanQuery.isEmpty ? "animated" : "\(cleanQuery) animated"
@@ -512,8 +516,7 @@ actor Rule34API {
             }()
 
             if let tTag = activeTasteTag {
-                let tPage = tasteTagPages[tTag] ?? 0
-                tasteTagPages[tTag] = tPage + 1
+                let tPage = page / tasteTags.count
                 async let tasteFetch = fetchDirectRule34XXX(
                     tag: tTag,
                     blockedTags: blocked,
@@ -615,9 +618,10 @@ actor Rule34API {
         }
         let tagString = tagParts.joined(separator: " ")
 
-        let effectivePage = (sort == "random" && page == 0) ? Int.random(in: 0...29) : page
-        let posts = await fetchRule34XXXPage(tagString: tagString, pid: effectivePage, aiMode: aiMode, credentials: credentials)
-        if posts.isEmpty && sort == "random" && page == 0 && effectivePage != 0 {
+        let effectivePage = sort == "random" ? Int.random(in: 0...29) : (filteredPageOffsets[tagString]?.removeValue(forKey: page) ?? page)
+        let posts = await fetchRule34XXXPage(tagString: tagString, pid: effectivePage, aiMode: aiMode, credentials: credentials,
+                                           logicalPage: sort == "random" ? nil : page)
+        if posts.isEmpty && sort == "random" && effectivePage != 0 {
             return await fetchRule34XXXPage(tagString: tagString, pid: 0, aiMode: aiMode, credentials: credentials)
         }
         return posts
@@ -627,7 +631,8 @@ actor Rule34API {
         tagString: String,
         pid: Int,
         aiMode: String,
-        credentials: Rule34Credentials
+        credentials: Rule34Credentials,
+        logicalPage: Int? = nil
     ) async -> [Gif] {
         var comps = URLComponents(string: "https://api.rule34.xxx/index.php")
         comps?.queryItems = [
@@ -645,13 +650,21 @@ actor Rule34API {
 
         do {
             let (data, _) = try await session.data(from: url)
-            return parseGelbooruStyleJSON(
+            let posts = parseGelbooruStyleJSON(
                 data: data,
                 sourcePrefix: "r34",
                 siteDomain: "rule34.xxx",
                 basePermalink: "https://rule34.xxx/index.php?page=post&s=view&id=",
                 aiMode: aiMode
             )
+            guard let logicalPage else { return posts }
+            if pid != logicalPage { filteredPageOffsets[tagString, default: [:]][logicalPage + 1] = pid + 1 }
+            guard posts.isEmpty, let raw = try? JSONSerialization.jsonObject(with: data) else { return posts }
+            let rows = raw as? [Any] ?? (raw as? [String: Any])?["post"] as? [Any] ?? []
+            guard !rows.isEmpty else { return [] }
+            filteredPageOffsets[tagString, default: [:]][logicalPage + 1] = pid + 2
+            return await fetchRule34XXXPage(tagString: tagString, pid: pid + 1, aiMode: aiMode,
+                                            credentials: credentials)
         } catch {
             return []
         }
@@ -668,7 +681,8 @@ actor Rule34API {
             negs.append("-ai_generated")
         }
         let negBlock = negs.joined(separator: " ")
-        let yandeTags = (tag.isEmpty ? "order:score rating:e" : "\(tag) rating:e") + (negBlock.isEmpty ? "" : " \(negBlock)")
+        let yandeQuery = tag.split(separator: " ").filter { !$0.hasPrefix("score:") && !$0.hasPrefix("sort:") }.joined(separator: " ")
+        let yandeTags = (yandeQuery.isEmpty ? "order:score rating:e" : "\(yandeQuery) rating:e") + (negBlock.isEmpty ? "" : " \(negBlock)")
         let gelTags = (tag.isEmpty ? "-rating:safe -rating:questionable" : "\(tag) -rating:safe -rating:questionable") + (negBlock.isEmpty ? "" : " \(negBlock)")
 
         async let yandeTask: [Gif] = {
@@ -772,13 +786,10 @@ actor Rule34API {
             let lower = fileUrl.lowercased().split(separator: "?").first.map(String.init) ?? fileUrl.lowercased()
             let sampleLower = sampleUrl.lowercased().split(separator: "?").first.map(String.init) ?? sampleUrl.lowercased()
 
-            // Filter out .webm posts (AVPlayer cannot play WebM)
+            // Route .webm posts through VPS /v1/media/webm2mp4 so iOS AVPlayer plays them as H.264 MP4
             let isWebm = lower.hasSuffix(".webm")
             let isMp4 = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || sampleLower.hasSuffix(".mp4")
-            if isWebm && !isMp4 {
-                continue
-            }
-            let isVideo = isMp4
+            let isVideo = isMp4 || isWebm
             let isGif = lower.hasSuffix(".gif")
             let isImage = !isWebm && (lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp"))
 
@@ -795,9 +806,14 @@ actor Rule34API {
 
             let splitTags = allTags.filter { !MediaMetaRegistry.isStopTag($0) }
 
-            let playableVideoUrl: String? = isMp4
-                ? ((lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl)
-                : nil
+            let playableVideoUrl: String?
+            if isMp4 {
+                playableVideoUrl = (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl
+            } else if isWebm {
+                playableVideoUrl = MediaRoutingPrefs.webmToMP4URLString(fileUrl)
+            } else {
+                playableVideoUrl = nil
+            }
             let sampleIsFastImg = !isGif && !isVideo && (sampleLower.hasSuffix(".jpg") || sampleLower.hasSuffix(".jpeg") || sampleLower.hasSuffix(".png") || sampleLower.hasSuffix(".webp"))
             let preferredImageUrl = isGif ? fileUrl : (sampleIsFastImg ? sampleUrl : fileUrl)
             let effectiveThumbUrl: String? = isVideo ? previewUrl : (previewUrl ?? preferredImageUrl)
@@ -878,8 +894,7 @@ actor Rule34API {
             let sampleLower = sampleUrl.lowercased().split(separator: "?").first.map(String.init) ?? sampleUrl.lowercased()
             let isWebm = lower.hasSuffix(".webm")
             let isMp4 = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov") || sampleLower.hasSuffix(".mp4")
-            if isWebm && !isMp4 { continue }
-            let isVideo = isMp4
+            let isVideo = isMp4 || isWebm
             let isGif = lower.hasSuffix(".gif")
             let isImage = !isWebm && (isGif || lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") || lower.hasSuffix(".webp"))
             guard isVideo || isImage else { continue }
@@ -909,9 +924,14 @@ actor Rule34API {
 
             let topTags = splitTags.prefix(8).map { "#\($0)" }.joined(separator: " ")
             let preferredImage = isGif ? fileUrl : sampleUrl
-            let playableVideoUrl: String? = isMp4
-                ? ((lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl)
-                : nil
+            let playableVideoUrl: String?
+            if isMp4 {
+                playableVideoUrl = (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")) ? fileUrl : sampleUrl
+            } else if isWebm {
+                playableVideoUrl = MediaRoutingPrefs.webmToMP4URLString(fileUrl)
+            } else {
+                playableVideoUrl = nil
+            }
             let effectiveThumbUrl: String? = isVideo ? previewUrl : (previewUrl ?? preferredImage)
             let mediaType: String = isVideo ? "video" : (isGif ? "gif" : "image")
 
@@ -946,10 +966,7 @@ actor Rule34API {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("//") { s = "https:\(s)" }
         else if s.hasPrefix("http://") { s = "https://" + s.dropFirst(7) }
-        if URL(string: s) == nil, let escaped = s.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) {
-            return escaped
-        }
-        return s
+        return URL(string: s)?.absoluteString ?? s
     }
 }
 
@@ -958,7 +975,7 @@ actor Rule34API {
 actor Rule34VideoAPI {
     static let shared = Rule34VideoAPI()
 
-    private var resolvedCache: [String: URL] = [:]
+    private var resolvedCache: [String: (url: URL, saved: Date)] = [:]
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -978,6 +995,21 @@ actor Rule34VideoAPI {
         let cleanedQuery = Self.cleanSearchQuery(query)
         let aiMode = await MainActor.run { UserStore.shared.data.r34AiFilterMode }
 
+        let catalog = await fetchVPS(path: "feed", params: [
+            URLQueryItem(name: "q", value: cleanedQuery),
+            URLQueryItem(name: "sort", value: sort),
+            URLQueryItem(name: "page", value: String(p))
+        ])
+        if let items = catalog?["items"] as? [[String: Any]] {
+            let posts = items.compactMap { item -> Gif? in
+                guard let id = item["id"] as? String, let source = item["pageUrl"] as? String,
+                      let title = item["title"] as? String, let thumb = item["thumbUrl"] as? String,
+                      !thumb.isEmpty else { return nil }
+                return makePost(id: id, title: title, thumb: thumb, source: source,
+                                duration: parseDuration(item["durationText"] as? String), views: 0, aiMode: aiMode)
+            }
+            if !posts.isEmpty { return sort == "random" ? posts.shuffled() : posts }
+        }
         let urlString: String
         if !cleanedQuery.isEmpty,
            let encoded = cleanedQuery.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
@@ -1000,7 +1032,7 @@ actor Rule34VideoAPI {
             case "hot", "trending":
                 urlString = p <= 1 ? "https://rule34video.com/most-popular/" : "https://rule34video.com/most-popular/\(p)/"
             case "random":
-                let rp = p <= 1 ? Int.random(in: 1...20) : p
+                let rp = Int.random(in: 1...20)
                 urlString = rp <= 1 ? "https://rule34video.com/latest-updates/" : "https://rule34video.com/latest-updates/\(rp)/"
             default:
                 urlString = p <= 1 ? "https://rule34video.com/latest-updates/" : "https://rule34video.com/latest-updates/\(p)/"
@@ -1035,7 +1067,7 @@ actor Rule34VideoAPI {
     private func parseListingHTML(_ html: String, aiMode: String) -> [Gif] {
         // Match video cards linking to https://rule34video.com/video/{id}/{slug}/
         guard let cardRegex = try? NSRegularExpression(
-            pattern: #"<a[^>]+href="(https://rule34video\.com/video/(\d+)/[^"]*)"[^>]*>([\s\S]*?)</a>"#,
+            pattern: #"<a[^>]+href="((?:https://rule34video\.com)?/video/(\d+)/[^"]*)"[^>]*>([\s\S]*?)</a>"#,
             options: [.caseInsensitive]
         ) else { return [] }
 
@@ -1045,7 +1077,8 @@ actor Rule34VideoAPI {
         var posts: [Gif] = []
 
         for m in matches {
-            let pageUrl = ns.substring(with: m.range(at: 1))
+            let href = ns.substring(with: m.range(at: 1))
+            let pageUrl = href.hasPrefix("/") ? "https://rule34video.com" + href : href
             let vidId = ns.substring(with: m.range(at: 2))
             guard seen.insert(vidId).inserted else { continue }
             let inner = ns.substring(with: m.range(at: 3))
@@ -1056,13 +1089,6 @@ actor Rule34VideoAPI {
                 ?? firstCapture(#"alt="([^"]+)""#, in: inner)
                 ?? "Rule34Video #\(vidId)"
             let title = Rule34API.decodeHTMLEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-
-            // AI filter check on title
-            let titleLower = title.lowercased()
-            let titleTags = titleLower.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted).filter { !$0.isEmpty }
-            if aiMode == "hide" && (titleLower.contains("[ai]") || titleLower.contains("ai generated") || !Set(titleTags).isDisjoint(with: Rule34API.aiBlockTags)) {
-                continue
-            }
 
             // Poster image from data-original / data-webp / src
             let rawThumb = firstCapture(#"data-original="(https?://[^"]+)""#, in: inner)
@@ -1078,43 +1104,80 @@ actor Rule34VideoAPI {
             let viewsStr = firstCapture(#"class="[^"]*views[^"]*"[^>]*>\s*([0-9.,KkMm]+)"#, in: inner)
             let upvotes = parseCompactInt(viewsStr)
 
-            let postId = "r34v_\(vidId)"
-            if !titleTags.isEmpty {
-                MediaMetaRegistry.register(postId: postId, tags: Array(titleTags.prefix(12)), creatorName: "rule34video")
+            if let post = makePost(id: "r34v_\(vidId)", title: title, thumb: thumb, source: pageUrl,
+                                   duration: duration, views: upvotes, aiMode: aiMode) {
+                posts.append(post)
             }
-
-            posts.append(
-                Gif(
-                    id: postId,
-                    title: title,
-                    author: "rule34video",
-                    subreddit: "rule34video.com",
-                    upvotes: upvotes,
-                    duration: duration,
-                    width: 1280,
-                    height: 720,
-                    mediaType: "video",
-                    mediaUrl: nil, // Lazy resolved via Rule34VideoAPI.shared.resolveVideo(for:)
-                    muxedUrl: nil,
-                    muxedUrlHd: nil,
-                    hlsUrl: nil,
-                    posterUrl: thumb,
-                    thumbnailUrl: thumb,
-                    sourceUrl: pageUrl,
-                    permalink: pageUrl,
-                    createdUtc: nil
-                )
-            )
         }
         return posts
     }
 
+    private func makePost(id: String, title: String, thumb: String, source: String, duration: Double?, views: Int?, aiMode: String) -> Gif? {
+        // AI filter check on title
+        let titleLower = title.lowercased()
+        let titleTags = titleLower.components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_")).inverted).filter { !$0.isEmpty }
+        let isAI = titleLower.contains("[ai]") || titleLower.contains("ai generated") || !Set(titleTags).isDisjoint(with: Rule34API.aiBlockTags)
+        if (aiMode == "hide" && isAI) || (aiMode == "only" && !isAI) {
+            return nil
+        }
+
+        if !titleTags.isEmpty {
+            MediaMetaRegistry.register(postId: id, tags: Array(titleTags.prefix(12)), creatorName: "rule34video")
+        }
+
+        return Gif(
+            id: id,
+            title: title,
+            author: "rule34video",
+            subreddit: "rule34video.com",
+            upvotes: views,
+            duration: duration,
+            width: 1280,
+            height: 720,
+            mediaType: "video",
+            mediaUrl: nil, // Lazy resolved via Rule34VideoAPI.shared.resolveVideo(for:)
+            muxedUrl: nil,
+            muxedUrlHd: nil,
+            hlsUrl: nil,
+            posterUrl: thumb,
+            thumbnailUrl: thumb,
+            sourceUrl: source,
+            permalink: source,
+            createdUtc: nil
+        )
+    }
+
+    private func fetchVPS(path: String, params: [URLQueryItem]) async -> [String: Any]? {
+        var components = URLComponents(string: "\(LicenseManager.defaultServerURL)/v1/r34video/\(path)")
+        components?.queryItems = params
+        guard let url = components?.url, let (data, _) = try? await session.data(from: url) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    func invalidateCache(for postId: String) {
+        resolvedCache.removeValue(forKey: postId)
+    }
+
     /// Direct MP4 resolution via `flashvars` + yt-dlp KVS de-obfuscation.
-    func resolveVideo(for post: Gif, hd: Bool = true) async -> URL? {
-        if let cached = resolvedCache[post.id] { return cached }
+    func resolveVideo(for post: Gif, hd: Bool = true, forceRefresh: Bool = false) async -> URL? {
+        if forceRefresh {
+            resolvedCache.removeValue(forKey: post.id)
+        } else if let cached = resolvedCache[post.id], Date().timeIntervalSince(cached.saved) < 900 {
+            return cached.url
+        }
         guard let pageStr = post.permalink ?? post.sourceUrl,
               let url = URL(string: pageStr) else { return nil }
 
+        let response = await fetchVPS(path: "resolve", params: [
+            URLQueryItem(name: "url", value: pageStr),
+            URLQueryItem(name: "force", value: forceRefresh ? "1" : "0")
+        ])
+        if let streams = response?["streams"] as? [String],
+           let best = streams.compactMap({ URL(string: $0) }).first(where: { $0.scheme == "https" }) {
+            resolvedCache[post.id] = (best, Date())
+            MediaMetaRegistry.register(postId: post.id, extraVideoURLs: streams)
+            return best
+        }
         do {
             let (data, _) = try await session.data(from: url)
             guard let html = String(data: data, encoding: .utf8) else { return nil }
@@ -1149,7 +1212,7 @@ actor Rule34VideoAPI {
             }
 
             // Fallback: direct get_file / .mp4 links in HTML (download buttons or <source>)
-            if let mp4Regex = try? NSRegularExpression(pattern: #"(https://rule34video\.com/get_file/[^"'<\s]+\.mp4[^"'<\s]*)"#, options: [.caseInsensitive]) {
+            if candidates.isEmpty, let mp4Regex = try? NSRegularExpression(pattern: #"(https://rule34video\.com/get_file/[^"'<\s]+\.mp4[^"'<\s]*)"#, options: [.caseInsensitive]) {
                 let ns = html as NSString
                 for m in mp4Regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
                     let u = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
@@ -1187,7 +1250,7 @@ actor Rule34VideoAPI {
             }
 
             if let bestStr = allStrings.first, let bestURL = URL(string: bestStr) {
-                resolvedCache[post.id] = bestURL
+                resolvedCache[post.id] = (bestURL, Date())
                 if resolvedCache.count > 300, let firstKey = resolvedCache.keys.first {
                     resolvedCache.removeValue(forKey: firstKey)
                 }
@@ -1245,9 +1308,7 @@ actor Rule34VideoAPI {
         let backStr = String(modChars[center...])
 
         let diffStr: String
-        if let front = Int64(frontStr), let back = Int64(backStr) {
-            diffStr = String(4 * abs(front - back))
-        } else if let front = Decimal(string: frontStr), let back = Decimal(string: backStr) {
+        if let front = Decimal(string: frontStr), let back = Decimal(string: backStr) {
             let diff = (front >= back ? front - back : back - front) * Decimal(4)
             diffStr = NSDecimalNumber(decimal: diff).stringValue
         } else {

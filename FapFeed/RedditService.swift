@@ -48,11 +48,11 @@ final class RedditPersonalAPI {
 
     /// Strictly shows posts from subreddits the user has joined on Reddit.
     func followingFeed(after: String?) async throws -> GoonedFeedResponse {
-        try await fetchListing(oauthPath: "/best", webPath: "/.json", after: after)
+        try await fetchListing(oauthPath: "/hot", webPath: "/.json", after: after)
     }
 
     func popularFeed(after: String?) async throws -> GoonedFeedResponse {
-        try await followingFeed(after: after)
+        try await fetchListing(oauthPath: "/r/popular/hot", webPath: "/r/popular/hot.json", after: after)
     }
 
     private static let pathSegmentAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
@@ -73,7 +73,7 @@ final class RedditPersonalAPI {
 
     private func fullWebCookieHeader(fallback: RedditAccountSession) async -> String {
         let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
-        let rd = cookies.filter { $0.domain.lowercased().contains("reddit.com") && !$0.value.isEmpty }
+        let rd = cookies.filter { ($0.domain == "reddit.com" || $0.domain.hasSuffix(".reddit.com")) && !$0.value.isEmpty }
         var map: [String: String] = ["over18": "1"]
         for c in rd { map[c.name] = c.value }
         if !fallback.redditSessionCookie.isEmpty && map["reddit_session"] == nil { map["reddit_session"] = fallback.redditSessionCookie }
@@ -81,27 +81,28 @@ final class RedditPersonalAPI {
         return map.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
     }
 
+    @MainActor
     private func refreshTokenV2IfNeeded(session rd: RedditAccountSession) async -> String? {
-        guard let url = URL(string: "https://www.reddit.com/") else { return nil }
-        let cookieStr = await fullWebCookieHeader(fallback: rd)
-        var req = URLRequest(url: url)
-        req.setValue(Self.mobileUA, forHTTPHeaderField: "User-Agent")
-        req.setValue(cookieStr, forHTTPHeaderField: "Cookie")
-        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-        guard let (_, resp) = try? await session.data(for: req),
-              let http = resp as? HTTPURLResponse else { return nil }
-        let headerFields = http.allHeaderFields.reduce(into: [String: String]()) { acc, pair in
-            if let k = pair.key as? String, let v = pair.value as? String { acc[k] = v }
-        }
-        let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: url)
-        if let token = parsedCookies.first(where: { $0.name == "token_v2" && !$0.value.isEmpty })?.value {
-            await MainActor.run {
-                var updated = UserStore.shared.data.redditSession
-                updated.tokenV2 = token
-                UserStore.shared.data.redditSession = updated
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let view = WKWebView(frame: .zero)
+        defer { view.stopLoading() }
+        for attempt in 0...40 {
+            let cookies = await store.allCookies()
+            if let token = cookies.first(where: {
+                ($0.domain == "reddit.com" || $0.domain.hasSuffix(".reddit.com")) &&
+                $0.name == "token_v2" && !$0.value.isEmpty && $0.value != rd.tokenV2
+            })?.value {
+                var active = UserStore.shared.data.redditSession
+                guard active.username == rd.username, active.isConnected else { return nil }
+                active.tokenV2 = token
+                UserStore.shared.data.redditSession = active
                 UserStore.shared.saveNow()
+                return token
             }
-            return token
+            if attempt == 0, let url = URL(string: "https://www.reddit.com/") {
+                view.load(URLRequest(url: url))
+            }
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return nil }
         }
         return nil
     }
@@ -292,7 +293,7 @@ final class RedditPersonalAPI {
 
     private static func vpsRedditMuxURL(for rawURL: String) -> String? {
         let lower = rawURL.lowercased()
-        guard lower.contains("v.redd.it/"), lower.contains("dash_"), lower.contains(".mp4") else {
+        guard lower.contains("v.redd.it/"), (lower.contains("/dash_") || lower.contains("/cmaf_")), lower.contains(".mp4") else {
             return nil
         }
         var allowed = CharacterSet.urlQueryAllowed
@@ -409,6 +410,13 @@ final class RedditPersonalAPI {
         // 4. Direct URL (mp4 / gifv / image — strip ?query before extension check!)
         let rawURL = ((node["url_overridden_by_dest"] as? String) ?? (node["url"] as? String) ?? "")
             .replacingOccurrences(of: "&amp;", with: "&")
+        if let url = URL(string: rawURL), let host = url.host?.lowercased(),
+           ["redgifs.com", "www.redgifs.com"].contains(host),
+           url.pathComponents.count >= 3, ["watch", "ifr"].contains(url.pathComponents[1]),
+           let id = url.pathComponents.last, id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+            let video = "\(LicenseManager.defaultServerURL)/v1/media/redgifs?play=1&id=\(id)"
+            return ExtractedMedia(isImage: false, primaryURL: video, sdURL: video, hdURL: video, hlsURL: nil, extraVideos: [video], galleryItems: [], width: nil, height: nil, duration: nil)
+        }
         let lower = rawURL.lowercased()
         let baseNoQuery = String(rawURL.split(separator: "?", maxSplits: 1).first ?? Substring(rawURL))
         let pathOnly = baseNoQuery.lowercased()
@@ -444,7 +452,7 @@ final class RedditPersonalAPI {
     static func clearCookies() async {
         let store = WKWebsiteDataStore.default().httpCookieStore
         let all = await store.allCookies()
-        for c in all where c.domain.lowercased().contains("reddit.com") {
+        for c in all where (c.domain == "reddit.com" || c.domain.hasSuffix(".reddit.com")) {
             await store.deleteCookie(c)
         }
     }
@@ -743,7 +751,7 @@ private struct RedditLoginWebView: UIViewRepresentable {
             defer { isCheckingCookies = false }
 
             let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-            let rdCookies = cookies.filter { $0.domain.lowercased().contains("reddit.com") && !$0.value.isEmpty }
+            let rdCookies = cookies.filter { ($0.domain == "reddit.com" || $0.domain.hasSuffix(".reddit.com")) && !$0.value.isEmpty }
             let sessionVal = rdCookies.first(where: { $0.name == "reddit_session" })?.value ?? ""
             let tokenVal = rdCookies.first(where: { $0.name == "token_v2" })?.value ?? ""
             guard !sessionVal.isEmpty || !tokenVal.isEmpty else { return }

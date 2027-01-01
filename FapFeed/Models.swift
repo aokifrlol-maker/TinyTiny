@@ -64,6 +64,15 @@ final class MediaRoutingPrefs: @unchecked Sendable {
         lock.unlock()
     }
 
+    static func webmToMP4URLString(_ rawURL: String) -> String {
+        let base = LicenseManager.defaultServerURL
+        if rawURL.hasPrefix(base) { return rawURL }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        guard let encoded = rawURL.addingPercentEncoding(withAllowedCharacters: allowed) else { return rawURL }
+        return "\(base)/v1/media/webm2mp4?url=\(encoded)"
+    }
+
     static func routeVideoURL(_ url: URL) -> URL {
         if url.isFileURL { return url }
         let raw = url.absoluteString
@@ -71,16 +80,34 @@ final class MediaRoutingPrefs: @unchecked Sendable {
         if raw.hasPrefix(base) { return url }
         guard raw.hasPrefix("http://") || raw.hasPrefix("https://") else { return url }
 
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else { return url }
+
+        let lowerRaw = raw.lowercased()
+        let lowerNoQuery = lowerRaw.split(separator: "?").first.map(String.init) ?? lowerRaw
+        let ext = url.pathExtension.lowercased()
+
+        // 1. iOS AVPlayer has no WebM decoder — always transcode .webm via VPS /v1/media/webm2mp4
+        if ext == "webm" || lowerNoQuery.hasSuffix(".webm") {
+            return URL(string: "\(base)/v1/media/webm2mp4?url=\(encoded)") ?? url
+        }
+
+        // 2. AVURLAsset strips Cookie headers in AVURLAssetHTTPHeaderFieldsKey — route downloads.fanbox.cc
+        // through our VPS proxy (which forwards X-Upstream-Cookie: FANBOXSESSID=...)
+        let host = url.host?.lowercased() ?? ""
+        if (host.contains("downloads.fanbox.cc") || host.contains("fanbox.cc")),
+           !PixivSessionCache.fanboxSessId.isEmpty {
+            return URL(string: "\(base)/v1/media/proxy?url=\(encoded)") ?? url
+        }
+
         let prefs = shared
         let useDataSaver = prefs.dataSaverStream || (prefs.autoDataSaverOnCellular && prefs.isOnCellular)
         let usePrivacyProxy = prefs.privacyMediaProxy
         guard useDataSaver || usePrivacyProxy else { return url }
 
-        var allowed = CharacterSet.urlQueryAllowed
-        allowed.remove(charactersIn: "&+=?#")
-        guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed) else { return url }
-
-        if useDataSaver && url.pathExtension.lowercased() == "mp4" {
+        let isStreamPlaylist = ext == "m3u8" || lowerRaw.contains(".m3u8")
+        if useDataSaver && !isStreamPlaylist && (ext == "mp4" || ext.isEmpty || lowerRaw.contains("/get_file/") || lowerRaw.contains("eporner.com")) {
             return URL(string: "\(base)/v1/media/faststart?quality=720&url=\(encoded)") ?? url
         }
         if usePrivacyProxy {
@@ -175,9 +202,10 @@ struct Gif: Codable, Identifiable, Hashable {
             return ""
         }
 
-        // Unwrap Worker media proxy, faststart, and reddit-mux endpoints
+        // Unwrap Worker media proxy, faststart, webm2mp4, and reddit-mux endpoints
         if lowerPath.hasSuffix("/v1/media/proxy")
             || lowerPath.hasSuffix("/v1/media/faststart")
+            || lowerPath.hasSuffix("/v1/media/webm2mp4")
             || lowerPath.hasSuffix("/v1/media/reddit-mux") {
             if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                let innerRaw = comps.queryItems?.first(where: { $0.name == "url" || $0.name == "video" })?.value,
@@ -314,11 +342,20 @@ struct Gif: Codable, Identifiable, Hashable {
         if lower.contains("redgifs.com/watch/") || lower.contains("redgifs.com/ifr/") {
             return false
         }
-        if ["mp4", "mov", "m4v", "m3u8"].contains(pathExt) || lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m4v") || lower.contains(".m3u8") {
+        if lower.contains("/v1/pixiv/ugoira")
+            || lower.contains("pixiv/ugoira")
+            || lower.contains("/v1/media/webm2mp4")
+            || lower.contains("/v1/media/faststart")
+            || lower.contains("/v1/media/reddit-mux") {
+            return true
+        }
+        if ["mp4", "mov", "m4v", "m3u8", "webm"].contains(pathExt)
+            || lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m4v")
+            || lower.contains(".m3u8") || lower.contains(".webm") {
             return true
         }
         // Some CDN video URLs don't end in .mp4 (e.g. X/Reddit v.redd.it without ext)
-        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/") || lower.contains("/v1/pixiv/ugoira") || lower.contains("pixiv/ugoira")
+        return lower.contains("video.twimg.com") || lower.contains("v.redd.it") || lower.contains("eporner.com") || lower.contains("phncdn.com") || lower.contains("xhcdn.com") || lower.contains("sb-cd.com") || lower.contains("xvideos-cdn.com") || lower.contains("rule34video.com/get_file/")
     }
 
     private static func isRenderableImageURLString(_ s: String) -> Bool {
@@ -342,6 +379,32 @@ struct Gif: Codable, Identifiable, Hashable {
         knownAspect ?? 1.0
     }
 
+    private static func extractVReddItID(from s: String) -> String? {
+        guard let u = URL(string: s),
+              let host = u.host?.lowercased(),
+              host.contains("v.redd.it") else { return nil }
+        let parts = u.path.split(separator: "/").map(String.init)
+        guard let first = parts.first,
+              !first.isEmpty,
+              first.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }) else {
+            return nil
+        }
+        return first
+    }
+
+    private static func redditMuxFallbackURL(for rawURL: String) -> String? {
+        let lower = rawURL.lowercased()
+        guard lower.contains("v.redd.it/"),
+              (lower.contains("dash_") || lower.contains("cmaf_")),
+              lower.contains(".mp4") else { return nil }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        guard let encoded = rawURL.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else {
+            return nil
+        }
+        return "\(LicenseManager.defaultServerURL)/v1/media/reddit-mux?video=\(encoded)"
+    }
+
     private func remoteOrLocalVideoURLs(hd: Bool) -> [URL] {
         guard mediaType != "image" else { return [] }
         var urls: [URL] = []
@@ -352,19 +415,37 @@ struct Gif: Codable, Identifiable, Hashable {
         }
         // 2. Remote stream candidates (validated so .gif/.jpg/HTML never enter AVPlayer)
         // Prefer non-v.redd.it muxed MP4s (e.g. RedGIFs with audio) over silent v.redd.it embed previews;
-        // prefer HLS first on X posts and native v.redd.it videos (where DASH_*.mp4 is video-only).
+        // prefer HLS first on X posts and native v.redd.it videos (where DASH_/CMAF_*.mp4 is video-only).
         let hasNonVreddMuxed = [muxedUrlHd, muxedUrl].compactMap { $0 }.contains {
             !$0.isEmpty && !$0.lowercased().contains("v.redd.it")
         }
+
+        // Synthesize v.redd.it/<id>/HLSPlaylist.m3u8 and /v1/media/reddit-mux fallback when hlsUrl is missing
+        let rawVreddURL = [muxedUrlHd, muxedUrl, mediaUrl]
+            .compactMap { $0 }
+            .first { $0.lowercased().contains("v.redd.it/") }
+        let synthesizedHls: String? = {
+            if let hls = hlsUrl, !hls.isEmpty { return hls }
+            guard !hasNonVreddMuxed,
+                  let vredd = rawVreddURL,
+                  let vidId = Self.extractVReddItID(from: vredd) else { return nil }
+            return "https://v.redd.it/\(vidId)/HLSPlaylist.m3u8"
+        }()
+        let redditMuxFallback: String? = {
+            guard !hasNonVreddMuxed, let vredd = rawVreddURL else { return nil }
+            return Self.redditMuxFallbackURL(for: vredd)
+        }()
+
         var candidates: [String?]
-        if (isXPost || (hlsUrl?.contains("v.redd.it") == true && !hasNonVreddMuxed)), let hls = hlsUrl, !hls.isEmpty {
+        if (isXPost || (synthesizedHls?.lowercased().contains("v.redd.it") == true && !hasNonVreddMuxed)),
+           let hls = synthesizedHls, !hls.isEmpty {
             candidates = hd
-                ? [hls, muxedUrlHd, muxedUrl, mediaUrl]
-                : [hls, muxedUrl, muxedUrlHd, mediaUrl]
+                ? [hls, redditMuxFallback, muxedUrlHd, muxedUrl, mediaUrl]
+                : [hls, redditMuxFallback, muxedUrl, muxedUrlHd, mediaUrl]
         } else {
             candidates = hd
-                ? [muxedUrlHd, muxedUrl, mediaUrl, hlsUrl]
-                : [muxedUrl, muxedUrlHd, mediaUrl, hlsUrl]
+                ? [muxedUrlHd, muxedUrl, mediaUrl, synthesizedHls, redditMuxFallback]
+                : [muxedUrl, muxedUrlHd, mediaUrl, synthesizedHls, redditMuxFallback]
         }
         let extra = MediaMetaRegistry.extraVideoURLs(for: id)
         for u in extra { candidates.append(u) }
