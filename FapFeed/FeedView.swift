@@ -70,7 +70,20 @@ struct PlayerLayerView: UIViewRepresentable {
 enum MediaHeaders {
     static func headers(for url: URL, includeReferer: Bool = true) -> [String: String] {
         let host = url.host?.lowercased() ?? ""
+        let lowerAbs = url.absoluteString.lowercased()
         var h: [String: String] = ["User-Agent": Config.userAgent]
+        if host == URL(string: LicenseManager.defaultServerURL)?.host, url.path == "/v1/pixiv/ugoira" {
+            let session = PixivSessionCache.phpSessId
+            if !session.isEmpty { h["X-Pixiv-Session"] = session }
+        }
+        // Always forward Fanbox session cookie to our VPS proxy via X-Upstream-Cookie
+        // (AVURLAsset strips Cookie from AVURLAssetHTTPHeaderFieldsKey, but preserves X-Upstream-Cookie)
+        if lowerAbs.contains("/v1/media/proxy") && lowerAbs.contains("fanbox.cc") {
+            let fbSess = PixivSessionCache.fanboxSessId
+            if !fbSess.isEmpty {
+                h["X-Upstream-Cookie"] = "FANBOXSESSID=\(fbSess)"
+            }
+        }
         guard includeReferer else { return h }
         if host.contains("redgifs.com") {
             h["Referer"] = "https://www.redgifs.com/"
@@ -123,6 +136,7 @@ final class MediaImageLoader {
     static let shared = MediaImageLoader()
     private let cache = NSCache<NSString, UIImage>()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
+    private var inFlightWaiters: [String: Int] = [:]
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 20
@@ -147,14 +161,16 @@ final class MediaImageLoader {
     }
 
     /// R4: Decodes both static images (with optional downsampling) AND multi-frame animated GIF/WebP images via CGImageSource.
+    /// Caps animated GIFs to 60 frames at 540px (~40 MB max instead of ~560 MB Jetsam OOM).
     nonisolated private static func decodeImage(from data: Data, maxPixelSize: CGFloat?, staticOnly: Bool = false) -> UIImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else {
             return UIImage(data: data)
         }
         let frameCount = CGImageSourceGetCount(src)
+        let allowAnimated = !staticOnly && (maxPixelSize == nil || (maxPixelSize ?? 0) >= 600)
         // Multi-frame animated GIF / WebP decoding when rendering full media (not grid thumbnails)
-        if !staticOnly && frameCount > 1 && maxPixelSize == nil {
-            let maxFrames = min(frameCount, 120)
+        if allowAnimated && frameCount > 1 {
+            let maxFrames = min(frameCount, 60)
             let strideStep = max(1, frameCount / maxFrames)
             var frames: [UIImage] = []
             frames.reserveCapacity(maxFrames)
@@ -162,7 +178,7 @@ final class MediaImageLoader {
             let thumbOpts: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1080
+                kCGImageSourceThumbnailMaxPixelSize: 540
             ]
             var i = 0
             while i < frameCount && frames.count < maxFrames {
@@ -209,23 +225,54 @@ final class MediaImageLoader {
     }
 
     nonisolated private static func bitmapCost(of image: UIImage, fallback: Int) -> Int {
+        if let frames = image.images, frames.count > 1 {
+            var total = 0
+            for frame in frames {
+                if let cg = frame.cgImage {
+                    total += cg.bytesPerRow * cg.height
+                } else {
+                    let w = Int(frame.size.width * frame.scale)
+                    let h = Int(frame.size.height * frame.scale)
+                    total += max(1, w * h * 4)
+                }
+            }
+            return max(total, fallback)
+        }
         if let cg = image.cgImage {
             return cg.bytesPerRow * cg.height
         }
-        return fallback
+        let w = Int(image.size.width * image.scale)
+        let h = Int(image.size.height * image.scale)
+        let estimated = w * h * 4
+        return estimated > 0 ? estimated : fallback
     }
 
     func cached(_ url: URL, maxPixelSize: CGFloat? = nil, staticOnly: Bool = false) -> UIImage? {
         cache.object(forKey: cacheKey(for: url, maxPixelSize: maxPixelSize, staticOnly: staticOnly) as NSString)
     }
 
+    func cancelLoad(for url: URL, maxPixelSize: CGFloat? = nil, staticOnly: Bool = false) {
+        let key = cacheKey(for: url, maxPixelSize: maxPixelSize, staticOnly: staticOnly)
+        guard let count = inFlightWaiters[key] else { return }
+        if count <= 1 {
+            inFlightWaiters.removeValue(forKey: key)
+            inFlight[key]?.cancel()
+            inFlight.removeValue(forKey: key)
+        } else {
+            inFlightWaiters[key] = count - 1
+        }
+    }
+
     func load(_ url: URL, maxPixelSize: CGFloat? = nil, staticOnly: Bool = false) async -> UIImage? {
+        if Task.isCancelled { return nil }
         let key = cacheKey(for: url, maxPixelSize: maxPixelSize, staticOnly: staticOnly)
         if url.isFileURL {
             if let img = cache.object(forKey: key as NSString) { return img }
             let loaded: UIImage? = await Task.detached(priority: .utility) {
+                if Task.isCancelled { return nil }
                 guard let data = try? Data(contentsOf: url),
                       let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize, staticOnly: staticOnly) else { return nil }
+                if (rawImg.images?.count ?? 0) > 1 { return rawImg }
                 return await rawImg.byPreparingForDisplay() ?? rawImg
             }.value
             if let loaded {
@@ -235,42 +282,63 @@ final class MediaImageLoader {
             return nil
         }
         if let existing = cache.object(forKey: key as NSString) { return existing }
-        if let task = inFlight[key] { return await task.value }
 
-        let fetchURL = MediaRoutingPrefs.routeImageURL(url)
-        let isProxied = (fetchURL != url)
-        let task = Task.detached(priority: .utility) { [session, cache] () -> UIImage? in
-            let refererAttempts = isProxied ? [false] : [true, false]
-            for useReferer in refererAttempts {
-                var req = URLRequest(url: fetchURL)
-                for (k, v) in await MediaHeaders.headers(for: fetchURL, includeReferer: useReferer) {
-                    req.setValue(v, forHTTPHeaderField: k)
-                }
-                if let (data, resp) = try? await session.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
-                   let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
-                    // Preserve multi-frame animated UIImages (byPreparingForDisplay strips animation frames!)
-                    let img: UIImage
-                    if (rawImg.images?.count ?? 0) > 1 {
-                        img = rawImg
-                    } else {
-                        img = await rawImg.byPreparingForDisplay() ?? rawImg
+        let task: Task<UIImage?, Never>
+        if let existingTask = inFlight[key] {
+            task = existingTask
+            inFlightWaiters[key, default: 0] += 1
+        } else {
+            let fetchURL = MediaRoutingPrefs.routeImageURL(url)
+            let isProxied = (fetchURL != url)
+            let created = Task.detached(priority: .utility) { [session, cache] () -> UIImage? in
+                let refererAttempts = isProxied ? [false] : [true, false]
+                for useReferer in refererAttempts {
+                    if Task.isCancelled { return nil }
+                    var req = URLRequest(url: fetchURL)
+                    for (k, v) in await MediaHeaders.headers(for: fetchURL, includeReferer: useReferer) {
+                        req.setValue(v, forHTTPHeaderField: k)
                     }
-                    cache.setObject(img, forKey: key as NSString, cost: Self.bitmapCost(of: img, fallback: data.count))
-                    return img
+                    if let (data, resp) = try? await session.data(for: req),
+                       !Task.isCancelled,
+                       (resp as? HTTPURLResponse)?.statusCode ?? 200 < 400,
+                       let rawImg = Self.decodeImage(from: data, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
+                        // Preserve multi-frame animated UIImages (byPreparingForDisplay strips animation frames!)
+                        let img: UIImage
+                        if (rawImg.images?.count ?? 0) > 1 {
+                            img = rawImg
+                        } else {
+                            img = await rawImg.byPreparingForDisplay() ?? rawImg
+                        }
+                        cache.setObject(img, forKey: key as NSString, cost: Self.bitmapCost(of: img, fallback: data.count))
+                        return img
+                    }
                 }
+                return nil
             }
-            return nil
+            inFlight[key] = created
+            inFlightWaiters[key] = 1
+            task = created
         }
-        inFlight[key] = task
+
         let img = await task.value
-        inFlight.removeValue(forKey: key)
+        if let rem = inFlightWaiters[key] {
+            if rem <= 1 {
+                inFlightWaiters.removeValue(forKey: key)
+                inFlight.removeValue(forKey: key)
+            } else {
+                inFlightWaiters[key] = rem - 1
+            }
+        } else {
+            inFlight.removeValue(forKey: key)
+        }
         return img
     }
 
     func clearCache() {
+        for t in inFlight.values { t.cancel() }
         cache.removeAllObjects()
         inFlight.removeAll()
+        inFlightWaiters.removeAll()
     }
 
     func prefetch(urls: [URL?]) {
@@ -401,14 +469,25 @@ struct RemoteImageView: View {
                 }
             }
             for candidate in candidates {
+                if Task.isCancelled { return }
                 if let loaded = await MediaImageLoader.shared.load(candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
+                    if Task.isCancelled { return }
                     image = loaded
                     didFail = false
                     return
                 }
             }
-            didFail = true
-            onFailed?()
+            if !Task.isCancelled {
+                didFail = true
+                onFailed?()
+            }
+        }
+        .onDisappear {
+            if image == nil {
+                for candidate in candidateURLs {
+                    MediaImageLoader.shared.cancelLoad(for: candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly)
+                }
+            }
         }
     }
 }
@@ -421,6 +500,7 @@ final class VideoPreloader {
     private var order: [String] = []
     private var itemOrder: [String] = []
     private var resolvedLongVideoIDs: Set<String> = []
+    private var warmedKeys: Set<String> = []
 
     func clearCache() {
         cachedAssets.removeAll()
@@ -428,6 +508,7 @@ final class VideoPreloader {
         order.removeAll()
         itemOrder.removeAll()
         resolvedLongVideoIDs.removeAll()
+        warmedKeys.removeAll()
     }
 
     func shouldPreloadLongVideo(_ id: String) -> Bool {
@@ -438,7 +519,8 @@ final class VideoPreloader {
 
     func preload(gifs: [Gif], hd: Bool) {
         MediaImageLoader.shared.prefetch(urls: gifs.prefix(6).map(\.posterURL))
-        for (idx, gif) in gifs.prefix(5).enumerated() {
+        var preloadedVideoCount = 0
+        for gif in gifs.prefix(5) {
             guard !gif.isImage, let rawURL = gif.videoURL(hd: hd) else { continue }
             let url = MediaRoutingPrefs.routeVideoURL(rawURL)
             let key = url.absoluteString
@@ -446,14 +528,7 @@ final class VideoPreloader {
             if let existing = cachedAssets[key] {
                 asset = existing
             } else {
-                if url.isFileURL {
-                    asset = AVURLAsset(url: url)
-                } else {
-                    asset = AVURLAsset(
-                        url: url,
-                        options: ["AVURLAssetHTTPHeaderFieldsKey": MediaHeaders.headers(for: url)]
-                    )
-                }
+                asset = makeAsset(for: url, includeReferer: true)
                 cachedAssets[key] = asset
                 order.append(key)
                 if order.count > 16, let oldest = order.first {
@@ -461,12 +536,90 @@ final class VideoPreloader {
                     cachedAssets.removeValue(forKey: oldest)
                 }
             }
-            // Warm asset metadata off the main thread only (avoid synchronous AVPlayerItem creation on MainActor)
-            if idx < 2 {
-                Task.detached(priority: .utility) {
-                    _ = try? await asset.load(.isPlayable)
+            // Preload AVPlayerItem (with 3.0s forward buffer) for the next 2 video reels
+            if preloadedVideoCount < 2 {
+                preloadedVideoCount += 1
+                if !url.isFileURL && preloadedItems[key] == nil {
+                    Task.detached(priority: .utility) {
+                        _ = try? await asset.load(.isPlayable)
+                        let item = AVPlayerItem(asset: asset)
+                        item.preferredForwardBufferDuration = 3.0
+                        await MainActor.run {
+                            VideoPreloader.shared.storePreloadedItem(item, forKey: key)
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func storePreloadedItem(_ item: AVPlayerItem, forKey key: String) {
+        guard preloadedItems[key] == nil else { return }
+        preloadedItems[key] = item
+        itemOrder.append(key)
+        while itemOrder.count > 4 {
+            let oldest = itemOrder.removeFirst()
+            preloadedItems.removeValue(forKey: oldest)
+        }
+    }
+
+    /// Fire-and-forget VPS predictive pre-warmer: warms the next 2 video URLs (and Pixiv Ugoira IDs)
+    /// into `/mnt/tt-ram` before the user swipes.
+    func warmUpcomingOnVPS(gifs: [Gif], hd: Bool) {
+        var warmURLs: [String] = []
+        var ugoiraIds: [String] = []
+        let videoGifs = gifs.filter { !$0.isImage }.prefix(2)
+
+        for gif in videoGifs {
+            guard let rawURL = gif.videoURL(hd: hd), !rawURL.isFileURL else { continue }
+            let rawStr = rawURL.absoluteString
+            let lower = rawStr.lowercased()
+
+            if lower.contains("/v1/pixiv/ugoira"),
+               let comps = URLComponents(url: rawURL, resolvingAgainstBaseURL: false),
+               let idVal = comps.queryItems?.first(where: { $0.name == "id" })?.value,
+               !idVal.isEmpty {
+                if warmedKeys.insert("ugoira:\(idVal)").inserted {
+                    ugoiraIds.append(idVal)
+                }
+                continue
+            }
+
+            // Unwrap Worker proxy/webm2mp4/faststart so the VPS warms the upstream URL directly
+            var targetStr = rawStr
+            if (lower.contains("/v1/media/webm2mp4") || lower.contains("/v1/media/faststart") || lower.contains("/v1/media/proxy")),
+               let comps = URLComponents(url: rawURL, resolvingAgainstBaseURL: false),
+               let inner = comps.queryItems?.first(where: { $0.name == "url" })?.value,
+               inner.hasPrefix("http://") || inner.hasPrefix("https://") {
+                targetStr = inner
+            }
+            let targetLower = targetStr.lowercased()
+            if targetLower.contains(".m3u8") || targetLower.contains("fanbox.cc") { continue }
+            if warmedKeys.insert(targetStr).inserted {
+                warmURLs.append(targetStr)
+            }
+        }
+
+        if warmedKeys.count > 240 {
+            warmedKeys.removeAll()
+        }
+        guard !warmURLs.isEmpty || !ugoiraIds.isEmpty,
+              let endpoint = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/warm") else {
+            return
+        }
+
+        let phpSess = PixivSessionCache.phpSessId
+        var body: [String: Any] = ["urls": warmURLs, "ugoiraIds": ugoiraIds]
+        if !phpSess.isEmpty { body["phpSessId"] = phpSess }
+        guard let payload = try? JSONSerialization.data(withJSONObject: body) else { return }
+
+        Task.detached(priority: .utility) {
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 8
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = payload
+            _ = try? await URLSession.shared.data(for: req)
         }
     }
 
@@ -478,6 +631,29 @@ final class VideoPreloader {
         return item
     }
 
+    private func makeAsset(for url: URL, includeReferer: Bool) -> AVURLAsset {
+        if url.isFileURL {
+            return AVURLAsset(url: url)
+        }
+        var opts: [String: Any] = [
+            "AVURLAssetHTTPHeaderFieldsKey": MediaHeaders.headers(for: url, includeReferer: includeReferer)
+        ]
+        if let host = url.host?.lowercased(), host.contains("fanbox.cc") {
+            let fbSess = PixivSessionCache.fanboxSessId
+            if !fbSess.isEmpty,
+               let cookie = HTTPCookie(properties: [
+                   .domain: ".fanbox.cc",
+                   .path: "/",
+                   .name: "FANBOXSESSID",
+                   .value: fbSess,
+                   .secure: "TRUE"
+               ]) {
+                opts[AVURLAssetHTTPCookiesKey] = [cookie]
+            }
+        }
+        return AVURLAsset(url: url, options: opts)
+    }
+
     func asset(for url: URL, includeReferer: Bool = true) -> AVURLAsset {
         if url.isFileURL {
             return AVURLAsset(url: url)
@@ -485,14 +661,11 @@ final class VideoPreloader {
         if includeReferer, let existing = cachedAssets[url.absoluteString] {
             return existing
         }
-        return AVURLAsset(
-            url: url,
-            options: ["AVURLAssetHTTPHeaderFieldsKey": MediaHeaders.headers(for: url, includeReferer: includeReferer)]
-        )
+        return makeAsset(for: url, includeReferer: includeReferer)
     }
 }
 
-// MARK: - Resilient PlayerModel (Auto-Fallback URLs + Black-Screen/Stall Recovery + HLS Looper Fix)
+// MARK: - Resilient PlayerModel (Auto-Fallback URLs + Black-Screen/Stall Recovery + Lazy AVPlayer)
 
 @MainActor
 final class PlayerProgressState: ObservableObject {
@@ -503,7 +676,18 @@ final class PlayerProgressState: ObservableObject {
 
 @MainActor
 final class PlayerModel: ObservableObject {
-    let player = AVPlayer()
+    private var _player: AVPlayer?
+    private var pendingMuted: Bool = false
+
+    /// Lazily instantiated only when a cell actually has video — avoids allocating idle AVPlayers for image-only cells.
+    var player: AVPlayer {
+        if let existing = _player { return existing }
+        let p = AVPlayer()
+        p.isMuted = pendingMuted
+        _player = p
+        return p
+    }
+
     let progressState = PlayerProgressState()
     @Published var durationSeconds: Double = 0
     @Published var is2xSpeed: Bool = false
@@ -520,6 +704,7 @@ final class PlayerModel: ObservableObject {
     private var loadItemTask: Task<Void, Never>?
 
     private var endObserver: NSObjectProtocol?
+    private var failedToPlayObserver: NSObjectProtocol?
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
@@ -542,13 +727,14 @@ final class PlayerModel: ObservableObject {
         layerReadyForDisplay = false
         candidateEntries = Self.buildCandidateEntries(from: urls)
         currentURLIndex = 0
+        let activePlayer = self.player
         loadCandidate(at: 0)
 
-        timeObserver = player.addPeriodicTimeObserver(
+        timeObserver = activePlayer.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main
         ) { [weak self] time in
             MainActor.assumeIsolated {
-                guard let self, let item = self.player.currentItem else { return }
+                guard let self, let item = self._player?.currentItem else { return }
                 let d = item.duration.seconds
                 guard d.isFinite, d > 0 else { return }
                 let cur = max(0, time.seconds)
@@ -568,7 +754,7 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    func updateCandidateURLs(_ urls: [URL]) {
+    func updateCandidateURLs(_ urls: [URL], forceReload: Bool = false) {
         guard !urls.isEmpty else { return }
         let entries = Self.buildCandidateEntries(from: urls)
         let wasPlaying = wantsPlaying
@@ -577,9 +763,9 @@ final class PlayerModel: ObservableObject {
             if wasPlaying { play() }
             return
         }
-        // Only hot-swap if the primary resolved stream is actually newer/better than our placeholder
+        // Hot-swap if forced, if the primary resolved stream changed, or if previous attempt failed
         let existingFirst = candidateEntries.first?.url
-        if existingFirst != entries.first?.url {
+        if forceReload || existingFirst != entries.first?.url || allFailed {
             candidateEntries = entries
             currentURLIndex = 0
             allFailed = false
@@ -616,11 +802,11 @@ final class PlayerModel: ObservableObject {
                 entries.append((u, true))
             }
         }
-        // Append no-Referer fallback for CDNs/hosts that intermittently reject hotlink Referer headers
-        if let primary = routedURLs.first, !primary.isFileURL {
-            let k0 = "\(primary.absoluteString)|ref0"
+        // Append no-Referer fallback for ANY non-local URL in routedURLs (CDNs that reject hotlink Referer headers)
+        for u in routedURLs where !u.isFileURL {
+            let k0 = "\(u.absoluteString)|ref0"
             if seen.insert(k0).inserted {
-                entries.append((primary, false))
+                entries.append((u, false))
             }
         }
         return entries
@@ -649,12 +835,16 @@ final class PlayerModel: ObservableObject {
         }
     }
 
-    private func scheduleStallWatchdog(forGeneration index: Int) {
+    private func scheduleStallWatchdog(forGeneration gen: Int, urlIndex index: Int) {
         stallWatchdogTask?.cancel()
         stallWatchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 4_800_000_000)
+            // 9.0s watchdog so non-faststart MP4s and VPS transcodes don't get killed mid-buffer
+            try? await Task.sleep(nanoseconds: 9_000_000_000)
             guard !Task.isCancelled, let self else { return }
-            guard self.wantsPlaying, !self.isReady, self.currentURLIndex == index else { return }
+            guard self.teardownGeneration == gen,
+                  self.wantsPlaying,
+                  !self.isReady,
+                  self.currentURLIndex == index else { return }
             self.advanceToNextCandidate()
         }
     }
@@ -670,8 +860,10 @@ final class PlayerModel: ObservableObject {
         let entry = candidateEntries[index]
         let url = entry.url
         let isHLS = url.absoluteString.lowercased().contains(".m3u8")
-        let asset = VideoPreloader.shared.asset(for: url, includeReferer: entry.includeReferer)
+        let preloadedItem = VideoPreloader.shared.popPreloadedItem(for: url, includeReferer: entry.includeReferer)
+        let asset = preloadedItem == nil ? VideoPreloader.shared.asset(for: url, includeReferer: entry.includeReferer) : nil
         let gen = teardownGeneration
+        let urlIdx = index
 
         statusObservation?.invalidate()
         statusObservation = nil
@@ -681,19 +873,34 @@ final class PlayerModel: ObservableObject {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
         }
+        if let failedToPlayObserver {
+            NotificationCenter.default.removeObserver(failedToPlayObserver)
+            self.failedToPlayObserver = nil
+        }
 
-        // Construct AVPlayerItem off the MainActor so mediaserverd IPC never stalls UI scrolling
+        // Consume preloaded AVPlayerItem immediately when available, or construct off-MainActor
         loadItemTask = Task { [weak self] in
-            let item = await Task.detached(priority: .userInitiated) { () -> AVPlayerItem in
-                let built = AVPlayerItem(asset: asset)
-                built.preferredForwardBufferDuration = isHLS ? 2.5 : 2.0
-                return built
-            }.value
-            guard !Task.isCancelled, let self, self.teardownGeneration == gen else { return }
+            let item: AVPlayerItem
+            if let preloadedItem {
+                item = preloadedItem
+            } else if let asset {
+                item = await Task.detached(priority: .userInitiated) { () -> AVPlayerItem in
+                    let built = AVPlayerItem(asset: asset)
+                    built.preferredForwardBufferDuration = isHLS ? 3.0 : 2.5
+                    return built
+                }.value
+            } else {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.teardownGeneration == gen,
+                  self.currentURLIndex == urlIdx else { return }
 
-            self.player.automaticallyWaitsToMinimizeStalling = true
-            self.player.actionAtItemEnd = .none
-            self.player.replaceCurrentItem(with: item)
+            let activePlayer = self.player
+            activePlayer.automaticallyWaitsToMinimizeStalling = true
+            activePlayer.actionAtItemEnd = .none
+            activePlayer.replaceCurrentItem(with: item)
 
             self.endObserver = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
@@ -701,34 +908,56 @@ final class PlayerModel: ObservableObject {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.teardownGeneration == gen,
+                          self.currentURLIndex == urlIdx else { return }
                     self.onClipEnded?()
-                    self.player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    self._player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
                         Task { @MainActor [weak self] in
-                            guard let self, self.wantsPlaying else { return }
-                            self.player.play()
-                            if self.is2xSpeed { self.player.rate = 2.0 }
+                            guard let self,
+                                  self.teardownGeneration == gen,
+                                  self.currentURLIndex == urlIdx,
+                                  self.wantsPlaying else { return }
+                            self._player?.play()
+                            if self.is2xSpeed { self._player?.rate = 2.0 }
                         }
                     }
                 }
             }
 
-            self.sizeObservation = self.player.observe(\.currentItem?.presentationSize, options: [.new, .initial]) { [weak self] p, _ in
+            self.failedToPlayObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.teardownGeneration == gen,
+                          self.currentURLIndex == urlIdx else { return }
+                    self.advanceToNextCandidate()
+                }
+            }
+
+            self.sizeObservation = activePlayer.observe(\.currentItem?.presentationSize, options: [.new, .initial]) { [weak self] p, _ in
                 let sz = p.currentItem?.presentationSize ?? .zero
                 guard sz.width > 0, sz.height > 0 else { return }
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.teardownGeneration == gen,
+                          self.currentURLIndex == urlIdx else { return }
                     self.detectedAspect = Double(sz.width / sz.height)
                     self.hasValidVideoSize = true
                     self.promoteReadyIfRenderable()
                 }
             }
 
-            self.statusObservation = self.player.observe(\.currentItem?.status, options: [.new]) { [weak self] p, _ in
+            self.statusObservation = activePlayer.observe(\.currentItem?.status, options: [.new]) { [weak self] p, _ in
                 let status = p.currentItem?.status
                 let sz = p.currentItem?.presentationSize ?? .zero
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self,
+                          self.teardownGeneration == gen,
+                          self.currentURLIndex == urlIdx else { return }
                     switch status {
                     case .readyToPlay:
                         self.allFailed = false
@@ -745,20 +974,37 @@ final class PlayerModel: ObservableObject {
                 }
             }
 
+            // If preloaded item is already readyToPlay before KVO attaches, promote immediately
+            if item.status == .readyToPlay {
+                self.allFailed = false
+                let sz = item.presentationSize
+                if sz.width > 0, sz.height > 0 {
+                    self.detectedAspect = Double(sz.width / sz.height)
+                    self.hasValidVideoSize = true
+                }
+                self.promoteReadyIfRenderable()
+            } else if item.status == .failed {
+                self.advanceToNextCandidate()
+                return
+            }
+
             if self.wantsPlaying {
-                self.player.play()
-                if self.is2xSpeed { self.player.rate = 2.0 }
-                self.scheduleStallWatchdog(forGeneration: index)
+                activePlayer.play()
+                if self.is2xSpeed { activePlayer.rate = 2.0 }
+                if !self.isReady {
+                    self.scheduleStallWatchdog(forGeneration: gen, urlIndex: urlIdx)
+                }
             }
         }
     }
 
     func play() {
         wantsPlaying = true
-        player.play()
-        if is2xSpeed { player.rate = 2.0 }
+        guard let p = _player else { return }
+        p.play()
+        if is2xSpeed { p.rate = 2.0 }
         if !isReady && !allFailed {
-            scheduleStallWatchdog(forGeneration: currentURLIndex)
+            scheduleStallWatchdog(forGeneration: teardownGeneration, urlIndex: currentURLIndex)
         }
     }
 
@@ -766,40 +1012,42 @@ final class PlayerModel: ObservableObject {
         wantsPlaying = false
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
-        player.pause()
+        _player?.pause()
     }
 
     func setMuted(_ m: Bool) {
-        player.isMuted = m
+        pendingMuted = m
+        _player?.isMuted = m
     }
 
     func setFastForward(_ active: Bool) {
         is2xSpeed = active
-        guard player.timeControlStatus == .playing || active else { return }
-        player.rate = active ? 2.0 : 1.0
+        guard let p = _player else { return }
+        guard p.timeControlStatus == .playing || active else { return }
+        p.rate = active ? 2.0 : 1.0
     }
 
     func skip(by seconds: Double) {
-        guard let item = player.currentItem else { return }
+        guard let p = _player, let item = p.currentItem else { return }
         let dur = item.duration.seconds
-        let cur = player.currentTime().seconds
+        let cur = p.currentTime().seconds
         guard dur.isFinite, dur > 0 else { return }
         let safeCur = cur.isFinite ? cur : dur
         let targetSec = min(max(safeCur + seconds, 0), max(dur - 0.1, 0))
         let target = CMTime(seconds: targetSec, preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.wantsPlaying else { return }
-                if self.player.rate == 0 {
-                    self.player.play()
-                    if self.is2xSpeed { self.player.rate = 2.0 }
+                guard let self, self.wantsPlaying, let pl = self._player else { return }
+                if pl.rate == 0 {
+                    pl.play()
+                    if self.is2xSpeed { pl.rate = 2.0 }
                 }
             }
         }
     }
 
     func seek(toProgress ratio: Double) {
-        guard let item = player.currentItem else { return }
+        guard let p = _player, let item = p.currentItem else { return }
         let dur = item.duration.seconds
         guard dur.isFinite, dur > 0 else { return }
         let clamped = min(max(ratio, 0), 0.995)
@@ -810,7 +1058,7 @@ final class PlayerModel: ObservableObject {
         guard now.timeIntervalSince(lastSeekRequestAt) >= 0.075 else { return }
         lastSeekRequestAt = now
         let target = CMTime(seconds: dur * clamped, preferredTimescale: 600)
-        player.seek(
+        p.seek(
             to: target,
             toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600),
             toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600)
@@ -821,7 +1069,7 @@ final class PlayerModel: ObservableObject {
         let now = Date()
         guard now.timeIntervalSince(lastPreviewRequestAt) >= 0.11 else { return }
         lastPreviewRequestAt = now
-        guard let asset = player.currentItem?.asset else { return }
+        guard let asset = _player?.currentItem?.asset else { return }
         let urlAsset = asset as? AVURLAsset
         if previewGenerator == nil || urlAsset?.url != lastPreviewAssetURL {
             lastPreviewAssetURL = urlAsset?.url
@@ -847,7 +1095,7 @@ final class PlayerModel: ObservableObject {
         wantsPlaying = false
         stallWatchdogTask?.cancel()
         stallWatchdogTask = nil
-        player.pause()
+        _player?.pause()
         is2xSpeed = false
         isReady = false
         hasValidVideoSize = false
@@ -857,6 +1105,10 @@ final class PlayerModel: ObservableObject {
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
+        }
+        if let failedToPlayObserver {
+            NotificationCenter.default.removeObserver(failedToPlayObserver)
+            self.failedToPlayObserver = nil
         }
         statusObservation?.invalidate()
         statusObservation = nil
@@ -868,9 +1120,9 @@ final class PlayerModel: ObservableObject {
         previewGenerator = nil
         lastPreviewAssetURL = nil
         scrubPreviewImage = nil
-        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
+        if let o = timeObserver { _player?.removeTimeObserver(o); timeObserver = nil }
         teardownGeneration += 1
-        player.replaceCurrentItem(with: nil)
+        _player?.replaceCurrentItem(with: nil)
         prepared = false
         progressState.progress = 0
         progressState.currentSeconds = 0
@@ -1209,8 +1461,9 @@ struct FeedView: View {
               let idx = model.items.firstIndex(where: { $0.id == curID }),
               idx + 1 < model.items.count else { return }
         let upcoming = Array(model.items[(idx + 1)...].prefix(5))
-        VideoPreloader.shared.preload(gifs: upcoming, hd: store.data.settings.hd)
         let hd = store.data.settings.hd
+        VideoPreloader.shared.preload(gifs: upcoming, hd: hd)
+        VideoPreloader.shared.warmUpcomingOnVPS(gifs: upcoming, hd: hd)
         for item in upcoming.prefix(3) {
             if item.isLongVideoPost && VideoPreloader.shared.shouldPreloadLongVideo(item.id) {
                 Task.detached(priority: .utility) {
@@ -1622,19 +1875,6 @@ struct GoonedReelCell: View {
                             if isShowingImage { triggerDoubleTapLike() }
                         }
                     )
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 30).onEnded { val in
-                            guard isShowingImage, albumItems.count > 1,
-                                  abs(val.translation.width) > abs(val.translation.height) * 1.3 else { return }
-                            if val.translation.width < -40, albumIndex + 1 < albumItems.count {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.easeOut(duration: 0.2)) { albumIndex += 1 }
-                            } else if val.translation.width > 40, albumIndex > 0 {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                withAnimation(.easeOut(duration: 0.2)) { albumIndex -= 1 }
-                            }
-                        }
-                    )
 
                 if !isShowingImage {
                     gestureZones(size: geo.size)
@@ -2017,35 +2257,44 @@ struct GoonedReelCell: View {
         }
     }
 
-    private func scheduleActivePrepare() {
+    private func scheduleActivePrepare(forceRefresh: Bool = false) {
         activateTask?.cancel()
         activateTask = Task { @MainActor in
             defer {
                 if !Task.isCancelled { activateTask = nil }
             }
-            // 55ms debounce: fast flicking through multiple videos never spins up decoders for skipped cells
-            try? await Task.sleep(nanoseconds: 55_000_000)
             guard !Task.isCancelled, isActive else { return }
+            if forceRefresh {
+                player.teardown()
+            }
             player.onClipEnded = onClipFinished
             player.setMuted(store.data.settings.muted)
             if !gif.isImage {
-                let urls = gif.allVideoURLs(hd: store.data.settings.hd)
+                let urls = forceRefresh && (gif.isLongVideoPost || gif.isRule34VideoPost)
+                    ? []
+                    : gif.allVideoURLs(hd: store.data.settings.hd)
                 if !urls.isEmpty {
                     player.prepare(urls: urls)
                     syncPlayback()
                 }
                 if gif.isLongVideoPost {
-                    let resolved = await LongVideoAPI.shared.resolvePlayableURLs(for: gif)
+                    let resolved = await LongVideoAPI.shared.resolvePlayableURLs(for: gif, forceRefresh: forceRefresh)
                     guard !Task.isCancelled, isActive else { return }
                     let album = MediaMetaRegistry.albumItems(for: gif.id)
                     if !album.isEmpty {
                         albumItems = album
                     }
-                    if album.first?.isVideo == false {
+                    if album.indices.contains(albumIndex), !album[albumIndex].isVideo {
+                        player.pause()
+                        player.allFailed = false
+                    } else if album.count > 1, album.indices.contains(albumIndex), album[albumIndex].isVideo {
+                        player.updateCandidateURLs([album[albumIndex].url], forceReload: forceRefresh)
+                        if shouldPlay { player.play() }
+                    } else if album.first?.isVideo == false {
                         player.pause()
                         player.allFailed = false
                     } else if !resolved.isEmpty {
-                        player.updateCandidateURLs(resolved)
+                        player.updateCandidateURLs(resolved, forceReload: forceRefresh)
                         if shouldPlay { player.play() }
                     } else if !album.isEmpty {
                         player.allFailed = false
@@ -2053,13 +2302,13 @@ struct GoonedReelCell: View {
                         player.allFailed = true
                     }
                 } else if gif.isRule34VideoPost {
-                    if let resolvedURL = await Rule34VideoAPI.shared.resolveVideo(for: gif, hd: store.data.settings.hd) {
+                    if let resolvedURL = await Rule34VideoAPI.shared.resolveVideo(for: gif, hd: store.data.settings.hd, forceRefresh: forceRefresh) {
                         guard !Task.isCancelled, isActive else { return }
                         var all = [resolvedURL]
                         for extra in MediaMetaRegistry.extraVideoURLs(for: gif.id) {
                             if let u = URL(string: extra), !all.contains(u) { all.append(u) }
                         }
-                        player.updateCandidateURLs(all)
+                        player.updateCandidateURLs(all, forceReload: forceRefresh)
                         if shouldPlay { player.play() }
                     } else if urls.isEmpty {
                         player.allFailed = true
@@ -2584,18 +2833,8 @@ struct GoonedReelCell: View {
                 player.scrubPreviewImage = nil
                 withAnimation(.easeOut(duration: 0.15)) { isScrubbing = false }
             } : nil,
-            onSwipeLeft: albumItems.count > 1 ? {
-                if albumIndex + 1 < albumItems.count {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.easeOut(duration: 0.2)) { albumIndex += 1 }
-                }
-            } : nil,
-            onSwipeRight: albumItems.count > 1 ? {
-                if albumIndex > 0 {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.easeOut(duration: 0.2)) { albumIndex -= 1 }
-                }
-            } : nil
+            onSwipeLeft: nil,
+            onSwipeRight: nil
         )
         .frame(width: size.width, height: size.height)
     }
@@ -2659,6 +2898,50 @@ struct GoonedReelCell: View {
                                                 player.updateLayerReadyForDisplay(ready)
                                             }
                                         )
+                                        .frame(width: size.width, height: size.height)
+                                        .clipped()
+                                        .opacity(player.isReady ? 1 : 0.01)
+                                    }
+                                    if (idx != albumIndex || !player.isReady),
+                                       let slidePoster = item.posterURL ?? gif.posterURL {
+                                        RemoteImageView(
+                                            url: slidePoster,
+                                            fallbackURLs: gif.posterFallbackURLs,
+                                            fill: fill,
+                                            showSpinnerOnLoad: false,
+                                            maxPixelSize: 2048
+                                        )
+                                        .frame(width: size.width, height: size.height)
+                                        .clipped()
+                                    }
+                                    if idx == albumIndex {
+                                        if !player.isReady && !player.allFailed {
+                                            ProgressView()
+                                                .tint(Theme.accent.opacity(0.85))
+                                                .controlSize(.regular)
+                                        } else if player.allFailed {
+                                            VStack(spacing: 10) {
+                                                Image(systemName: "play.slash")
+                                                    .font(.system(size: 28, weight: .light))
+                                                    .foregroundStyle(.white.opacity(0.5))
+                                                Button {
+                                                    if gif.isRule34VideoPost || gif.isLongVideoPost {
+                                                        player.allFailed = false
+                                                        scheduleActivePrepare(forceRefresh: true)
+                                                    } else {
+                                                        player.updateCandidateURLs([item.url], forceReload: true)
+                                                        if shouldPlay { player.play() }
+                                                    }
+                                                } label: {
+                                                    Text("Tap to retry")
+                                                        .font(.caption.bold())
+                                                        .foregroundStyle(.white.opacity(0.85))
+                                                        .padding(.horizontal, 14)
+                                                        .padding(.vertical, 7)
+                                                        .liquidGlassCapsule(tinted: tinted)
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             } else {
@@ -2666,7 +2949,8 @@ struct GoonedReelCell: View {
                                     url: item.url,
                                     fill: fill,
                                     showSpinnerOnLoad: true,
-                                    allowTallScroll: true
+                                    allowTallScroll: true,
+                                    maxPixelSize: 2048
                                 )
                             }
                         }
@@ -2680,7 +2964,8 @@ struct GoonedReelCell: View {
                     guard albumItems.indices.contains(newIdx) else { return }
                     let item = albumItems[newIdx]
                     if item.isVideo {
-                        player.updateCandidateURLs([item.url])
+                        player.allFailed = false
+                        player.updateCandidateURLs([item.url], forceReload: true)
                         if shouldPlay { player.play() }
                     } else {
                         player.pause()
@@ -2720,7 +3005,7 @@ struct GoonedReelCell: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .liquidGlassCapsule(tinted: tinted)
-                    .padding(.top, 96)
+                    .padding(.top, 114)
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -2729,7 +3014,8 @@ struct GoonedReelCell: View {
                 url: single.url,
                 fill: fill,
                 showSpinnerOnLoad: true,
-                allowTallScroll: true
+                allowTallScroll: true,
+                maxPixelSize: 2048
             )
             .frame(width: size.width, height: size.height)
             .clipped()
@@ -2739,7 +3025,8 @@ struct GoonedReelCell: View {
                 fallbackURLs: gif.imageFallbackURLs,
                 fill: fill,
                 showSpinnerOnLoad: true,
-                allowTallScroll: true
+                allowTallScroll: true,
+                maxPixelSize: 2048
             )
             .frame(width: size.width, height: size.height)
             .clipped()
@@ -2747,17 +3034,8 @@ struct GoonedReelCell: View {
             ZStack {
                 Color.black
 
-                if let poster = gif.posterURL {
-                    RemoteImageView(
-                        url: poster,
-                        fallbackURLs: gif.posterFallbackURLs,
-                        fill: fill,
-                        showSpinnerOnLoad: false
-                    )
-                    .frame(width: size.width, height: size.height)
-                    .clipped()
-                }
-
+                // Keep PlayerLayerView at opacity 0.01 (never 0) under the poster overlay
+                // so CoreAnimation always composites the layer and fires isReadyForDisplay.
                 PlayerLayerView(
                     player: player.player,
                     fill: fill,
@@ -2767,7 +3045,19 @@ struct GoonedReelCell: View {
                 )
                 .frame(width: size.width, height: size.height)
                 .clipped()
-                .opacity(player.isReady ? 1 : 0)
+                .opacity(player.isReady ? 1 : 0.01)
+
+                if !player.isReady, let poster = gif.posterURL {
+                    RemoteImageView(
+                        url: poster,
+                        fallbackURLs: gif.posterFallbackURLs,
+                        fill: fill,
+                        showSpinnerOnLoad: false,
+                        maxPixelSize: 2048
+                    )
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                }
 
                 if !player.isReady && !player.allFailed {
                     ProgressView()
@@ -2781,7 +3071,7 @@ struct GoonedReelCell: View {
                         Button {
                             if gif.isRule34VideoPost || gif.isLongVideoPost {
                                 player.allFailed = false
-                                scheduleActivePrepare()
+                                scheduleActivePrepare(forceRefresh: true)
                             } else {
                                 player.retry()
                             }
@@ -2837,11 +3127,12 @@ private struct PlayerScrubberBar: View {
             }
 
             ZStack(alignment: .leading) {
-                Rectangle().fill(Color.white.opacity(0.24))
-                Rectangle().fill(Theme.accent)
+                Capsule().fill(Color.white.opacity(0.18))
+                Capsule().fill(Theme.accent)
                     .frame(width: max(0, width * progressState.progress))
             }
-            .frame(height: isScrubbing ? 6 : 2.5)
+            .frame(height: isScrubbing ? 5 : 2.5)
+            .padding(.horizontal, 14)
             .frame(height: 36)
             .contentShape(Rectangle())
             .gesture(

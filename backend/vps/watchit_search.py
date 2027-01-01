@@ -253,6 +253,7 @@ def main():
     runners = {
         "pornhub": search_pornhub,
         "xvideos": search_xvideos,
+        "xhamster": search_xhamster,
         "eporner": search_eporner,
         "xnxx": search_xnxx,
     }

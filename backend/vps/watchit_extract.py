@@ -254,12 +254,19 @@ def download_file(media_url: str, out_path: str, referer: str, cookies: dict, pr
             if r.status_code not in (200, 206):
                 last_err = f"Upstream HTTP {r.status_code}"
                 continue
+            limit = 500 * 1024 * 1024
+            if int(r.headers.get("Content-Length") or 0) > limit:
+                r.close()
+                return {"ok": False, "error": "Video exceeds 500 MB"}
             total = 0
             with open(out_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=131072):
                     if chunk:
-                        f.write(chunk)
                         total += len(chunk)
+                        if total > limit:
+                            r.close()
+                            return {"ok": False, "error": "Video exceeds 500 MB"}
+                        f.write(chunk)
             if total > 4096:
                 return {"ok": True, "bytes": total}
             last_err = "Downloaded file too small"

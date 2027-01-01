@@ -323,6 +323,7 @@ final class FeedModel: ObservableObject {
     private var mediaKeys = Set<String>()
     private var seenSimKeys = Set<String>()
     private var activeLoadTask: Task<Void, Never>?
+    private var rerankTask: Task<Void, Never>?
     private var emptyPageStreak = 0
     private var lastAppearedIndex = 0
     private var followingRoundRobin = 0
@@ -361,7 +362,7 @@ final class FeedModel: ObservableObject {
             }()
             Task { @MainActor [weak self] in
                 let rawCached = await Self.loadDiskCacheAsync(for: key)
-                guard let self, self.items.isEmpty, !self.isLoading else { return }
+                guard let self, self.loadGeneration == 0, self.items.isEmpty, !self.isLoading else { return }
                 let cached = rawCached.filter { keepSeen || !UserStore.shared.isSeen($0) }
                 guard !cached.isEmpty else { return }
                 self.items = cached
@@ -387,8 +388,15 @@ final class FeedModel: ObservableObject {
         let tail = Array(items.suffix(from: startIdx))
         let store = UserStore.shared
         let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) }
-        let reranked = store.rankWithAlgorithm(filteredTail, triggerVisualPrecompute: false)
-        items = head + reranked
+        let generation = loadGeneration
+        let index = lastAppearedIndex
+        rerankTask?.cancel()
+        rerankTask = Task { [weak self] in
+            let reranked = await store.rankForFeed(filteredTail, triggerVisualPrecompute: false)
+            guard !Task.isCancelled, let self, self.loadGeneration == generation, self.lastAppearedIndex == index,
+                  self.items.count == head.count + tail.count, self.items.suffix(from: startIdx).elementsEqual(tail) else { return }
+            self.items = head + reranked
+        }
     }
 
     var currentAfterCursor: String? { afterCursor }
@@ -492,6 +500,7 @@ final class FeedModel: ObservableObject {
         }
         activeLoadTask?.cancel()
         loadGeneration += 1
+        isLoading = false
         source = newSource
         emptyPageStreak = 0
         lastAppearedIndex = 0
@@ -579,6 +588,15 @@ final class FeedModel: ObservableObject {
     func prefetchIfNeeded(currentID: String?) {
         if let currentID,
            let idx = items.firstIndex(where: { $0.id == currentID }) {
+            if items.count > 600 && idx > 400 && !isProfileOrSavedSource && isInfiniteSource {
+                let removed = idx - 150
+                items.removeFirst(removed)
+                ids = Set(items.map(\.id))
+                mediaKeys = Set(items.map(\.canonicalDedupeKey))
+                seenSimKeys = Set(items.compactMap(\.contentSimilarityKey))
+                lastAppearedIndex = 150
+                return
+            }
             lastAppearedIndex = max(lastAppearedIndex, idx)
             guard !isLoading, canLoadMore else { return }
             if items.count < 24 || idx >= max(0, items.count - 18) {
@@ -594,6 +612,7 @@ final class FeedModel: ObservableObject {
 
     func refresh(keepSavedCursor: Bool = false, rotateCursor: Bool = false) async {
         loadGeneration += 1
+        isLoading = false
         items = []
         ids = []
         mediaKeys = []
@@ -625,7 +644,6 @@ final class FeedModel: ObservableObject {
         errorText = nil
         if case .list = source { hasMore = false; isSwitching = false; return }
         await loadMore()
-        isSwitching = false
     }
 
     func removeDisliked(_ post: Gif, purgeUpcomingOF: Bool = false) {
@@ -654,7 +672,9 @@ final class FeedModel: ObservableObject {
 
     /// Trims unviewed tail items after the current reel and immediately fetches a fresh batch matching updated `#Tags & Taste`.
     func refreshTailForUpdatedTaste(currentID: String?) {
-        guard !source.isList else { return }
+        guard !source.isList, !items.isEmpty else { return }
+        loadGeneration += 1
+        isLoading = false
         if let currentID, let curIdx = items.firstIndex(where: { $0.id == currentID }) {
             let keepCount = min(items.count, curIdx + 2)
             let dropped = items.suffix(from: keepCount)
@@ -692,10 +712,13 @@ final class FeedModel: ObservableObject {
 
     func loadMore() async {
         guard !isLoading, canLoadMore else { return }
+        let generation = loadGeneration
         isLoading = true
         defer {
-            isLoading = false
-            isSwitching = false
+            if generation == loadGeneration {
+                isLoading = false
+                isSwitching = false
+            }
         }
 
         Task.detached {
@@ -732,15 +755,16 @@ final class FeedModel: ObservableObject {
                     return false
                 }
             }()
-            let maxAttempts = isProfileOrSaved ? 5 : (isSearchOrSubreddit ? 5 : (source.isXFeed ? 3 : (source == .following ? 2 : 4)))
+            let maxAttempts = isProfileOrSaved || isSearchOrSubreddit || source == .following ? 5 : (source.isXFeed ? 3 : 4)
 
             while totalAddedThisCall < 8 && attempts < maxAttempts && hasMore {
-                if Task.isCancelled { return }
+                if Task.isCancelled || generation != loadGeneration { return }
                 if source.isXFeed && XWebEngine.isRateLimitedNow { break }
                 attempts += 1
                 let requestedCursor = afterCursor
                 let requestedPage = Int(requestedCursor ?? "0") ?? 0
                 let resp = try await fetchPage(api: api, store: store, cursor: requestedCursor)
+                guard generation == loadGeneration, !Task.isCancelled else { return }
 
                 afterCursor = resp.after
                 if !isProfileOrSavedSource {
@@ -756,6 +780,12 @@ final class FeedModel: ObservableObject {
                     }
                 }()
 
+                let categories = store.categories
+                let pagePosts = resp.posts
+                await Task.detached(priority: .userInitiated) {
+                    for post in pagePosts { _ = SmartTasteEngine.extractExtendedTags(from: post, categories: categories) }
+                }.value
+                guard generation == loadGeneration, !Task.isCancelled else { return }
                 let playablePosts = resp.posts.filter { post in
                     guard post.hasPlayableMedia else { return false }
                     if isProfileOrSaved { return true }
@@ -766,10 +796,11 @@ final class FeedModel: ObservableObject {
 
                 if playablePosts.isEmpty && (resp.after == nil || resp.after?.isEmpty == true) {
                     if isInfiniteSource {
+                        emptyPageStreak += 1
+                        if emptyPageStreak >= 5 { hasMore = false; break }
                         if case .forYou = source {
                             afterCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 0...12) * 25)
                         } else if source.isRule34Feed {
-                            emptyPageStreak += 1
                             if emptyPageStreak >= 4 {
                                 hasMore = false
                                 break
@@ -816,7 +847,8 @@ final class FeedModel: ObservableObject {
                     SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(batchUnseen, categories: store.categories)
                     SmartTasteEngine.shared.precomputeVisualSimilarity(for: batchUnseen)
                 case .redditHome, .xForYou, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
-                    batchUnseen = store.rankWithAlgorithm(batchUnseen)
+                    batchUnseen = await store.rankForFeed(batchUnseen)
+                    guard generation == loadGeneration, !Task.isCancelled else { return }
                 default:
                     break
                 }
@@ -857,9 +889,6 @@ final class FeedModel: ObservableObject {
                                         batchIndices.append(keptTail.count)
                                         batchKept.append(post)
                                         keptTail.append(post)
-                                    } else {
-                                        self.ids.remove(post.id)
-                                        self.mediaKeys.remove(post.canonicalDedupeKey)
                                     }
                                 } else {
                                     keptTail.append(post)
@@ -880,6 +909,7 @@ final class FeedModel: ObservableObject {
                     }
                 } else {
                     emptyPageStreak += 1
+                    if isInfiniteSource && emptyPageStreak >= 5 { hasMore = false; break }
                     if !isInfiniteSource {
                         if isProfileOrSaved {
                             if (resp.after == nil || resp.after?.isEmpty == true) || emptyPageStreak >= 5 {
@@ -936,6 +966,7 @@ final class FeedModel: ObservableObject {
                                 && ids.insert($0.id).inserted
                                 && mediaKeys.insert($0.canonicalDedupeKey).inserted
                             }
+                            guard generation == loadGeneration, !Task.isCancelled else { return }
                             if !extra.isEmpty {
                                 emptyPageStreak = 0
                                 items.append(contentsOf: extra)
@@ -983,10 +1014,12 @@ final class FeedModel: ObservableObject {
             if !Task.isCancelled && canLoadMore && needsMoreSoon {
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 280_000_000)
-                    await self?.loadMore()
+                    guard let self, self.loadGeneration == generation else { return }
+                    await self.loadMore()
                 }
             }
         } catch {
+            guard generation == loadGeneration, !Task.isCancelled else { return }
             // Keep existing playable items visible on transient errors; only show an error card if feed is empty
             if items.isEmpty {
                 if !store.data.downloaded.isEmpty {
@@ -1005,7 +1038,7 @@ final class FeedModel: ObservableObject {
         case .following:
             return await fetchMultiFollowing(api: api, store: store)
         case .category(let name):
-            let recentSeen = Array(store.data.seenIDs.suffix(120))
+            let recentSeen = store.recentSeenIDs
             let resp = try await api.category(
                 name,
                 sort: sort.rawValue,
@@ -1127,6 +1160,7 @@ final class FeedModel: ObservableObject {
             blocked: algo.blockedTags,
             count: 6
         )
+        let generation = loadGeneration
         let topSubs = Array(store.topAlgorithmSubreddits.prefix(4))
         let rot = self.ofMixOffset
         self.ofMixOffset += 1
@@ -1140,10 +1174,13 @@ final class FeedModel: ObservableObject {
         let tagSubCursor = tagPickForHome.flatMap { tasteCursors["tsub:\($0)"] }
         let subCursor = subPickForHome.flatMap { tasteCursors["sub:\($0)"] }
 
+        let sortValue = sort.rawValue
         async let personalTask: GoonedFeedResponse? = store.data.redditSession.isConnected
-            ? (try? await RedditPersonalAPI.shared.homeFeed(after: curPR))
+            ? await withTimeoutOrNil(seconds: 4.5) { try? await RedditPersonalAPI.shared.homeFeed(after: curPR) }
             : nil
-        async let generalNsfwTask: GoonedFeedResponse? = try? await api.forYou(sort: self.sort.rawValue, after: cursor, limit: 24)
+        async let generalNsfwTask: GoonedFeedResponse? = withTimeoutOrNil(seconds: 4.5) {
+            try? await api.forYou(sort: sortValue, after: cursor, limit: 24)
+        }
         async let tasteTask: (posts: [Gif], nextCat: String?, nextTagSub: String?, nextSub: String?) = {
             var batch: [Gif] = []
             var outCat: String? = nil
@@ -1168,6 +1205,7 @@ final class FeedModel: ObservableObject {
         }()
 
         let (pResp, gResp, tRes) = await (personalTask, generalNsfwTask, tasteTask)
+        guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
         if let pa = pResp?.after { self.redditMixAfterCursor = pa }
         if let pick = tagPickForHome {
             if let c = tRes.nextCat { tasteCursors["cat:\(pick)"] = c }
@@ -1191,7 +1229,7 @@ final class FeedModel: ObservableObject {
         return GoonedFeedResponse(posts: combined, after: nextCursor)
     }
 
-    private func withTimeoutOrNil<T>(
+    private nonisolated func withTimeoutOrNil<T: Sendable>(
         seconds: Double,
         operation: @escaping @Sendable () async -> T?
     ) async -> T? {
@@ -1262,6 +1300,7 @@ final class FeedModel: ObservableObject {
         }
 
         var collected: [Gif] = []
+        let generation = loadGeneration
         var nextCursors: [String: String] = [:]
 
         await withTaskGroup(of: (String, GoonedFeedResponse).self) { group in
@@ -1269,6 +1308,7 @@ final class FeedModel: ObservableObject {
                 let poolKey = entry.key
                 let poolCursor = entry.cursor
                 group.addTask {
+                    let resp = await self.withTimeoutOrNil(seconds: 4.5) { () -> GoonedFeedResponse? in
                     let resp: GoonedFeedResponse
                     if poolKey == "reddit" {
                         resp = (try? await api.following(subreddits: subs, users: users, after: poolCursor)) ?? GoonedFeedResponse(posts: [], after: nil)
@@ -1293,6 +1333,8 @@ final class FeedModel: ObservableObject {
                         let chandle = parts.count > 1 ? parts[1] : cid
                         resp = await OnlyFansAPI.shared.creatorFeed(id: cid, handle: chandle, sort: sortRaw, after: poolCursor)
                     }
+                    return resp
+                    } ?? GoonedFeedResponse(posts: [], after: nil)
                     return (poolKey, resp)
                 }
             }
@@ -1304,6 +1346,7 @@ final class FeedModel: ObservableObject {
             }
         }
 
+        guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
         for (k, v) in nextCursors {
             followingCursors[k] = v
         }
@@ -1318,6 +1361,7 @@ final class FeedModel: ObservableObject {
         store: UserStore,
         cursor: String?
     ) async -> GoonedFeedResponse {
+        let generation = loadGeneration
         let taste = SmartTasteEngine.shared.state
         let settings = taste.sourceSettings
         let rawWeights = taste.sourceWeights
@@ -1438,6 +1482,7 @@ final class FeedModel: ObservableObject {
             redditTask, redditTasteTask, ofTask, xTask, r34Task, pixivTask, longTask, personalRedditTask
         )
 
+        guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
         if let xa = xResp?.after { self.xMixAfterCursor = xa }
         if let ofa = ofResp?.after { self.ofMixAfterCursor = ofa }
         if let r34a = r34Resp?.after { self.r34MixAfterCursor = r34a }
@@ -1453,20 +1498,23 @@ final class FeedModel: ObservableObject {
         }
         self.ofMixOffset += 1
 
-        func prep(_ posts: [Gif]?) -> [Gif] {
+        func prep(_ posts: [Gif]?) async -> [Gif] {
             guard let posts else { return [] }
             let filtered = posts.filter { !store.isBlockedByAlgorithm($0) }
-            return store.rankWithAlgorithm(filtered, triggerVisualPrecompute: false)
+            return await store.rankForFeed(filtered, triggerVisualPrecompute: false)
         }
 
-        let rPosts = prep((rTasteRes.posts + (rResp?.posts ?? [])))
-        let ofPosts = prep(ofResp?.posts)
-        let xPosts = prep(xResp?.posts)
-        let r34Posts = prep(r34Resp?.posts)
-        let pixivPosts = prep(pixivResp?.posts)
-        let longPosts = prep(longResp?.posts)
-        let prPosts = prep(prResp?.posts)
+        async let rankedReddit = prep((rTasteRes.posts + (rResp?.posts ?? [])))
+        async let rankedOF = prep(ofResp?.posts)
+        async let rankedX = prep(xResp?.posts)
+        async let rankedR34 = prep(r34Resp?.posts)
+        async let rankedPixiv = prep(pixivResp?.posts)
+        async let rankedLong = prep(longResp?.posts)
+        async let rankedPersonal = prep(prResp?.posts)
 
+        guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
+        let (rPosts, ofPosts, xPosts, r34Posts, pixivPosts, longPosts, prPosts) = await (rankedReddit, rankedOF, rankedX, rankedR34, rankedPixiv, rankedLong, rankedPersonal)
+        guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
         var rawActive: [(key: String, weight: Double, posts: [Gif])] = []
         if !rPosts.isEmpty { rawActive.append(("reddit", max(0.20, rawWeights["reddit"] ?? 1.0), rPosts)) }
         if !ofPosts.isEmpty { rawActive.append(("onlyfans", max(0.20, rawWeights["onlyfans"] ?? 1.0), ofPosts)) }
@@ -1602,6 +1650,10 @@ final class FeedModel: ObservableObject {
             ofPostsTask, r34PostsTask, longPostsTask, xPostsTask, pixivPostsTask, redditSearchTask
         )
 
+        let inputs = [xResp.posts, ofResp.posts, r34Resp.posts, pixivResp.posts, redditPosts, longResp.posts]
+        await Task.detached(priority: .userInitiated) {
+            for post in inputs.joined() { _ = SmartTasteEngine.extractExtendedTags(from: post, categories: categories) }
+        }.value
         var scoreCache: [String: Double] = [:]
         let cleanLower = clean.lowercased()
         func relevanceScore(_ g: Gif) -> Double {
@@ -1629,15 +1681,12 @@ final class FeedModel: ObservableObject {
             return val
         }
 
-        let r34Ranked = r34Resp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
-        let ofRanked = ofResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
-        let xRanked = xResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
-        let pixivRanked = pixivResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
-        let longRanked = longResp.posts.sorted { relevanceScore($0) > relevanceScore($1) }
-        let redditRanked = redditPosts.sorted { relevanceScore($0) > relevanceScore($1) }
-
+        for post in inputs.joined() { _ = relevanceScore(post) }
+        let scores = scoreCache
+        let buckets = await Task.detached(priority: .userInitiated) {
+            inputs.map { $0.sorted { (scores[$0.id] ?? 0) > (scores[$1.id] ?? 0) } }
+        }.value
         var combined: [Gif] = []
-        let buckets = [xRanked, ofRanked, r34Ranked, pixivRanked, redditRanked, longRanked]
         let maxLen = buckets.map(\.count).max() ?? 0
         for i in 0..<maxLen {
             for b in buckets where i < b.count {

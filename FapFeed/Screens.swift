@@ -170,11 +170,11 @@ struct GoonedBrowseOverlay: View {
             searchScope = initialScope
         }
         .task {
-            if featuredOFCreators.isEmpty {
+            if (initialScope == .all || initialScope == .of) && featuredOFCreators.isEmpty {
                 featuredOFCreators = await OnlyFansAPI.shared.topCreators(limit: 12)
             }
         }
-        .task(id: query) {
+        .task(id: "\(searchScope)-\(query)") {
             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else {
                 searchResults = GoonedSearchResponsePlaceholder()
@@ -184,15 +184,17 @@ struct GoonedBrowseOverlay: View {
                 return
             }
             isSearching = true
-            defer { isSearching = false }
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            defer { if !Task.isCancelled { isSearching = false } }
+            try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled else { return }
-            async let redditTask = try? GoonedAPI.shared.search(q)
-            async let r34Task = Rule34API.shared.autocomplete(q)
-            async let ofTask = OnlyFansAPI.shared.searchCreators(q, limit: 25)
-            async let eromeTask = LongVideoAPI.shared.searchEromePreview(query: q, limit: 8)
+            let scope = searchScope
+            async let redditTask = scope == .all || scope == .reddit ? (try? await GoonedAPI.shared.search(q)) : nil
+            async let r34Task = scope == .all || scope == .rule34 ? await Rule34API.shared.autocomplete(q) : []
+            async let ofTask = scope == .all || scope == .of ? await OnlyFansAPI.shared.searchCreators(q, limit: 25) : []
+            async let eromeTask = scope == .all || scope == .erome ? await LongVideoAPI.shared.searchEromePreview(query: q, limit: 8) : []
             let (redditRes, r34Res, ofRes, eromeRes) = await (redditTask, r34Task, ofTask, eromeTask)
             guard !Task.isCancelled else { return }
+            searchResults = GoonedSearchResponsePlaceholder()
             if let redditRes {
                 searchResults = GoonedSearchResponsePlaceholder(subreddits: redditRes.subreddits, users: redditRes.users)
             }
@@ -878,7 +880,7 @@ struct GoonedBrowseOverlay: View {
                             ForEach(eromePreview.prefix(6)) { post in
                                 Button {
                                     store.recordSearchSignal(clean)
-                                    onSelectFeed(.longSearch(.erome, clean))
+                                    onOpenPost(post)
                                 } label: {
                                     HStack(spacing: 10) {
                                         RemoteImageView(

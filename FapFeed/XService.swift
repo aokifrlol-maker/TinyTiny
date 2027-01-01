@@ -524,6 +524,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
     private var webView: WKWebView?
     private var webViewCreationTask: Task<WKWebView, Never>?
+    private var activeTargetURL: URLComponents?
     private var activeRouteKey: String = ""
     private var routeBuffers: [String: [Gif]] = [:]
     private var seenIds = Set<String>()
@@ -763,17 +764,18 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
                             } else if (src && typeof src === 'object') {
                                 Object.keys(src).forEach(function(k) { hdrs[k] = src[k]; });
                             }
-                            window.webkit.messageHandlers.xBridge.postMessage({ type: 'graphqlOp', op: matchedOp, url: url, headers: hdrs });
+                            window.webkit.messageHandlers.xBridge.postMessage({ type: 'graphqlOp', op: matchedOp, url: url, headers: hdrs, pageUrl: location.href });
                         }
                     }
                 } catch (e) {}
+                const pageAtRequest = location.href;
                 const resp = await origFetch.apply(this, args);
                 try {
                     if (shouldCapture(url)) {
                         const clone = resp.clone();
                         clone.text().then(function(body) {
                             if (body && body.length > 10 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xBridge) {
-                                window.webkit.messageHandlers.xBridge.postMessage({ type: 'payload', url: url, pageUrl: location.href, body: body, status: resp.status });
+                                window.webkit.messageHandlers.xBridge.postMessage({ type: 'payload', url: url, pageUrl: pageAtRequest, body: body, status: resp.status });
                             }
                         }).catch(function(){});
                     }
@@ -785,6 +787,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             const origSend = XMLHttpRequest.prototype.send;
             XMLHttpRequest.prototype.open = function(method, url) {
                 this.__goonedUrl = url;
+                this.__goonedPage = location.href;
                 return origOpen.apply(this, arguments);
             };
             XMLHttpRequest.prototype.send = function() {
@@ -794,7 +797,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
                         const url = xhr.__goonedUrl || '';
                         if (shouldCapture(url) && xhr.responseText && xhr.responseText.length > 10) {
                             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.xBridge) {
-                                window.webkit.messageHandlers.xBridge.postMessage({ type: 'payload', url: url, pageUrl: location.href, body: xhr.responseText, status: xhr.status });
+                                window.webkit.messageHandlers.xBridge.postMessage({ type: 'payload', url: url, pageUrl: xhr.__goonedPage, body: xhr.responseText, status: xhr.status });
                             }
                         }
                     } catch (e) {}
@@ -890,7 +893,6 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
     }
 
     func warmUp() async {
-        // VPS handles X feeds directly — avoid eagerly spinning up a hidden WKWebView on cold launch.
     }
 
     /// Hydrates the search/profile lane once so the first search can use instant in-app navigation.
@@ -914,11 +916,19 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             return
         }
 
+        if activeRouteKey.hasPrefix("x_search_") || activeRouteKey.hasPrefix("x_user_") {
+            guard let page = body["pageUrl"] as? String, let actual = URLComponents(string: page),
+                  let expected = activeTargetURL, actual.path == expected.path else { return }
+            for key in ["q", "f"] {
+                let value = actual.queryItems?.first(where: { $0.name == key })?.value
+                if value != expected.queryItems?.first(where: { $0.name == key })?.value { return }
+            }
+        }
         if type == "graphqlOp",
            let op = body["op"] as? String,
            let url = body["url"] as? String {
             let hdrs = (body["headers"] as? [String: String]) ?? [:]
-            let opKey = (op == "UserMedia" && !activeRouteKey.isEmpty) ? "UserMedia:\(activeRouteKey)" : op
+            let opKey = ((op == "UserMedia" || op == "SearchTimeline") && !activeRouteKey.isEmpty) ? "\(op):\(activeRouteKey)" : op
             capturedGraphQLOps[opKey] = (url: url, headers: hdrs)
             if op == "SearchTimeline" {
                 capturedSearchURL = url
@@ -1185,6 +1195,10 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         if isRefresh {
             seenIdsByRoute[routeKey] = []
+            if routeKey.hasPrefix("x_search_") {
+                directDisabledOps.remove("SearchTimeline:" + routeKey)
+                routeCursors.removeValue(forKey: routeKey)
+            }
             if routeKey.hasPrefix("x_user_") {
                 let staleTokens = waiters
                     .filter { $0.routeKey.hasPrefix("x_user_") && $0.routeKey != routeKey }
@@ -1199,6 +1213,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         if !isRefresh, let existing = routeBuffers[routeKey], !existing.isEmpty {
             routeBuffers[routeKey] = []
+            activeTargetURL = URLComponents(url: targetURL, resolvingAgainstBaseURL: false)
             activeRouteKey = routeKey
             pageCounter += 1
             if let wv = webView {
@@ -1212,6 +1227,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
 
         if !isRefresh, let existing = routeBuffers[routeKey], !existing.isEmpty {
             routeBuffers[routeKey] = []
+            activeTargetURL = URLComponents(url: targetURL, resolvingAgainstBaseURL: false)
             activeRouteKey = routeKey
             pageCounter += 1
             if let wv = webView {
@@ -1228,6 +1244,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         if isRefresh || activeRouteKey != routeKey {
             pumpTask?.cancel()
             pumpTask = nil
+            activeTargetURL = URLComponents(url: targetURL, resolvingAgainstBaseURL: false)
             activeRouteKey = routeKey
             if isRefresh {
                 routeBuffers[routeKey] = []
@@ -1362,6 +1379,9 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         }
         let isStageStart = (after == nil) || (activeRouteKey != target.routeKey)
 
+        if !isStageStart, let cursor = capturedCursor(for: target.routeKey),
+           let direct = await fetchGraphQLDirect(op: "SearchTimeline:" + target.routeKey, routeKey: target.routeKey, cursor: cursor),
+           !direct.posts.isEmpty { return direct }
         let res = await fetchFeed(
             routeKey: target.routeKey,
             targetURL: target.url,
@@ -1421,7 +1441,7 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
         guard let targetURL = comps.url?.absoluteString else { return nil }
         let cleanHeaders = template.headers.filter { key, _ in
             let lower = key.lowercased()
-            return lower != "x-client-transaction-id" && lower != "x-xp-forwarded-for"
+            return lower != "x-xp-forwarded-for"
         }
         let js = """
         const res = await fetch(url, { headers: cleanHeaders, credentials: 'include' });
@@ -1462,166 +1482,6 @@ final class XWebEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNa
             routeCursors[routeKey] = nextCursor
         }
         return filtered.isEmpty ? nil : GoonedFeedResponse(posts: filtered, after: nextCursor)
-    }
-
-    /// Fast VPS-accelerated X feed fetch (home, following, bookmarks, search) — zero WebView overhead.
-    func fetchFeedViaVPS(
-        op: String,
-        routeKey: String,
-        query: String? = nil,
-        product: String = "Top",
-        after: String? = nil
-    ) async -> GoonedFeedResponse? {
-        let session = UserStore.shared.data.xSession
-        guard session.isConnected else { return nil }
-
-        let rawCursor: String?
-        if let after {
-            if after.hasPrefix("cursor:") {
-                let stripped = String(after.dropFirst(7))
-                rawCursor = stripped.isEmpty ? nil : stripped
-            } else if let captured = routeCursors[routeKey], captured.hasPrefix("cursor:") {
-                let stripped = String(captured.dropFirst(7))
-                rawCursor = stripped.isEmpty ? nil : stripped
-            } else {
-                return nil
-            }
-        } else {
-            seenIdsByRoute[routeKey] = []
-            routeCursors.removeValue(forKey: routeKey)
-            rawCursor = nil
-        }
-
-        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/x") else { return nil }
-        var payload: [String: Any] = [
-            "op": op,
-            "product": product,
-            "authToken": session.authToken,
-            "ct0": session.ct0,
-            "userId": session.userId,
-            "count": 40
-        ]
-        if let query, !query.isEmpty {
-            payload["query"] = query
-        }
-        if let rawCursor, !rawCursor.isEmpty {
-            payload["cursor"] = rawCursor
-        }
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 8
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FapFeed/2.1.0", forHTTPHeaderField: "User-Agent")
-        req.httpBody = bodyData
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if http.statusCode == 429 {
-            // Do NOT freeze the phone's X engine — seamlessly fall back to residential IP
-            return nil
-        }
-        guard http.statusCode == 200 else { return nil }
-
-        let parsed = await Task.detached(priority: .userInitiated) {
-            (
-                tweets: XTweetParser.parseTweets(from: data, routeKey: routeKey),
-                cursor: XTweetParser.extractBottomCursor(from: data)
-            )
-        }.value
-
-        let store = UserStore.shared
-        let allowSeen = Self.routeAllowsSeen(routeKey)
-        let fresh = parsed.tweets.filter { post in
-            guard allowSeen || (!store.isSeen(post) && !store.isBlockedByAlgorithm(post)) else { return false }
-            return insertSeen(post.canonicalDedupeKey, route: routeKey)
-        }
-        let nextCursor = parsed.cursor.flatMap { $0.isEmpty ? nil : $0 }
-        if let nextCursor {
-            routeCursors[routeKey] = "cursor:\(nextCursor)"
-        }
-        guard !fresh.isEmpty else { return nil }
-        return GoonedFeedResponse(posts: fresh, after: nextCursor.map { "cursor:\($0)" })
-    }
-
-    /// Fast VPS-accelerated X `@user` media fetch (~300ms, zero WebView overhead).
-    func fetchUserMediaViaVPS(username: String, routeKey: String, after: String?) async -> GoonedFeedResponse? {
-        let session = UserStore.shared.data.xSession
-        guard session.isConnected else { return nil }
-
-        let clean = username
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "@", with: "")
-            .replacingOccurrences(of: "x:", with: "")
-        guard !clean.isEmpty else { return nil }
-
-        let rawCursor: String?
-        if let after {
-            if after.hasPrefix("cursor:") {
-                let stripped = String(after.dropFirst(7))
-                rawCursor = stripped.isEmpty ? nil : stripped
-            } else if let captured = routeCursors[routeKey], captured.hasPrefix("cursor:") {
-                let stripped = String(captured.dropFirst(7))
-                rawCursor = stripped.isEmpty ? nil : stripped
-            } else {
-                return nil
-            }
-        } else {
-            seenIdsByRoute[routeKey] = []
-            routeCursors.removeValue(forKey: routeKey)
-            rawCursor = nil
-        }
-
-        guard let url = URL(string: "\(LicenseManager.defaultServerURL)/v1/feed/x-user") else { return nil }
-        var payload: [String: Any] = [
-            "username": clean,
-            "authToken": session.authToken,
-            "ct0": session.ct0,
-            "count": 40
-        ]
-        if let rawCursor {
-            payload["cursor"] = rawCursor
-        }
-        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
-
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.timeoutInterval = 8
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("FapFeed/2.1.0", forHTTPHeaderField: "User-Agent")
-        req.httpBody = bodyData
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse else {
-            return nil
-        }
-        if http.statusCode == 429 {
-            // Do NOT freeze the phone's X engine — seamlessly fall back to on-device WebView
-            return nil
-        }
-        guard http.statusCode == 200 else { return nil }
-
-        let parsed = await Task.detached(priority: .userInitiated) {
-            (
-                tweets: XTweetParser.parseTweets(from: data, routeKey: routeKey),
-                cursor: XTweetParser.extractBottomCursor(from: data)
-            )
-        }.value
-
-        let fresh = parsed.tweets.filter { post in
-            insertSeen(post.canonicalDedupeKey, route: routeKey)
-        }
-        let nextCursor = parsed.cursor.flatMap { $0.isEmpty ? nil : $0 }
-        if let nextCursor {
-            routeCursors[routeKey] = "cursor:\(nextCursor)"
-        }
-        if !fresh.isEmpty || (after != nil && nextCursor != nil) {
-            return GoonedFeedResponse(posts: fresh, after: nextCursor.map { "cursor:\($0)" })
-        }
-        return nil
     }
 
     /// Follows or unfollows an account directly on the user's real X account using authenticated CSRF headers.
@@ -1689,7 +1549,7 @@ enum XAPI {
     private static var tasteRoundRobin: Int = 0
     private static var tasteSearchCursors: [String: String] = [:]
 
-    private static func fetchForYouOnDeviceThenVPS(after: String?) async -> GoonedFeedResponse {
+    private static func fetchForYouOnDevice(after: String?) async -> GoonedFeedResponse {
         if let direct = await XWebEngine.home.fetchGraphQLDirect(op: "HomeTimeline", routeKey: "x_foryou", count: 40, cursor: after),
            !direct.posts.isEmpty {
             return direct
@@ -1703,10 +1563,6 @@ enum XAPI {
         )
         if !webRes.posts.isEmpty {
             return webRes
-        }
-        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "home", routeKey: "x_foryou", after: after),
-           !vps.posts.isEmpty {
-            return vps
         }
         return webRes
     }
@@ -1737,7 +1593,7 @@ enum XAPI {
                 let q = "nsfw \(pick) \(blocked)".trimmingCharacters(in: .whitespaces)
                 let tagCursor = tasteSearchCursors[pickKey]
 
-                async let homeTask = fetchForYouOnDeviceThenVPS(after: after)
+                async let homeTask = fetchForYouOnDevice(after: after)
                 async let tagTask = XAPI.search(q, sort: "Top", after: tagCursor)
                 let (h, t) = await (homeTask, tagTask)
                 if let ta = t.after, !ta.isEmpty {
@@ -1761,7 +1617,7 @@ enum XAPI {
             }
         }
 
-        return await fetchForYouOnDeviceThenVPS(after: after)
+        return await fetchForYouOnDevice(after: after)
     }
 
     static func following(after: String? = nil) async -> GoonedFeedResponse {
@@ -1779,10 +1635,6 @@ enum XAPI {
         if !webRes.posts.isEmpty {
             return webRes
         }
-        if let vps = await XWebEngine.home.fetchFeedViaVPS(op: "following", routeKey: "x_following", after: after),
-           !vps.posts.isEmpty {
-            return vps
-        }
         return webRes
     }
 
@@ -1799,10 +1651,6 @@ enum XAPI {
         )
         if !webRes.posts.isEmpty {
             return webRes
-        }
-        if let vps = await XWebEngine.shared.fetchFeedViaVPS(op: "bookmarks", routeKey: "x_bookmarks", after: after),
-           !vps.posts.isEmpty {
-            return vps
         }
         return webRes
     }
@@ -1869,27 +1717,7 @@ enum XAPI {
     }
 
     static func search(_ query: String, sort: String = "Top", after: String? = nil) async -> GoonedFeedResponse {
-        let onDevice = await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
-        if !onDevice.posts.isEmpty {
-            return onDevice
-        }
-        let cleaned = query
-            .replacingOccurrences(of: "x:", with: "", options: .caseInsensitive)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let baseQuery = cleaned.isEmpty ? "nsfw" : cleaned
-        let isLatest = sort.lowercased() == "new" || sort.lowercased() == "latest"
-        let product = isLatest ? "Latest" : "Top"
-        let routeKey = "x_search_\(baseQuery.lowercased())_\(product.lowercased())"
-        if let vps = await XWebEngine.shared.fetchFeedViaVPS(
-            op: "search",
-            routeKey: routeKey,
-            query: "\(baseQuery) filter:videos",
-            product: product,
-            after: after
-        ), !vps.posts.isEmpty {
-            return vps
-        }
-        return onDevice
+        await XWebEngine.shared.searchFast(query: query, sort: sort, after: after)
     }
 
     static func userMedia(_ username: String, after: String? = nil) async -> GoonedFeedResponse {
@@ -1898,10 +1726,6 @@ enum XAPI {
             .replacingOccurrences(of: "@", with: "")
             .replacingOccurrences(of: "x:", with: "")
         let routeKey = "x_user_\(clean.lowercased())"
-        if let vps = await XWebEngine.shared.fetchUserMediaViaVPS(username: clean, routeKey: routeKey, after: after),
-           (!vps.posts.isEmpty || (after != nil && vps.after != nil)) {
-            return vps
-        }
         if let after {
             let effectiveCursor = after.hasPrefix("cursor:") ? after : XWebEngine.shared.capturedCursor(for: routeKey)
             if let effectiveCursor,

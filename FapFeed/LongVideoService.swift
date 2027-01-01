@@ -195,7 +195,7 @@ actor LongVideoAPI {
         default: order = "most-popular"
         }
         let q = query.isEmpty ? "all" : query
-        let vpsURLString = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "all")&order=\(order)&page=\(page)&per_page=24"
+        let vpsURLString = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=\(q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "all")&order=\(order)&page=\(page)&per_page=24&gay=\(suppressGay && !q.lowercased().contains("gay") ? 0 : 1)"
         var json: [String: Any]? = nil
         if let vpsURL = URL(string: vpsURLString) {
             var vReq = URLRequest(url: vpsURL)
@@ -360,7 +360,7 @@ actor LongVideoAPI {
             } else if sort == "top" {
                 targetURL = URL(string: page <= 1 ? "https://www.xvideos.com/best" : "https://www.xvideos.com/best/\(page - 1)")
             } else {
-                targetURL = URL(string: page <= 1 ? "https://www.xvideos.com/" : "https://www.xvideos.com/new/\(page)")
+                targetURL = URL(string: page <= 1 ? "https://www.xvideos.com/" : "https://www.xvideos.com/\(page - 1)")
             }
         } else {
             var comps = URLComponents(string: "https://www.xvideos.com/")!
@@ -492,11 +492,14 @@ actor LongVideoAPI {
         }
         comps.queryItems = items
 
-        guard let url = comps.url,
-              let (data, _) = try? await session.data(from: url),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let videos = json["videos"] as? [[String: Any]] else {
-            return []
+        guard let url = comps.url else { return [] }
+        var videos: [[String: Any]] = []
+        for client in [session, desktopSession] {
+            guard let (data, _) = try? await client.data(from: url),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rows = json["videos"] as? [[String: Any]], !rows.isEmpty else { continue }
+            videos = rows
+            break
         }
 
         return videos.compactMap { v -> Gif? in
@@ -694,6 +697,7 @@ actor LongVideoAPI {
                 let ns = cleaned as NSString
                 for m in regex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
                     let s = ns.substring(with: m.range)
+                    if ["preview", "hover", "thumb"].contains(where: { s.lowercased().contains($0) }) { continue }
                     if seen.insert(s).inserted, let u = URL(string: s) {
                         urls.append(u)
                     }
@@ -725,10 +729,12 @@ actor LongVideoAPI {
         var posts: [Gif] = []
         var seen = Set<String>()
 
-        if let url = targetURL,
-           let (data, resp) = try? await desktopSession.data(from: url),
-           (resp as? HTTPURLResponse)?.statusCode == 200,
-           let html = String(data: data, encoding: .utf8) {
+        var proxy = URLComponents(string: "\(LicenseManager.defaultServerURL)/v1/feed/spankbang")
+        proxy?.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "sort", value: sort), URLQueryItem(name: "page", value: String(page))]
+        for url in [proxy?.url, targetURL].compactMap({ $0 }) {
+            guard let (data, resp) = try? await desktopSession.data(from: url),
+                  (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let html = String(data: data, encoding: .utf8) else { continue }
             let pattern = #"href="(/[a-z0-9\-_]+/video/[^"]+)"[^>]*title="([^"]+)"[\s\S]{0,650}?(?:data-src|src)="(https://[^"]+\.(?:jpg|webp)[^"]*)""#
             if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
                 let ns = html as NSString
@@ -748,6 +754,7 @@ actor LongVideoAPI {
                     ))
                 }
             }
+            if !posts.isEmpty { break }
         }
 
         // If SpankBang is gated by Cloudflare 403 challenge or returned empty, seamlessly serve SpankBang HD catalog via XVideos + Eporner
@@ -963,30 +970,44 @@ actor LongVideoAPI {
 
     // MARK: - Unified Lazy Playable URL Resolver
 
-    static func resolveViaVPS(pageURL: String) async -> String? {
+    private static func resolveViaVPS(pageURL: String, forceRefresh: Bool = false) async -> [URL] {
         guard !pageURL.isEmpty,
-              let endpoint = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/resolve") else {
-            return nil
+              let endpoint = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/resolve\(forceRefresh ? "?force=1" : "")") else {
+            return []
         }
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
         req.timeoutInterval = 12
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("FapFeed/2.0.0", forHTTPHeaderField: "User-Agent")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["url": pageURL])
+        var payload: [String: Any] = ["url": pageURL]
+        if forceRefresh { payload["force"] = true }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               (resp as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               (json["ok"] as? Bool) == true,
               let streamUrl = json["streamUrl"] as? String,
               !streamUrl.isEmpty else {
-            return nil
+            return []
         }
-        return streamUrl
+        let formats = json["formats"] as? [[String: Any]] ?? []
+        var seen = Set<String>()
+        return ([streamUrl] + formats.compactMap { $0["url"] as? String }).compactMap { value in
+            guard seen.insert(value).inserted, let url = URL(string: value),
+                  url.scheme == "https" || url.scheme == "http" else { return nil }
+            return url
+        }
     }
 
-    func resolvePlayableURLs(for gif: Gif) async -> [URL] {
-        if let cached = resolvedCache[gif.id], Date().timeIntervalSince(cached.cachedAt) < 1800, !cached.urls.isEmpty {
+    func invalidateCache(for postId: String) {
+        resolvedCache.removeValue(forKey: postId)
+    }
+
+    func resolvePlayableURLs(for gif: Gif, forceRefresh: Bool = false) async -> [URL] {
+        if forceRefresh {
+            resolvedCache.removeValue(forKey: gif.id)
+        } else if let cached = resolvedCache[gif.id], Date().timeIntervalSince(cached.cachedAt) < 900, !cached.urls.isEmpty {
             return cached.urls
         }
 
@@ -1018,22 +1039,20 @@ actor LongVideoAPI {
             urls = await resolveErome(pageURL: src)
         }
 
-        if urls.isEmpty {
+        if urls.isEmpty && MediaMetaRegistry.albumItems(for: gif.id).isEmpty {
             let fallbackPageURL: String? = {
                 if let p = gif.permalink, p.hasPrefix("http") { return p }
                 if src.hasPrefix("http") { return src }
                 return nil
             }()
-            if let page = fallbackPageURL,
-               let resolved = await Self.resolveViaVPS(pageURL: page),
-               let u = URL(string: resolved) {
-                urls = [u]
+            if let page = fallbackPageURL {
+                urls = await Self.resolveViaVPS(pageURL: page, forceRefresh: forceRefresh)
             }
         }
 
         if !urls.isEmpty {
             if resolvedCache.count > 250 {
-                let cutoff = Date().addingTimeInterval(-1800)
+                let cutoff = Date().addingTimeInterval(-900)
                 resolvedCache = resolvedCache.filter { $0.value.cachedAt > cutoff }
                 if resolvedCache.count > 250 {
                     let oldestKeys = resolvedCache.sorted { $0.value.cachedAt < $1.value.cachedAt }.prefix(80).map(\.key)
@@ -1079,7 +1098,7 @@ actor LongVideoAPI {
     }
 
     private func extractWindowInitialsJSON(from html: String) -> String? {
-        guard let marker = html.range(of: "window.initials=") ?? html.range(of: "window.initials = ") else { return nil }
+        guard let marker = html.range(of: #"window\.initials\s*=\s*"#, options: .regularExpression) else { return nil }
         let slice = html[marker.upperBound...]
         guard let endScript = slice.range(of: "</script>") else { return nil }
         var body = String(slice[..<endScript.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)

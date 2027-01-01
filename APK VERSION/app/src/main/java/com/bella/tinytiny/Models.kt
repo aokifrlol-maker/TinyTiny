@@ -310,6 +310,11 @@ data class Gif(
                 return false
             }
             if (lower.contains("redgifs.com/watch/") || lower.contains("redgifs.com/ifr/")) return false
+            if (lower.contains("/v1/pixiv/ugoira") ||
+                lower.contains("/v1/media/webm2mp4") ||
+                lower.contains("/v1/media/faststart") ||
+                lower.contains("/v1/media/reddit-mux")
+            ) return true
             if (lower.contains(".mp4") || lower.contains(".mov") || lower.contains(".m4v") || lower.contains(".m3u8") || lower.contains(".webm")) return true
             return lower.contains("video.twimg.com") || lower.contains("v.redd.it") ||
                 lower.contains("eporner.com") || lower.contains("phncdn.com") ||
@@ -322,7 +327,7 @@ data class Gif(
                 val parsed = android.net.Uri.parse(raw)
                 val path = parsed.path?.lowercase() ?: ""
                 if (path.contains("/v1/media/proxy") || path.contains("/v1/media/faststart") ||
-                    path.contains("/v1/media/reddit-mux")
+                    path.contains("/v1/media/webm2mp4") || path.contains("/v1/media/reddit-mux")
                 ) {
                     val inner = parsed.getQueryParameter("url") ?: parsed.getQueryParameter("video")
                     if (!inner.isNullOrBlank()) inner else raw

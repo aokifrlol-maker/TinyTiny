@@ -136,7 +136,10 @@ final class LicenseManager: ObservableObject {
     private var liveSyncTask: Task<Void, Never>? = nil
     private var verifyTask: Task<Void, Never>? = nil
     private var activationEpoch: UInt64 = 0
-    private var lastRemoteBackupVersion: String? = nil
+    private var lastRemoteBackupVersion: String? {
+        get { UserDefaults.standard.string(forKey: "tinytiny.backup.version." + deviceId) }
+        set { UserDefaults.standard.set(newValue, forKey: "tinytiny.backup.version." + deviceId) }
+    }
 
     /// L1: Canonicalizes any pasted license key blob (strips invisible/control Unicode chars,
     /// normalizes Unicode dashes to ASCII `-`, extracts `TT-XXXX-XXXX-XXXX`, or reformats `TTXXXXXXXXXXXX`).
@@ -417,6 +420,7 @@ final class LicenseManager: ObservableObject {
         verifyTask?.cancel()
         verifyTask = nil
         activationEpoch &+= 1
+        lastRemoteBackupVersion = nil
         status = LicenseStatus()
         errorMessage = nil
         let q: [String: Any] = [
@@ -525,7 +529,7 @@ final class LicenseManager: ObservableObject {
         let capturedKey = status.licenseKey
         let capturedEpoch = activationEpoch
 
-        verifyTask?.cancel()
+        if let running = verifyTask { await running.value; return }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             var req = URLRequest(url: url)
@@ -575,6 +579,7 @@ final class LicenseManager: ObservableObject {
         }
         verifyTask = task
         await task.value
+        if capturedEpoch == activationEpoch { verifyTask = nil }
     }
 
     /// L5: Manual "Check Status" with surfaced errors and auto-re-activate if device was unbound.
@@ -780,12 +785,14 @@ final class LicenseManager: ObservableObject {
         let local = UserStore.shared.data
         let isTrulyEmpty = local.liked.isEmpty && local.downloaded.isEmpty
             && !local.xSession.isConnected && !local.redditSession.isConnected
+            && !local.pixivSession.isConnected && !local.r34Credentials.isConnected
             && local.followedUsers.isEmpty && local.followedXUsers.isEmpty
             && local.followedSubreddits.isEmpty
             && local.followedOFCreators.isEmpty
             && local.removedLikedIDs.isEmpty && local.removedDownloadedIDs.isEmpty && local.removedFollows.isEmpty
         let remoteHasData = !backup.userData.liked.isEmpty || !backup.userData.downloaded.isEmpty
             || backup.userData.xSession.isConnected || backup.userData.redditSession.isConnected
+            || backup.userData.pixivSession.isConnected || backup.userData.r34Credentials.isConnected
             || !backup.userData.followedUsers.isEmpty || !backup.userData.followedXUsers.isEmpty
             || !backup.userData.followedSubreddits.isEmpty
             || !backup.userData.followedOFCreators.isEmpty
@@ -910,6 +917,16 @@ final class LicenseManager: ObservableObject {
             } else if !UserStore.shared.data.redditSession.isConnected && backup.userData.redditSession.isConnected {
                 UserStore.shared.data.redditSession = backup.userData.redditSession
             }
+            if mergedRemovedFollows["session:pixiv"] != nil {
+                if shouldDropFollow("session:pixiv") { UserStore.shared.data.pixivSession = PixivSession() }
+            } else if !local.pixivSession.isConnected {
+                UserStore.shared.data.pixivSession = backup.userData.pixivSession
+            } else if local.pixivSession.fanboxSessId.isEmpty {
+                UserStore.shared.data.pixivSession.fanboxSessId = backup.userData.pixivSession.fanboxSessId
+            }
+            if !local.r34Credentials.isConnected && backup.userData.r34Credentials.isConnected {
+                UserStore.shared.data.r34Credentials = backup.userData.r34Credentials
+            }
             UserStore.shared.markSeenBulk(backup.userData.seenIDs)
         }
         SmartTasteEngine.shared.mergeImportedBackup(backup.tasteV2, isLocalEmpty: isTrulyEmpty)
@@ -921,6 +938,12 @@ final class LicenseManager: ObservableObject {
 
     private func injectRestoredSocialCookies() async {
         let store = WKWebsiteDataStore.default().httpCookieStore
+        let pixiv = UserStore.shared.data.pixivSession
+        for (domain, name, value) in [(".pixiv.net", "PHPSESSID", pixiv.phpSessId), (".fanbox.cc", "FANBOXSESSID", pixiv.fanboxSessId)] where !value.isEmpty {
+            if let cookie = HTTPCookie(properties: [.domain: domain, .name: name, .value: value, .path: "/", .secure: "TRUE"]) {
+                await store.setCookie(cookie)
+            }
+        }
         let x = UserStore.shared.data.xSession
         if x.isConnected {
             let xPairs: [(String, String)] = [

@@ -21,6 +21,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.*
@@ -35,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -43,10 +46,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -74,20 +79,30 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         syncFlagSecure()
+        lifecycleScope.launch {
+            kotlinx.coroutines.flow.combine(AppState.hasPasscode, AppState.requirePasscodeOnOpen) { pin, required -> pin && required }
+                .collect { syncFlagSecure() }
+        }
         handleIntent(intent)
-        setContent {
-            androidx.compose.material3.MaterialTheme(
-                colorScheme = androidx.compose.material3.darkColorScheme(
-                    primary = Theme.accent,
-                    onPrimary = Color.White,
-                    secondary = Theme.accentBright,
-                    background = Theme.bg,
-                    surface = Theme.surface,
-                    onBackground = Color.White,
-                    onSurface = Color.White
-                )
-            ) {
-                RootView()
+        lifecycleScope.launch {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                UserStore.shared.data.value
+                SmartTasteEngine.shared.state.value
+            }
+            setContent {
+                androidx.compose.material3.MaterialTheme(
+                    colorScheme = androidx.compose.material3.darkColorScheme(
+                        primary = Theme.accent,
+                        onPrimary = Color.White,
+                        secondary = Theme.accentBright,
+                        background = Theme.bg,
+                        surface = Theme.surface,
+                        onBackground = Color.White,
+                        onSurface = Color.White
+                    )
+                ) {
+                    RootView()
+                }
             }
         }
     }
@@ -242,6 +257,7 @@ private data class CustomBackHistoryItem(
     val creatorGridSource: FeedSource?
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GoonedMainShell() {
     val ctx = LocalContext.current
@@ -327,9 +343,11 @@ fun GoonedMainShell() {
 
     // Live taste-change observers: immediately re-rank, purge suppressed items & fetch fresh candidates (A6)
     LaunchedEffect(userData.algorithm.boostedTags, userData.algorithm.blockedTags) {
+        kotlinx.coroutines.delay(350)
         for (m in listOf(forYouModel, xForYouModel, r34Model, ofForYouModel, longAllModel)) {
+            if (m.items.value.isEmpty()) continue
             m.purgeSuppressedItems()
-            m.refreshTailForUpdatedTaste(fetchFresh = true)
+            m.refreshTailForUpdatedTaste(fetchFresh = m === forYouModel && activeChannel == HomeChannel.FOR_YOU)
         }
     }
 
@@ -429,7 +447,7 @@ fun GoonedMainShell() {
     }
 
     fun isCreatorProfile(src: FeedSource): Boolean = when (src) {
-        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit -> true
+        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit, is FeedSource.PixivUser, is FeedSource.FanboxCreator -> true
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
     }
@@ -447,7 +465,7 @@ fun GoonedMainShell() {
             }
             HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA -> lastPixivChannel = target
             HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS -> lastOFChannel = target
-            HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG -> lastLongChannel = target
+            HomeChannel.LONG_ALL, HomeChannel.LONG_EROME, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG -> lastLongChannel = target
             else -> {}
         }
         if (forceReload || alreadyHere) {
@@ -673,345 +691,476 @@ fun GoonedMainShell() {
             }
         }
 
-        // Top Channel Rail & Single Centered Glass Sub-Channel Pill
+        // Flagship Single-Row Top Header (PDF Section 09: 48dp compact header, NO 3 stacked toolbars, NO giant circles!)
+        var showSourceSheet by remember { mutableStateOf(false) }
         if (activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape && !showR34GridMode && creatorGridSource == null) {
-            Column(
+            val headerTitle = when (activeChannel) {
+                HomeChannel.FOLLOWING -> "Following"
+                HomeChannel.FOR_YOU -> "For You"
+                HomeChannel.X_FOR_YOU -> "𝕏 · For You"
+                HomeChannel.X_FOLLOWING -> "𝕏 · Following"
+                HomeChannel.X_BOOKMARKS -> "𝕏 · Bookmarks"
+                HomeChannel.X_IMAGES -> "𝕏 · Images"
+                HomeChannel.X_LIKES -> "𝕏 · Likes"
+                HomeChannel.REDDIT_HOME -> "Reddit · Home"
+                HomeChannel.REDDIT_POPULAR -> "Reddit · Following"
+                HomeChannel.REDDIT_SAVED -> "Reddit · Saved"
+                HomeChannel.REDDIT_UPVOTED -> "Reddit · Upvoted"
+                HomeChannel.RULE34 -> "Rule34"
+                HomeChannel.RULE34_R34VIDEO -> "R34Video"
+                HomeChannel.RULE34_VIDEOS -> "Rule34 · Videos"
+                HomeChannel.RULE34_ANIMATED -> "Rule34 · Animated"
+                HomeChannel.RULE34_IMAGES -> "Rule34 · Images"
+                HomeChannel.RULE34_SAVED -> "Rule34 · Saved"
+                HomeChannel.PIXIV_FOR_YOU -> "Pixiv · For You"
+                HomeChannel.PIXIV_FOLLOWING -> "Pixiv · Following"
+                HomeChannel.PIXIV_RANKING -> "Pixiv · Ranking"
+                HomeChannel.PIXIV_FANBOX -> "FANBOX"
+                HomeChannel.PIXIV_BOOKMARKS -> "Pixiv · Bookmarks"
+                HomeChannel.PIXIV_UGOIRA -> "Pixiv · Ugoira"
+                HomeChannel.OF_FOR_YOU -> "OnlyFans"
+                HomeChannel.OF_TRENDING -> "OF · Trending"
+                HomeChannel.OF_LATEST -> "OF · Latest"
+                HomeChannel.OF_DMS -> "OF · DMs"
+                HomeChannel.LONG_ALL -> "Videos · All"
+                HomeChannel.LONG_EPORNER -> "Eporner"
+                HomeChannel.LONG_XVIDEOS -> "XVideos"
+                HomeChannel.LONG_PORNHUB -> "Pornhub"
+                HomeChannel.LONG_XHAMSTER -> "xHamster"
+                HomeChannel.LONG_SPANKBANG -> "SpankBang"
+                HomeChannel.LONG_EROME -> "Erome"
+                HomeChannel.CUSTOM -> customModel.source.value.displayTitle
+            }
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Black.copy(alpha = 0.62f), Color.Transparent)
+                        )
+                    )
                     .statusBarsPadding()
-                    .fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .fillMaxWidth()
-                ) {
-                    IconButton(onClick = { activeTab = GoonedDockTab.BROWSE }, modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)) {
-                        Icon(Icons.Default.Search, contentDescription = "Explore", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    if (activeChannel == HomeChannel.CUSTOM) {
-                        Spacer(Modifier.weight(1f))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted)
-                                .clickable { popBack() }
-                                .padding(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Back", tint = Color.White, modifier = Modifier.size(18.dp))
-                            Text(customModel.source.value.displayTitle, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        }
-                        Spacer(Modifier.weight(1f))
-                    } else {
-                        Row(
-                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            ChannelTextTab("Following", activeChannel == HomeChannel.FOLLOWING) { selectFeed(FeedSource.Following) }
-                            ChannelTextTab("For You", activeChannel == HomeChannel.FOR_YOU) { selectFeed(FeedSource.ForYou) }
-                            ChannelIconTab(active = isXGroup, onClick = {
-                                val target = when (lastXChannel) {
-                                    HomeChannel.X_FOLLOWING -> FeedSource.XFollowing
-                                    HomeChannel.X_BOOKMARKS -> FeedSource.XBookmarks
-                                    HomeChannel.X_LIKES -> FeedSource.XLikes
-                                    HomeChannel.X_IMAGES -> FeedSource.XImages
-                                    else -> FeedSource.XForYou
-                                }
-                                selectXOrLogin(target)
-                            }) {
-                                BrandLogoX(26.dp, active = isXGroup, connected = userData.xSession.isConnected)
-                            }
-                            ChannelIconTab(active = isRedditGroup, onClick = {
-                                val target = when (lastRedditChannel) {
-                                    HomeChannel.REDDIT_POPULAR -> FeedSource.RedditPopular
-                                    HomeChannel.REDDIT_SAVED -> FeedSource.RedditSaved
-                                    HomeChannel.REDDIT_UPVOTED -> FeedSource.RedditUpvoted
-                                    else -> FeedSource.RedditHome
-                                }
-                                selectRedditOrLogin(target)
-                            }) {
-                                BrandLogoReddit(26.dp, active = isRedditGroup, connected = userData.redditSession.isConnected)
-                            }
-                            ChannelIconTab(active = isRule34Group, onClick = {
-                                val subTab = when (lastR34Channel) {
-                                    HomeChannel.RULE34_R34VIDEO -> Rule34SubTab.R34_VIDEO
-                                    HomeChannel.RULE34_VIDEOS -> Rule34SubTab.VIDEOS
-                                    HomeChannel.RULE34_ANIMATED -> Rule34SubTab.ANIMATED
-                                    HomeChannel.RULE34_IMAGES -> Rule34SubTab.IMAGES
-                                    HomeChannel.RULE34_SAVED -> Rule34SubTab.SAVED
-                                    else -> Rule34SubTab.ALL
-                                }
-                                selectFeed(FeedSource.Rule34("", subTab))
-                            }) {
-                                BrandLogoRule34(26.dp, active = isRule34Group)
-                            }
-                            ChannelIconTab(active = isPixivGroup, onClick = {
-                                val subTab = when (lastPixivChannel) {
-                                    HomeChannel.PIXIV_FOLLOWING -> PixivSubTab.FOLLOWING
-                                    HomeChannel.PIXIV_RANKING -> PixivSubTab.RANKING
-                                    HomeChannel.PIXIV_FANBOX -> PixivSubTab.FANBOX
-                                    HomeChannel.PIXIV_BOOKMARKS -> PixivSubTab.BOOKMARKS
-                                    HomeChannel.PIXIV_UGOIRA -> PixivSubTab.UGOIRA
-                                    else -> PixivSubTab.FOR_YOU
-                                }
-                                selectFeed(FeedSource.PixivSub(subTab))
-                            }) {
-                                BrandLogoPixiv(26.dp, active = isPixivGroup, connected = userData.pixivSession.isConnected)
-                            }
-                            ChannelIconTab(active = isOFGroup, onClick = {
-                                val target = when (lastOFChannel) {
-                                    HomeChannel.OF_TRENDING -> FeedSource.OFTrending
-                                    HomeChannel.OF_LATEST -> FeedSource.OFLatest
-                                    HomeChannel.OF_DMS -> FeedSource.OFDMs
-                                    else -> FeedSource.OFForYou
-                                }
-                                selectFeed(target)
-                            }) {
-                                BrandLogoOnlyFans(26.dp, active = isOFGroup)
-                            }
-                            ChannelIconTab(active = isLongGroup, onClick = {
-                                val site = when (lastLongChannel) {
-                                    HomeChannel.LONG_EPORNER -> LongVideoSite.EPORNER
-                                    HomeChannel.LONG_XVIDEOS -> LongVideoSite.XVIDEOS
-                                    HomeChannel.LONG_PORNHUB -> LongVideoSite.PORNHUB
-                                    HomeChannel.LONG_XHAMSTER -> LongVideoSite.XHAMSTER
-                                    HomeChannel.LONG_SPANKBANG -> LongVideoSite.SPANKBANG
-                                    else -> LongVideoSite.ALL
-                                }
-                                selectFeed(FeedSource.LongVideos(site))
-                            }) {
-                                BrandLogoLongVideos(26.dp, active = isLongGroup)
-                            }
-                            ChannelIconTab(active = activeChannel == HomeChannel.LONG_EROME, onClick = { selectFeed(FeedSource.LongVideos(LongVideoSite.EROME)) }) {
-                                BrandLogoErome(26.dp, active = activeChannel == HomeChannel.LONG_EROME)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    IconButton(onClick = { showSettingsModal = true }, modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)) {
-                        Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                // Single centered liquidGlassCapsule sub-channel switcher (exact iOS parity!)
-                val subChannels: List<Triple<String, Boolean, () -> Unit>> = when {
-                    isXGroup -> listOf(
-                        Triple("For You", activeChannel == HomeChannel.X_FOR_YOU, { selectXOrLogin(FeedSource.XForYou) }),
-                        Triple("Following", activeChannel == HomeChannel.X_FOLLOWING, { selectXOrLogin(FeedSource.XFollowing) }),
-                        Triple("Bookmarks", activeChannel == HomeChannel.X_BOOKMARKS, { selectXOrLogin(FeedSource.XBookmarks) }),
-                        Triple("Image Only", activeChannel == HomeChannel.X_IMAGES, { selectXOrLogin(FeedSource.XImages) }),
-                        Triple("Likes", activeChannel == HomeChannel.X_LIKES, { selectXOrLogin(FeedSource.XLikes) })
-                    )
-                    isRedditGroup -> listOf(
-                        Triple("Home", activeChannel == HomeChannel.REDDIT_HOME, { selectRedditOrLogin(FeedSource.RedditHome) }),
-                        Triple("Following", activeChannel == HomeChannel.REDDIT_POPULAR, { selectRedditOrLogin(FeedSource.RedditPopular) }),
-                        Triple("Saved", activeChannel == HomeChannel.REDDIT_SAVED, { selectRedditOrLogin(FeedSource.RedditSaved) }),
-                        Triple("Upvoted", activeChannel == HomeChannel.REDDIT_UPVOTED, { selectRedditOrLogin(FeedSource.RedditUpvoted) })
-                    )
-                    // R3: Rule34 Sub-Channel Switcher (6 tabs, scrollable inside frosted capsule)
-                    isRule34Group -> listOf(
-                        Triple("All", activeChannel == HomeChannel.RULE34, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ALL)) }),
-                        Triple("R34Video", activeChannel == HomeChannel.RULE34_R34VIDEO, { selectFeed(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO)) }),
-                        Triple("Videos", activeChannel == HomeChannel.RULE34_VIDEOS, { selectFeed(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }),
-                        Triple("Animated", activeChannel == HomeChannel.RULE34_ANIMATED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }),
-                        Triple("Images", activeChannel == HomeChannel.RULE34_IMAGES, { selectFeed(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }),
-                        Triple("Saved", activeChannel == HomeChannel.RULE34_SAVED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.SAVED)) })
-                    )
-                    isPixivGroup -> listOf(
-                        Triple("For You", activeChannel == HomeChannel.PIXIV_FOR_YOU, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU)) }),
-                        Triple("Following", activeChannel == HomeChannel.PIXIV_FOLLOWING, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOLLOWING)) }),
-                        Triple("Ranking", activeChannel == HomeChannel.PIXIV_RANKING, { selectFeed(FeedSource.PixivSub(PixivSubTab.RANKING)) }),
-                        Triple("FANBOX", activeChannel == HomeChannel.PIXIV_FANBOX, { selectFeed(FeedSource.PixivSub(PixivSubTab.FANBOX)) }),
-                        Triple("Bookmarks", activeChannel == HomeChannel.PIXIV_BOOKMARKS, { selectFeed(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }),
-                        Triple("Ugoira", activeChannel == HomeChannel.PIXIV_UGOIRA, { selectFeed(FeedSource.PixivSub(PixivSubTab.UGOIRA)) })
-                    )
-                    isOFGroup -> listOf(
-                        Triple("For You", activeChannel == HomeChannel.OF_FOR_YOU, { selectFeed(FeedSource.OFForYou) }),
-                        Triple("Trending", activeChannel == HomeChannel.OF_TRENDING, { selectFeed(FeedSource.OFTrending) }),
-                        Triple("Latest", activeChannel == HomeChannel.OF_LATEST, { selectFeed(FeedSource.OFLatest) }),
-                        Triple("DMs", activeChannel == HomeChannel.OF_DMS, { selectFeed(FeedSource.OFDMs) })
-                    )
-                    isLongGroup -> listOf(
-                        Triple("All", activeChannel == HomeChannel.LONG_ALL, { selectFeed(FeedSource.LongVideos(LongVideoSite.ALL)) }),
-                        Triple("Eporner", activeChannel == HomeChannel.LONG_EPORNER, { selectFeed(FeedSource.LongVideos(LongVideoSite.EPORNER)) }),
-                        Triple("XVideos", activeChannel == HomeChannel.LONG_XVIDEOS, { selectFeed(FeedSource.LongVideos(LongVideoSite.XVIDEOS)) }),
-                        Triple("Pornhub", activeChannel == HomeChannel.LONG_PORNHUB, { selectFeed(FeedSource.LongVideos(LongVideoSite.PORNHUB)) }),
-                        Triple("xHamster", activeChannel == HomeChannel.LONG_XHAMSTER, { selectFeed(FeedSource.LongVideos(LongVideoSite.XHAMSTER)) }),
-                        Triple("SpankBang", activeChannel == HomeChannel.LONG_SPANKBANG, { selectFeed(FeedSource.LongVideos(LongVideoSite.SPANKBANG)) })
-                    )
-                    else -> emptyList()
-                }
-                if (subChannels.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 14.dp, vertical = 2.dp)
-                            .liquidGlassCapsule(tinted = tinted)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        subChannels.forEach { (lbl, isAct, act) ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (isAct) Color.White.copy(0.22f) else Color.Transparent)
-                                    .clickable { act() }
-                                    .padding(horizontal = 11.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    lbl,
-                                    color = if (isAct) Color.White else Color.White.copy(0.68f),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Following Platform Filter Bar (All + only platforms where user follows >= 1 creator or has connected account)
-                if (activeChannel == HomeChannel.FOLLOWING && !hasAnyOverlayOrBack) {
-                    FollowingPlatformFilterBar(
-                        userData = userData,
-                        followingModel = followingModel,
-                        tinted = tinted
-                    )
-                }
-
-                // U3: Session Mode / Vibe Switcher pill in For You header
-                if (activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack) {
-                    Row(
-                        modifier = Modifier
-                            .padding(horizontal = 14.dp, vertical = 2.dp)
-                            .liquidGlassCapsule(tinted = tinted)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FeedVibeMode.entries.forEach { mode ->
-                            val isAct = vibeMode == mode
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (isAct) (if (mode == FeedVibeMode.INCOGNITO) Color(0xFF7C3AED).copy(0.65f) else Color.White.copy(0.22f)) else Color.Transparent)
-                                    .clickable {
-                                        SmartTasteEngine.shared.setVibeMode(mode)
-                                        forYouModel.refreshTailForUpdatedTaste()
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 3.5.dp)
-                            ) {
-                                Text(
-                                    mode.shortLabel,
-                                    color = if (isAct) Color.White else Color.White.copy(0.68f),
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isAct) FontWeight.Bold else FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // R1 + R6 + R7: Rule34 Quick Action Bar (Feed <-> Grid toggle, AI Filter pill, Search Tags)
-                if (isRule34Group && !hasAnyOverlayOrBack) {
-                    val aiMode = userData.r34AiFilterMode
-                    val aiLbl = when (aiMode) { "hide" -> "No AI"; "only" -> "AI Only"; else -> "All AI" }
-                    Row(
-                        modifier = Modifier.padding(top = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted, active = showR34GridMode)
-                                .clickable { showR34GridMode = true }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) { Text("⊞ Grid & Search", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted, active = aiMode == "hide")
-                                .clickable {
-                                    val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
-                                    UserStore.shared.setR34AiFilterMode(next)
-                                    scope.launch { activeModel.refresh() }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) { Text(aiLbl, color = if (aiMode == "hide") Color(0xFF9EE493) else Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                    }
-                }
-
-                // Pixiv Connect Banner when unconnected
-                if (isPixivGroup && !userData.pixivSession.isConnected && !hasAnyOverlayOrBack) {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
-                            .padding(top = 4.dp, start = 14.dp, end = 14.dp)
-                            .liquidGlassCapsule(tinted, active = false)
-                            .clickable {
-                                pendingFeedAfterLogin = activeModel.source.value
-                                showPixivLogin = true
-                            }
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .padding(horizontal = 16.dp)
                     ) {
-                        BrandLogoPixiv(18.dp, active = true)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "Connect Pixiv & FANBOX for R-18 feeds",
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Connect", color = Color(0xFF38BDF8), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+                        if (activeChannel == HomeChannel.CUSTOM) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clickable { popBack() }
+                                    .padding(vertical = 6.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Back", tint = Theme.textPrimary, modifier = Modifier.size(22.dp))
+                                Text(headerTitle, color = Theme.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AppRadii.control))
+                                    .clickable { showSourceSheet = true }
+                                    .padding(horizontal = 4.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = headerTitle,
+                                    color = Theme.textPrimary,
+                                    fontSize = 19.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.KeyboardArrowDown,
+                                    contentDescription = "Switch Source & Filters",
+                                    tint = Theme.textSecondary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                if (isRule34Group && userData.r34AiFilterMode != "all") {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(Theme.success)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.weight(1f))
+
+                        if (isRule34Group) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clickable { showR34GridMode = true }
+                            ) {
+                                Icon(Icons.Default.GridView, contentDescription = "Grid & Tags", tint = Theme.textPrimary, modifier = Modifier.size(21.dp))
+                            }
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clickable { activeTab = GoonedDockTab.BROWSE }
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = "Search", tint = Theme.textPrimary, modifier = Modifier.size(22.dp))
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clickable { showSettingsModal = true }
+                        ) {
+                            Icon(Icons.Default.Tune, contentDescription = "Settings", tint = Theme.textPrimary, modifier = Modifier.size(21.dp))
+                        }
+                    }
+
+                    // Polished Announcement Banner — ONLY visible on General "For You"
+                    val remoteCfg by LicenseManager.remoteConfig.collectAsState()
+                    val dismissedAnnId by LicenseManager.dismissedAnnouncementId.collectAsState()
+                    val activeAnn = remember(remoteCfg, dismissedAnnId) { LicenseManager.activeAnnouncement }
+                    if (activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack && activeAnn != null) {
+                        Row(
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .fillMaxWidth()
+                                .liquidGlassCard(AppRadii.control, tinted = false)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Campaign, contentDescription = null, tint = Theme.interactiveAccent, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(activeAnn.second, color = Theme.textPrimary, fontSize = 12.5.sp, maxLines = 2, modifier = Modifier.weight(1f))
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Dismiss",
+                                tint = Theme.textSecondary,
+                                modifier = Modifier.size(18.dp).clickable { LicenseManager.dismissAnnouncement(activeAnn.first) }
+                            )
+                        }
                     }
                 }
+            }
+        }
 
-                // Polished Announcement Pill — ONLY visible on General "For You"
-                val remoteCfg by LicenseManager.remoteConfig.collectAsState()
-                val dismissedAnnId by LicenseManager.dismissedAnnouncementId.collectAsState()
-                val activeAnn = remember(remoteCfg, dismissedAnnId) { LicenseManager.activeAnnouncement }
-                if (activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack && activeAnn != null) {
-                    Row(
-                        modifier = Modifier
-                            .padding(top = 6.dp, start = 14.dp, end = 14.dp)
-                            .fillMaxWidth()
-                            .clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
-                            .background(Color(0xEB240A17))
-                            .border(1.dp, Theme.accentBright.copy(alpha = 0.48f), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(Theme.accent.copy(alpha = 0.24f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.Campaign, contentDescription = null, tint = Theme.accentBright, modifier = Modifier.size(14.dp))
+        // Refined Source, Sub-Channel & Filter Bottom Sheet (PDF Sections 09 & 16)
+        if (showSourceSheet) {
+            val subChannels: List<Triple<String, Boolean, () -> Unit>> = when {
+                isXGroup -> listOf(
+                    Triple("For You", activeChannel == HomeChannel.X_FOR_YOU, { selectXOrLogin(FeedSource.XForYou) }),
+                    Triple("Following", activeChannel == HomeChannel.X_FOLLOWING, { selectXOrLogin(FeedSource.XFollowing) }),
+                    Triple("Bookmarks", activeChannel == HomeChannel.X_BOOKMARKS, { selectXOrLogin(FeedSource.XBookmarks) }),
+                    Triple("Images", activeChannel == HomeChannel.X_IMAGES, { selectXOrLogin(FeedSource.XImages) }),
+                    Triple("Likes", activeChannel == HomeChannel.X_LIKES, { selectXOrLogin(FeedSource.XLikes) })
+                )
+                isRedditGroup -> listOf(
+                    Triple("Home", activeChannel == HomeChannel.REDDIT_HOME, { selectRedditOrLogin(FeedSource.RedditHome) }),
+                    Triple("Following", activeChannel == HomeChannel.REDDIT_POPULAR, { selectRedditOrLogin(FeedSource.RedditPopular) }),
+                    Triple("Saved", activeChannel == HomeChannel.REDDIT_SAVED, { selectRedditOrLogin(FeedSource.RedditSaved) }),
+                    Triple("Upvoted", activeChannel == HomeChannel.REDDIT_UPVOTED, { selectRedditOrLogin(FeedSource.RedditUpvoted) })
+                )
+                isRule34Group -> listOf(
+                    Triple("All", activeChannel == HomeChannel.RULE34, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ALL)) }),
+                    Triple("R34Video", activeChannel == HomeChannel.RULE34_R34VIDEO, { selectFeed(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO)) }),
+                    Triple("Videos", activeChannel == HomeChannel.RULE34_VIDEOS, { selectFeed(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }),
+                    Triple("Animated", activeChannel == HomeChannel.RULE34_ANIMATED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }),
+                    Triple("Images", activeChannel == HomeChannel.RULE34_IMAGES, { selectFeed(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }),
+                    Triple("Saved", activeChannel == HomeChannel.RULE34_SAVED, { selectFeed(FeedSource.Rule34("", Rule34SubTab.SAVED)) })
+                )
+                isPixivGroup -> listOf(
+                    Triple("For You", activeChannel == HomeChannel.PIXIV_FOR_YOU, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU)) }),
+                    Triple("Following", activeChannel == HomeChannel.PIXIV_FOLLOWING, { selectFeed(FeedSource.PixivSub(PixivSubTab.FOLLOWING)) }),
+                    Triple("Ranking", activeChannel == HomeChannel.PIXIV_RANKING, { selectFeed(FeedSource.PixivSub(PixivSubTab.RANKING)) }),
+                    Triple("FANBOX", activeChannel == HomeChannel.PIXIV_FANBOX, { selectFeed(FeedSource.PixivSub(PixivSubTab.FANBOX)) }),
+                    Triple("Bookmarks", activeChannel == HomeChannel.PIXIV_BOOKMARKS, { selectFeed(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }),
+                    Triple("Ugoira", activeChannel == HomeChannel.PIXIV_UGOIRA, { selectFeed(FeedSource.PixivSub(PixivSubTab.UGOIRA)) })
+                )
+                isOFGroup -> listOf(
+                    Triple("For You", activeChannel == HomeChannel.OF_FOR_YOU, { selectFeed(FeedSource.OFForYou) }),
+                    Triple("Trending", activeChannel == HomeChannel.OF_TRENDING, { selectFeed(FeedSource.OFTrending) }),
+                    Triple("Latest", activeChannel == HomeChannel.OF_LATEST, { selectFeed(FeedSource.OFLatest) }),
+                    Triple("DMs", activeChannel == HomeChannel.OF_DMS, { selectFeed(FeedSource.OFDMs) })
+                )
+                isLongGroup -> listOf(
+                    Triple("All", activeChannel == HomeChannel.LONG_ALL, { selectFeed(FeedSource.LongVideos(LongVideoSite.ALL)) }),
+                    Triple("Eporner", activeChannel == HomeChannel.LONG_EPORNER, { selectFeed(FeedSource.LongVideos(LongVideoSite.EPORNER)) }),
+                    Triple("XVideos", activeChannel == HomeChannel.LONG_XVIDEOS, { selectFeed(FeedSource.LongVideos(LongVideoSite.XVIDEOS)) }),
+                    Triple("Pornhub", activeChannel == HomeChannel.LONG_PORNHUB, { selectFeed(FeedSource.LongVideos(LongVideoSite.PORNHUB)) }),
+                    Triple("xHamster", activeChannel == HomeChannel.LONG_XHAMSTER, { selectFeed(FeedSource.LongVideos(LongVideoSite.XHAMSTER)) }),
+                    Triple("SpankBang", activeChannel == HomeChannel.LONG_SPANKBANG, { selectFeed(FeedSource.LongVideos(LongVideoSite.SPANKBANG)) })
+                )
+                else -> emptyList()
+            }
+
+            ModalBottomSheet(
+                onDismissRequest = { showSourceSheet = false },
+                containerColor = Theme.primarySurface,
+                shape = RoundedCornerShape(topStart = AppRadii.sheet, topEnd = AppRadii.sheet),
+                dragHandle = { BottomSheetDefaults.DragHandle(color = Theme.textMuted) }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    Text("Sources", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+
+                    val sourcesList = listOf(
+                        Triple("For You", activeChannel == HomeChannel.FOR_YOU, { selectFeed(FeedSource.ForYou); showSourceSheet = false }),
+                        Triple("Following", activeChannel == HomeChannel.FOLLOWING, { selectFeed(FeedSource.Following); showSourceSheet = false }),
+                        Triple("Rule34", isRule34Group, {
+                            val subTab = when (lastR34Channel) {
+                                HomeChannel.RULE34_R34VIDEO -> Rule34SubTab.R34_VIDEO
+                                HomeChannel.RULE34_VIDEOS -> Rule34SubTab.VIDEOS
+                                HomeChannel.RULE34_ANIMATED -> Rule34SubTab.ANIMATED
+                                HomeChannel.RULE34_IMAGES -> Rule34SubTab.IMAGES
+                                HomeChannel.RULE34_SAVED -> Rule34SubTab.SAVED
+                                else -> Rule34SubTab.ALL
+                            }
+                            selectFeed(FeedSource.Rule34("", subTab)); showSourceSheet = false
+                        }),
+                        Triple("Pixiv / FB", isPixivGroup, {
+                            val subTab = when (lastPixivChannel) {
+                                HomeChannel.PIXIV_FOLLOWING -> PixivSubTab.FOLLOWING
+                                HomeChannel.PIXIV_RANKING -> PixivSubTab.RANKING
+                                HomeChannel.PIXIV_FANBOX -> PixivSubTab.FANBOX
+                                HomeChannel.PIXIV_BOOKMARKS -> PixivSubTab.BOOKMARKS
+                                HomeChannel.PIXIV_UGOIRA -> PixivSubTab.UGOIRA
+                                else -> PixivSubTab.FOR_YOU
+                            }
+                            selectFeed(FeedSource.PixivSub(subTab)); showSourceSheet = false
+                        }),
+                        Triple("Videos", isLongGroup, {
+                            val site = when (lastLongChannel) {
+                                HomeChannel.LONG_EPORNER -> LongVideoSite.EPORNER
+                                HomeChannel.LONG_XVIDEOS -> LongVideoSite.XVIDEOS
+                                HomeChannel.LONG_PORNHUB -> LongVideoSite.PORNHUB
+                                HomeChannel.LONG_XHAMSTER -> LongVideoSite.XHAMSTER
+                                HomeChannel.LONG_SPANKBANG -> LongVideoSite.SPANKBANG
+                                else -> LongVideoSite.ALL
+                            }
+                            selectFeed(FeedSource.LongVideos(site)); showSourceSheet = false
+                        }),
+                        Triple("Erome", activeChannel == HomeChannel.LONG_EROME, { selectFeed(FeedSource.LongVideos(LongVideoSite.EROME)); showSourceSheet = false }),
+                        Triple("𝕏", isXGroup, {
+                            val target = when (lastXChannel) {
+                                HomeChannel.X_FOLLOWING -> FeedSource.XFollowing
+                                HomeChannel.X_BOOKMARKS -> FeedSource.XBookmarks
+                                HomeChannel.X_LIKES -> FeedSource.XLikes
+                                HomeChannel.X_IMAGES -> FeedSource.XImages
+                                else -> FeedSource.XForYou
+                            }
+                            selectXOrLogin(target); showSourceSheet = false
+                        }),
+                        Triple("Reddit", isRedditGroup, {
+                            val target = when (lastRedditChannel) {
+                                HomeChannel.REDDIT_POPULAR -> FeedSource.RedditPopular
+                                HomeChannel.REDDIT_SAVED -> FeedSource.RedditSaved
+                                HomeChannel.REDDIT_UPVOTED -> FeedSource.RedditUpvoted
+                                else -> FeedSource.RedditHome
+                            }
+                            selectRedditOrLogin(target); showSourceSheet = false
+                        }),
+                        Triple("OnlyFans", isOFGroup, {
+                            val target = when (lastOFChannel) {
+                                HomeChannel.OF_TRENDING -> FeedSource.OFTrending
+                                HomeChannel.OF_LATEST -> FeedSource.OFLatest
+                                HomeChannel.OF_DMS -> FeedSource.OFDMs
+                                else -> FeedSource.OFForYou
+                            }
+                            selectFeed(target); showSourceSheet = false
+                        })
+                    )
+
+                    sourcesList.chunked(3).forEach { rowItems ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rowItems.forEach { (label, active, onClick) ->
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(44.dp)
+                                        .clip(RoundedCornerShape(AppRadii.control))
+                                        .background(if (active) Theme.interactiveAccent.copy(alpha = 0.22f) else Theme.elevatedSurface)
+                                        .border(0.5.dp, if (active) Theme.interactiveAccent else Theme.borderSubtle, RoundedCornerShape(AppRadii.control))
+                                        .clickable { onClick() }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (active) Theme.interactiveAccent else Theme.textPrimary,
+                                        fontSize = 13.5.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            activeAnn.second,
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        IconButton(
-                            onClick = { LicenseManager.dismissAnnouncement(activeAnn.first) },
-                            modifier = Modifier.size(24.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.12f))
+                    }
+
+                    if (subChannels.isNotEmpty()) {
+                        HorizontalDivider(color = Theme.separator, thickness = 0.5.dp)
+                        Text("Section", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Dismiss", tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(12.dp))
+                            subChannels.forEach { (lbl, isAct, act) ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(AppRadii.control))
+                                        .background(if (isAct) Theme.textPrimary else Theme.elevatedSurface)
+                                        .clickable { act(); showSourceSheet = false }
+                                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                                ) {
+                                    Text(
+                                        lbl,
+                                        color = if (isAct) Color.Black else Theme.textPrimary,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (activeChannel == HomeChannel.FOR_YOU) {
+                        HorizontalDivider(color = Theme.separator, thickness = 0.5.dp)
+                        Text("Feed Vibe", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FeedVibeMode.entries.forEach { mode ->
+                                val isAct = vibeMode == mode
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(AppRadii.control))
+                                        .background(if (isAct) Theme.interactiveAccent.copy(alpha = 0.24f) else Theme.elevatedSurface)
+                                        .clickable {
+                                            SmartTasteEngine.shared.setVibeMode(mode)
+                                            forYouModel.refreshTailForUpdatedTaste()
+                                            showSourceSheet = false
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(mode.shortLabel, color = if (isAct) Theme.interactiveAccent else Theme.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        }
+                    }
+
+                    if (isRule34Group) {
+                        HorizontalDivider(color = Theme.separator, thickness = 0.5.dp)
+                        val aiMode = userData.r34AiFilterMode
+                        val aiLbl = when (aiMode) { "hide" -> "AI: Hidden"; "only" -> "AI: Only"; else -> "AI: All" }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(AppRadii.control))
+                                    .background(Theme.elevatedSurface)
+                                    .clickable { showSourceSheet = false; showR34GridMode = true }
+                            ) {
+                                Text("Grid & Tag Search", color = Theme.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(42.dp)
+                                    .clip(RoundedCornerShape(AppRadii.control))
+                                    .background(if (aiMode == "hide") Theme.success.copy(alpha = 0.18f) else Theme.elevatedSurface)
+                                    .clickable {
+                                        val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
+                                        UserStore.shared.setR34AiFilterMode(next)
+                                        scope.launch { activeModel.refresh() }
+                                    }
+                            ) {
+                                Text(aiLbl, color = if (aiMode == "hide") Theme.success else Theme.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    if (isPixivGroup && !userData.pixivSession.isConnected) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(44.dp)
+                                .clip(RoundedCornerShape(AppRadii.control))
+                                .background(Theme.interactiveAccent)
+                                .clickable {
+                                    showSourceSheet = false
+                                    pendingFeedAfterLogin = activeModel.source.value
+                                    showPixivLogin = true
+                                }
+                        ) {
+                            Text("Connect Pixiv & FANBOX", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    // Quick Feed Controls (replaces the old overlapping bottom-left cluster cleanly!)
+                    HorizontalDivider(color = Theme.separator, thickness = 0.5.dp)
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val curSort = activeModel.sort.collectAsState().value
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(AppRadii.control))
+                                .background(Theme.elevatedSurface)
+                                .clickable {
+                                    val next = when (curSort) {
+                                        FeedSort.HOT -> FeedSort.NEW
+                                        FeedSort.NEW -> FeedSort.TOP
+                                        FeedSort.TOP -> FeedSort.HOT
+                                    }
+                                    activeModel.setSort(next)
+                                }
+                        ) {
+                            Text("Sort: ${curSort.label}", color = Theme.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(AppRadii.control))
+                                .background(if (userData.settings.autoScroll) Theme.interactiveAccent.copy(alpha = 0.22f) else Theme.elevatedSurface)
+                                .clickable { UserStore.shared.updateSettings { it.copy(autoScroll = !it.autoScroll) } }
+                        ) {
+                            Text(if (userData.settings.autoScroll) "Auto: On" else "Auto: Off", color = if (userData.settings.autoScroll) Theme.interactiveAccent else Theme.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(AppRadii.control))
+                                .background(Theme.elevatedSurface)
+                                .clickable {
+                                    showSourceSheet = false
+                                    activeModel.shuffleItems()
+                                }
+                        ) {
+                            Text("Shuffle", color = Theme.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
                         }
                     }
                 }
@@ -1144,11 +1293,17 @@ fun GoonedMainShell() {
                 key(activeChannel) {
                     CreatorProfileGridView(
                         source = activeModel.source.value,
-                        externalModel = activeModel,
                         gridState = subGridState,
                         onClose = { showR34GridMode = false },
-                        onSelectPost = { post, _, _, _ ->
-                            slotPostIDs[activeChannel] = post.id
+                        onSelectPost = { post, loaded, cursor, more ->
+                            if (activeModel.items.value.any { it.id == post.id }) {
+                                slotPostIDs[activeChannel] = post.id
+                            } else {
+                                pushBack(activeTab)
+                                customModel.switchSource(activeModel.source.value, loaded, cursor, more)
+                                activeChannel = HomeChannel.CUSTOM
+                                slotPostIDs[activeChannel] = post.id
+                            }
                             showR34GridMode = false
                             activeTab = GoonedDockTab.HOME
                         }

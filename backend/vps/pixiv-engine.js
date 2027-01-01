@@ -482,59 +482,78 @@ export async function handlePixivFeed(body, redis, warpFetch) {
   }
 }
 
+const ugoiraInFlight = new Map();
+
 export async function transcodeUgoiraToMp4(illustId, phpSessId, ramDir, execFileAsync, pruneRamCache, warpFetch) {
   const cleanId = String(illustId || "").replace(/[^0-9]/g, "");
   if (!cleanId) throw new Error("invalid_illust_id");
   const outMp4 = path.join(ramDir, `ugoira_${cleanId}.mp4`);
   if (fs.existsSync(outMp4)) return outMp4;
 
-  const headers = pixivHeaders(phpSessId);
-  const mr = await warpFetch(`https://www.pixiv.net/ajax/illust/${cleanId}/ugoira_meta?lang=en`, { headers });
-  if (!mr.ok) throw new Error(`ugoira_meta_${mr.status}`);
-  const mj = await mr.json();
-  const zipUrl = mj?.body?.src || mj?.body?.originalSrc;
-  const frames = mj?.body?.frames || [];
-  if (!zipUrl || !frames.length) throw new Error("ugoira_missing_zip");
+  let job = ugoiraInFlight.get(cleanId);
+  if (!job) {
+    job = (async () => {
+      const headers = pixivHeaders(phpSessId);
+      const mr = await warpFetch(`https://www.pixiv.net/ajax/illust/${cleanId}/ugoira_meta?lang=en`, { headers });
+      if (!mr.ok) throw new Error(`ugoira_meta_${mr.status}`);
+      const mj = await mr.json();
+      const zipUrl = mj?.body?.src || mj?.body?.originalSrc;
+      const frames = mj?.body?.frames || [];
+      if (!zipUrl || !frames.length) throw new Error("ugoira_missing_zip");
 
-  const workDir = path.join(ramDir, `ug_${cleanId}_${Date.now()}`);
-  const zipPath = path.join(workDir, "frames.zip");
-  await fsp.mkdir(workDir, { recursive: true });
-  try {
-    const zr = await fetch(zipUrl, {
-      headers: { "User-Agent": PIXIV_UA, Referer: "https://www.pixiv.net/" },
-    });
-    if (!zr.ok) throw new Error(`ugoira_zip_${zr.status}`);
-    const ab = await zr.arrayBuffer();
-    await fsp.writeFile(zipPath, Buffer.from(ab));
-    await execFileAsync("unzip", ["-oq", zipPath, "-d", workDir], { timeout: 20_000 });
+      const workDir = path.join(ramDir, `ug_${cleanId}_${Date.now()}`);
+      const zipPath = path.join(workDir, "frames.zip");
+      const tmpMp4 = path.join(ramDir, `ugoira_${cleanId}_${Date.now()}.tmp.mp4`);
+      await fsp.mkdir(workDir, { recursive: true });
+      try {
+        let zipBuf = null;
+        try {
+          const zr = await fetch(zipUrl, {
+            headers: { "User-Agent": PIXIV_UA, Referer: "https://www.pixiv.net/" },
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (zr.ok) zipBuf = Buffer.from(await zr.arrayBuffer());
+        } catch {}
+        if (!zipBuf) {
+          throw new Error("ugoira_zip_failed");
+        }
+        await fsp.writeFile(zipPath, zipBuf);
+        await execFileAsync("unzip", ["-oq", zipPath, "-d", workDir], { timeout: 20_000 });
 
-    const lines = [];
-    for (const f of frames) {
-      const dur = Math.max(0.015, Number(f.delay || 50) / 1000);
-      lines.push(`file '${path.join(workDir, f.file).replace(/'/g, "'\\''")}'`);
-      lines.push(`duration ${dur.toFixed(4)}`);
-    }
-    const lastFile = frames[frames.length - 1].file;
-    lines.push(`file '${path.join(workDir, lastFile).replace(/'/g, "'\\''")}'`);
-    const listPath = path.join(workDir, "list.txt");
-    await fsp.writeFile(listPath, lines.join("\n"));
+        const lines = [];
+        for (const f of frames) {
+          const dur = Math.max(0.015, Number(f.delay || 50) / 1000);
+          lines.push(`file '${path.join(workDir, f.file).replace(/'/g, "'\\''")}'`);
+          lines.push(`duration ${dur.toFixed(4)}`);
+        }
+        const lastFile = frames[frames.length - 1].file;
+        lines.push(`file '${path.join(workDir, lastFile).replace(/'/g, "'\\''")}'`);
+        const listPath = path.join(workDir, "list.txt");
+        await fsp.writeFile(listPath, lines.join("\n"));
 
-    await execFileAsync(
-      "ffmpeg",
-      [
-        "-y", "-f", "concat", "-safe", "0", "-i", listPath,
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart",
-        outMp4,
-      ],
-      { timeout: 60_000 }
-    );
-    pruneRamCache();
-    return outMp4;
-  } finally {
-    await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        await execFileAsync(
+          "ffmpeg",
+          [
+            "-y", "-threads", "2", "-f", "concat", "-safe", "0", "-i", listPath,
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            tmpMp4,
+          ],
+          { timeout: 60_000 }
+        );
+        await fsp.rename(tmpMp4, outMp4);
+        pruneRamCache();
+        return outMp4;
+      } finally {
+        await fsp.unlink(tmpMp4).catch(() => {});
+        await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        ugoiraInFlight.delete(cleanId);
+      }
+    })();
+    ugoiraInFlight.set(cleanId, job);
   }
+  return await job;
 }
 
 export async function handleFanboxFeed(body, redis, warpFetch) {
@@ -616,42 +635,89 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
 
   const fetchDiscoverPosts = async () => {
     const page = Math.max(1, Number(body?.page || 1));
-    const cacheKey = `fb:disc:p${page}`;
+    const cacheKey = `fb:nsfw:disc:v2:p${page}`;
     const cached = await redis.get(cacheKey).catch(() => null);
     if (cached) return JSON.parse(cached);
 
-    const cr = await warpFetch("https://api.fanbox.cc/creator.listRecommended", { headers });
-    if (!cr.ok) return { ok: false, status: cr.status, error: `fanbox_creators_${cr.status}` };
-    const cj = await cr.json();
-    const creators = (Array.isArray(cj?.body?.creators) ? cj.body.creators : (Array.isArray(cj?.body) ? cj.body : []))
-      .sort((a, b) => (b?.hasAdultContent ? 1 : 0) - (a?.hasAdultContent ? 1 : 0));
-    const sliceStart = ((page - 1) * 6) % Math.max(1, creators.length);
-    const chosen = creators.slice(sliceStart, sliceStart + 6).map((c) => c?.creatorId).filter(Boolean);
+    // Pixiv's api.fanbox.cc/creator.listRecommended returns 0% adult creators (all SFW).
+    // Fetch real unpaywalled R-18 NSFW FANBOX posts with full high-res images & videos.
+    const offset = (page - 1) * 50;
+    const kHeaders = {
+      "User-Agent": PIXIV_UA,
+      Accept: "text/css, application/json, */*",
+      Referer: "https://kemono.cr/",
+    };
+    const isMediaPath = (p) => /\.(jpe?g|png|webp|gif|mp4|mov|webm)$/i.test(String(p || ""));
+    const isVideoPath = (p) => /\.(mp4|mov|webm)$/i.test(String(p || ""));
+    const normalizeKemonoFanbox = (p) => {
+      if (!p || !p.id || p.service !== "fanbox") return null;
+      const files = [];
+      if (p.file?.path && isMediaPath(p.file.path)) files.push(p.file.path);
+      if (Array.isArray(p.attachments)) {
+        for (const a of p.attachments) {
+          if (a?.path && isMediaPath(a.path) && !files.includes(a.path)) files.push(a.path);
+        }
+      }
+      if (!files.length) return null;
+      const videoPath = files.find(isVideoPath) || null;
+      const imagePaths = files.filter((fp) => !isVideoPath(fp));
+      const toFull = (fp) => proxyImg(`https://n1.kemono.cr/data${fp}`);
+      const toThumb = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
+      const primaryMedia = videoPath ? toFull(videoPath) : toFull(imagePaths[0]);
+      const poster = imagePaths[0] ? toThumb(imagePaths[0]) : primaryMedia;
+      const cid = String(p.user || "fanbox_creator");
+      const rawTitle = String(p.title || "").trim();
+      if (!rawTitle && !files.length) return null;
+      return {
+        id: `fanbox_${p.id}`,
+        postId: String(p.id),
+        title: rawTitle || "FANBOX R-18",
+        author: `creator_${cid}`,
+        creatorId: cid,
+        upvotes: 0,
+        mediaType: videoPath ? "video" : "image",
+        mediaUrl: primaryMedia,
+        posterUrl: poster,
+        thumbnailUrl: poster,
+        albumUrls: imagePaths.slice(0, 18).map(toFull),
+        sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
+        createdUtc: p.published || null,
+        tags: ["fanbox", "r18", "nsfw"],
+        isRestricted: false,
+        feeRequired: 0,
+      };
+    };
 
-    const allPosts = [];
-    await Promise.all(
-      chosen.map(async (cid) => {
-        try {
-          const pr = await warpFetch(`https://api.fanbox.cc/post.listCreator?creatorId=${encodeURIComponent(cid)}&limit=8`, { headers });
-          if (!pr.ok) return;
-          const pj = await pr.json();
-          const items = Array.isArray(pj?.body?.posts)
-            ? pj.body.posts
-            : (Array.isArray(pj?.body?.items) ? pj.body.items : (Array.isArray(pj?.body) ? pj.body : []));
-          for (const raw of items) {
-            const norm = normalizeFanboxPost(raw);
-            if (norm) allPosts.push(norm);
+    const rawPosts = [];
+    const seen = new Set();
+    const urlsToFetch = page === 1
+      ? ["https://kemono.cr/api/v1/posts/popular", `https://kemono.cr/api/v1/posts?q=fanbox&o=${offset}`]
+      : [`https://kemono.cr/api/v1/posts?q=fanbox&o=${offset}`];
+
+    for (const u of urlsToFetch) {
+      try {
+        const kr = await warpFetch(u, { headers: kHeaders, timeoutMs: 12000 });
+        if (!kr.ok) continue;
+        const kj = await kr.json();
+        const arr = Array.isArray(kj?.posts) ? kj.posts : (Array.isArray(kj) ? kj : []);
+        for (const item of arr) {
+          const norm = normalizeKemonoFanbox(item);
+          if (norm && !seen.has(norm.id)) {
+            seen.add(norm.id);
+            rawPosts.push(norm);
           }
-        } catch {}
-      })
-    );
+        }
+      } catch {}
+    }
+
     const out = {
       ok: true,
-      posts: allPosts,
-      nextCursor: creators.length > sliceStart + 6 ? String(page + 1) : null,
-      nextPage: creators.length > sliceStart + 6 ? String(page + 1) : null,
+      posts: rawPosts,
+      nextCursor: rawPosts.length >= 10 ? String(page + 1) : null,
+      nextPage: rawPosts.length >= 10 ? String(page + 1) : null,
     };
-    if (allPosts.length > 0) {
+    if (rawPosts.length > 0) {
       await redis.set(cacheKey, JSON.stringify(out), "EX", 180).catch(() => {});
     }
     return out;

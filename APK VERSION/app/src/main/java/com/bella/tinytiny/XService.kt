@@ -467,7 +467,7 @@ class XWebLane(private val laneName: String) {
               if(!url || !url.includes('/graphql/')) return;
               const m = url.match(/\/graphql\/[^\/]+\/([A-Za-z0-9_]+)/);
               if(m && ['HomeTimeline','HomeLatestTimeline','SearchTimeline','UserMedia','Bookmarks'].includes(m[1])){
-                window.TTXBridge.onGraphQLOp(m[1], url, JSON.stringify(headersObj || {}));
+                window.TTXBridge.onGraphQLOp(m[1], url, JSON.stringify(headersObj || {}), location.href);
               }
             } catch(e){}
           }
@@ -483,13 +483,14 @@ class XWebLane(private val laneName: String) {
               else if(rawH && typeof rawH === 'object'){ Object.keys(rawH).forEach(k=>{ hdrs[k]=String(rawH[k]); }); }
               captureOp(url, hdrs);
             } catch(e){}
+            const pageAtRequest = location.href;
             const resp = await origFetch.apply(this, arguments);
             try {
               if(isXApi(url)) {
                 const st = resp.status || 200;
                 const clone = resp.clone();
                 clone.text().then(t => {
-                  if(t && t.length > 10) window.TTXBridge.onPayload(url, location.href || '', st, t);
+                  if(t && t.length > 10) window.TTXBridge.onPayload(url, pageAtRequest, st, t);
                 });
               }
             } catch(e){}
@@ -498,7 +499,7 @@ class XWebLane(private val laneName: String) {
           const origOpen = XMLHttpRequest.prototype.open;
           const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
           const origSend = XMLHttpRequest.prototype.send;
-          XMLHttpRequest.prototype.open = function(m, u){ this.__ttUrl = String(u || ''); this.__ttHdrs = {}; return origOpen.apply(this, arguments); };
+          XMLHttpRequest.prototype.open = function(m, u){ this.__ttPage = location.href; this.__ttUrl = String(u || ''); this.__ttHdrs = {}; return origOpen.apply(this, arguments); };
           XMLHttpRequest.prototype.setRequestHeader = function(k, v){ try{ if(this.__ttHdrs) this.__ttHdrs[k]=v; }catch(e){} return origSetHeader.apply(this, arguments); };
           XMLHttpRequest.prototype.send = function(){
             try { captureOp(this.__ttUrl, this.__ttHdrs); } catch(e){}
@@ -506,7 +507,7 @@ class XWebLane(private val laneName: String) {
               try {
                 if(isXApi(this.__ttUrl)) {
                   const t = typeof this.responseText === 'string' ? this.responseText : '';
-                  if(t && t.length > 10) window.TTXBridge.onPayload(this.__ttUrl, location.href || '', this.status || 200, t);
+                  if(t && t.length > 10) window.TTXBridge.onPayload(this.__ttUrl, this.__ttPage, this.status || 200, t);
                 }
               } catch(e){}
             });
@@ -555,9 +556,21 @@ class XWebLane(private val laneName: String) {
     private fun bypassAlgorithmFilter(routeKey: String): Boolean =
         routeKey.startsWith("x_user_") || routeKey == "x_bookmarks" || routeKey.startsWith("x_likes_")
 
+    @Volatile private var activeTargetUrl = ""
+
+    private fun matchesRoute(route: String, pageUrl: String): Boolean {
+        if (!route.startsWith("x_search_") && !route.startsWith("x_user_")) return true
+        val expected = android.net.Uri.parse(activeTargetUrl)
+        val actual = android.net.Uri.parse(pageUrl)
+        return actual.path == expected.path && actual.getQueryParameter("q") == expected.getQueryParameter("q") &&
+            actual.getQueryParameter("f") == expected.getQueryParameter("f")
+    }
+
     inner class Bridge {
         @JavascriptInterface
-        fun onGraphQLOp(opName: String, url: String, headersJson: String) {
+        fun onGraphQLOp(opName: String, url: String, headersJson: String, pageUrl: String) {
+            val route = activeRouteKey
+            if (!matchesRoute(route, pageUrl)) return
             try {
                 val obj = JSONObject(headersJson)
                 val map = mutableMapOf<String, String>()
@@ -566,13 +579,15 @@ class XWebLane(private val laneName: String) {
                     val k = keys.next()
                     map[k] = obj.optString(k)
                 }
-                val storageKey = opStorageKey(opName, activeRouteKey)
+                val storageKey = opStorageKey(opName, route)
                 capturedOps[storageKey] = CapturedGraphQLOp(opName, url, map)
             } catch (_: Throwable) {}
         }
 
         @JavascriptInterface
         fun onPayload(url: String, pageUrl: String, status: Int, body: String) {
+            val key = activeRouteKey
+            if (!matchesRoute(key, pageUrl)) return
             if (status == 429 || (status >= 400 && body.contains("\"code\":88"))) {
                 routeRateLimits[activeRouteKey] = System.currentTimeMillis() + 45_000L
                 notifyWaiters(activeRouteKey)
@@ -591,7 +606,6 @@ class XWebLane(private val laneName: String) {
             }
 
             // Route isolation
-            val key = activeRouteKey
             if (key == "x_following" && url.contains("HomeTimeline") && !url.contains("HomeLatestTimeline")) return
             if (key == "x_foryou" && url.contains("HomeLatestTimeline")) return
 
@@ -763,7 +777,6 @@ class XWebLane(private val laneName: String) {
             for ((k, v) in op.headers) {
                 if (!k.equals("cookie", ignoreCase = true) &&
                     !k.equals("content-length", ignoreCase = true) &&
-                    !k.equals("x-client-transaction-id", ignoreCase = true) &&
                     !k.equals("x-xp-forwarded-for", ignoreCase = true)
                 ) {
                     rb.header(k, v)
@@ -792,98 +805,6 @@ class XWebLane(private val laneName: String) {
                 val bypass = bypassAlgorithmFilter(routeKey)
                 val fresh = tweets.filter { (bypass || !UserStore.shared.isBlockedByAlgorithm(it)) && seenSet.add(it.canonicalDedupeKey) }
                 GoonedFeedResponse(posts = fresh, after = nextCursor)
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    suspend fun fetchFeedViaVPS(
-        op: String,
-        routeKey: String,
-        query: String? = null,
-        product: String = "Top",
-        after: String? = null
-    ): GoonedFeedResponse? = withContext(Dispatchers.IO) {
-        val x = UserStore.shared.data.value.xSession
-        if (!x.isConnected) return@withContext null
-
-        if (after == null) {
-            seenIdsByRoute.remove(routeKey)
-            routeCursors.remove(routeKey)
-        }
-        val rawCursor = after?.takeIf { !it.startsWith("xpage_") } ?: if (after != null) routeCursors[routeKey] else null
-
-        try {
-            val payload = JSONObject().apply {
-                put("op", op)
-                if (!query.isNullOrEmpty()) put("query", query)
-                put("product", product)
-                put("cursor", rawCursor ?: JSONObject.NULL)
-                put("authToken", x.authToken)
-                put("ct0", x.ct0)
-                put("userId", x.userId)
-                put("count", 40)
-            }
-            val req = Request.Builder()
-                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/x")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                // Do NOT freeze the phone's X engine if VPS gets 429 — return null to fall back cleanly!
-                if (resp.code == 429 || resp.code != 200) return@withContext null
-                val body = resp.body?.string() ?: return@withContext null
-                if (body.contains("\"code\":88")) return@withContext null
-                val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
-                val nextCursor = XTweetParser.extractBottomCursor(body)
-                if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
-                val seenSet = seenIdsByRoute.getOrPut(routeKey) { ConcurrentHashMap.newKeySet() }
-                val bypass = bypassAlgorithmFilter(routeKey)
-                val fresh = tweets.filter {
-                    (bypass || !UserStore.shared.isBlockedByAlgorithm(it)) && seenSet.add(it.canonicalDedupeKey)
-                }
-                if (fresh.isNotEmpty()) GoonedFeedResponse(posts = fresh, after = nextCursor) else null
-            }
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    suspend fun fetchUserMediaViaVPS(username: String, routeKey: String, after: String? = null): GoonedFeedResponse? = withContext(Dispatchers.IO) {
-        val x = UserStore.shared.data.value.xSession
-        if (!x.isConnected) return@withContext null
-        val clean = username.trim().replace(Regex("(?i)^x:"), "").replace("@", "")
-        if (clean.isEmpty()) return@withContext null
-
-        if (after == null) {
-            seenIdsByRoute.remove(routeKey)
-            routeCursors.remove(routeKey)
-        }
-        val rawCursor = after?.takeIf { !it.startsWith("xpage_") } ?: if (after != null) routeCursors[routeKey] else null
-
-        try {
-            val payload = JSONObject().apply {
-                put("username", clean)
-                put("cursor", rawCursor ?: JSONObject.NULL)
-                put("authToken", x.authToken)
-                put("ct0", x.ct0)
-                put("count", 40)
-            }
-            val req = Request.Builder()
-                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/x-user")
-                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                // Do NOT freeze the phone's X engine if VPS gets 429 — return null to fall back cleanly!
-                if (resp.code == 429 || resp.code != 200) return@withContext null
-                val body = resp.body?.string() ?: return@withContext null
-                if (body.contains("\"code\":88")) return@withContext null
-                val tweets = XTweetParser.parseTweets(body, routeKey = routeKey)
-                val nextCursor = XTweetParser.extractBottomCursor(body)
-                if (!nextCursor.isNullOrEmpty()) routeCursors[routeKey] = nextCursor
-                val seenSet = seenIdsByRoute.getOrPut(routeKey) { ConcurrentHashMap.newKeySet() }
-                val fresh = tweets.filter { seenSet.add(it.canonicalDedupeKey) }
-                if (fresh.isNotEmpty()) GoonedFeedResponse(posts = fresh, after = nextCursor) else null
             }
         } catch (_: Throwable) {
             null
@@ -922,12 +843,13 @@ class XWebLane(private val laneName: String) {
         }
 
         return lock.withLock {
+            activeTargetUrl = targetUrl
             activeRouteKey = routeKey
             val wv = ensureWebView()
             withContext(Dispatchers.Main) {
                 wv.evaluateJavascript(hookJs, null)
                 val currentUrl = wv.url ?: ""
-                val isSameBase = currentUrl.startsWith(targetUrl.substringBefore('?'))
+                val isSameBase = currentUrl.substringBefore("#") == targetUrl.substringBefore("#")
                 if (!isSameBase || after == null) {
                     wv.loadUrl(targetUrl)
                 } else if (routeKey == "x_foryou" || routeKey == "x_following") {
@@ -1069,18 +991,22 @@ object XWebEngine {
             }
             runCatching {
                 val cm = CookieManager.getInstance()
-                cm.removeAllCookies {
-                    cm.flush()
-                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main).launch {
-                        LicenseManager.injectRestoredSocialCookies()
+                for (origin in origins) {
+                    val domain = android.net.Uri.parse(origin).host ?: continue
+                    for (cookie in cm.getCookie(origin).orEmpty().split(';')) {
+                        val name = cookie.substringBefore('=').trim()
+                        if (name.isEmpty()) continue
+                        val expired = "$name=; Max-Age=0; Path=/"
+                        cm.setCookie(origin, expired)
+                        cm.setCookie(origin, "$expired; Domain=$domain")
                     }
                 }
+                cm.flush()
             }
         }
     }
 
     suspend fun warmUp() {
-        // No-op: VPS handles X feeds directly; avoid eagerly spawning hidden Chromium WebViews.
     }
 
     suspend fun followUser(screenName: String, follow: Boolean): Boolean = shared.followUser(screenName, follow)
@@ -1096,8 +1022,7 @@ object XAPI {
         val tasteTags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
         val homeDef = async {
             val local = XWebEngine.home.fetchRoute("x_foryou", "https://x.com/home", after, directOpName = "HomeTimeline")
-            if (local.posts.isNotEmpty()) local
-            else XWebEngine.home.fetchFeedViaVPS(op = "home", routeKey = "x_foryou", after = after) ?: local
+            local
         }
         val tasteDef = async {
             val idx = forYouTasteIndex++
@@ -1124,13 +1049,13 @@ object XAPI {
     suspend fun following(after: String? = null): GoonedFeedResponse {
         val local = XWebEngine.home.fetchRoute("x_following", "https://x.com/home", after, directOpName = "HomeLatestTimeline")
         if (local.posts.isNotEmpty()) return local
-        return XWebEngine.home.fetchFeedViaVPS(op = "following", routeKey = "x_following", after = after) ?: local
+        return local
     }
 
     suspend fun bookmarks(after: String? = null): GoonedFeedResponse {
         val local = XWebEngine.shared.fetchRoute("x_bookmarks", "https://x.com/i/bookmarks", after, directOpName = "Bookmarks")
         if (local.posts.isNotEmpty()) return local
-        return XWebEngine.shared.fetchFeedViaVPS(op = "bookmarks", routeKey = "x_bookmarks", after = after) ?: local
+        return local
     }
 
     suspend fun likes(after: String? = null): GoonedFeedResponse {
@@ -1184,19 +1109,11 @@ object XAPI {
         if (clean.isEmpty()) return GoonedFeedResponse()
         val isLatest = sort.equals("new", ignoreCase = true) || sort.equals("latest", ignoreCase = true)
         val fParam = if (isLatest) "live" else "top"
-        val product = if (isLatest) "Latest" else "Top"
         val qWithFilter = if (clean.contains("filter:")) clean else "$clean filter:videos"
         val key = "x_search_${clean.lowercase()}_$fParam"
         val enc = URLEncoder.encode(qWithFilter, "UTF-8")
         val primary = XWebEngine.shared.fetchRoute(key, "https://x.com/search?q=$enc&src=typed_query&f=$fParam", after, directOpName = "SearchTimeline")
         if (primary.posts.isNotEmpty()) return primary
-        XWebEngine.shared.fetchFeedViaVPS(
-            op = "search",
-            routeKey = key,
-            query = qWithFilter,
-            product = product,
-            after = after
-        )?.let { return it }
         if (after != null) return primary
         // Broad fallback without filter:videos if empty
         val broadEnc = URLEncoder.encode(clean, "UTF-8")
@@ -1206,8 +1123,6 @@ object XAPI {
     suspend fun userTweets(handle: String, after: String? = null): GoonedFeedResponse {
         val clean = handle.trim().replace(Regex("(?i)^x:"), "").replace("@", "")
         val routeKey = "x_user_${clean.lowercase()}"
-        val vpsResp = XWebEngine.shared.fetchUserMediaViaVPS(clean, routeKey, after)
-        if (vpsResp != null && vpsResp.posts.isNotEmpty()) return vpsResp
         return XWebEngine.shared.fetchRoute(routeKey, "https://x.com/$clean/media", after, directOpName = "UserMedia")
     }
 }

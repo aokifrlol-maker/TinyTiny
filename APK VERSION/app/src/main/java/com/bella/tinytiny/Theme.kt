@@ -35,78 +35,121 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.serialization.Serializable
 
+object AppSpacing {
+    val micro: Dp = 2.dp
+    val xs: Dp = 4.dp
+    val sm: Dp = 8.dp
+    val compact: Dp = 12.dp
+    val standard: Dp = 16.dp
+    val comfortable: Dp = 20.dp
+    val large: Dp = 24.dp
+    val section: Dp = 32.dp
+    val major: Dp = 40.dp
+}
+
+object AppRadii {
+    val small: Dp = 8.dp
+    val control: Dp = 12.dp
+    val thumb: Dp = 14.dp
+    val floating: Dp = 22.dp
+    val sheet: Dp = 28.dp
+}
+
+object AppMotion {
+    const val touchFeedbackMs: Int = 100
+    const val iconChangeMs: Int = 170
+    const val smallTransitionMs: Int = 210
+    const val navTransitionMs: Int = 300
+    const val sheetMs: Int = 360
+    const val mediaExpandMs: Int = 380
+}
+
 object Theme {
-    val bg = Color(0xFF0D050A)
-    val crimsonBg = Color(0xFF8F2447)
-    val crimsonModal = Color(0xFF701F3B)
-    val crimsonCard = Color(0xFF9E3357)
-    val accent = Color(0xFFE53164)
-    val accentBright = Color(0xFFFF3D75)
+    // Flagship OLED Dark-First Palette (PDF Section 05)
+    val immersiveBg = Color(0xFF000000)
+    val standardBg = Color(0xFF0B0B0D)
+    val primarySurface = Color(0xFF161618)
+    val elevatedSurface = Color(0xFF222225)
+    val separator = Color(0xFF2C2C30)
 
-    val surface = Color.White.copy(alpha = 0.11f)
-    val surfaceElevated = Color.White.copy(alpha = 0.17f)
-    val border = Color.White.copy(alpha = 0.22f)
-    val borderSubtle = Color.White.copy(alpha = 0.14f)
+    val bg = standardBg
+    val crimsonBg = Color(0xFF161618)
+    val crimsonModal = Color(0xFF161618)
+    val crimsonCard = Color(0xFF222225)
 
-    val textPrimary = Color.White
-    val textSecondary = Color.White.copy(alpha = 0.68f)
-    val textMuted = Color.White.copy(alpha = 0.42f)
+    val interactiveAccent = Color(0xFF409CFF)
+    val favorite = Color(0xFFFF375F)
+    val success = Color(0xFF30D158)
+    val warning = Color(0xFFFF9F0A)
+    val destructive = Color(0xFFFF453A)
+
+    val accent = favorite
+    val accentBright = Color(0xFFFF4D73)
+
+    val surface = Color(0xFF161618).copy(alpha = 0.86f)
+    val surfaceElevated = Color(0xFF222225).copy(alpha = 0.92f)
+    val border = Color.White.copy(alpha = 0.10f)
+    val borderSubtle = Color.White.copy(alpha = 0.06f)
+
+    val textPrimary = Color(0xFFF5F5F7)
+    val textSecondary = Color(0xFFA1A1AA)
+    val textMuted = Color(0xFF75757E)
 
     val ringGradient = Brush.linearGradient(
-        listOf(accentBright, accent, Color(0xFFAD245C))
+        listOf(favorite, Color(0xFFE0245E))
     )
 
     val brandGradient = Brush.linearGradient(
-        listOf(accentBright, accent)
+        listOf(favorite, Color(0xFFFF2D55))
     )
 
     val modalGradient = Brush.verticalGradient(
         listOf(
-            Color(0xFF94294D),
-            Color(0xFF6B1C38),
-            Color(0xFF471226)
+            Color(0xFF141417),
+            Color(0xFF0B0B0D)
         )
     )
 }
 
+// Restrained Liquid Glass (PDF Section 17: subtle translucency, faint 0.5dp hairline, NO thick white borders)
 fun Modifier.liquidGlassCapsule(tinted: Boolean = false, active: Boolean = false): Modifier {
     val fill = when {
-        active -> Theme.accent.copy(alpha = 0.88f)
-        tinted -> Color(0xFF380F1F).copy(alpha = 0.62f)
-        else -> Color.Black.copy(alpha = 0.36f)
+        active -> Theme.favorite.copy(alpha = 0.92f)
+        tinted -> Color(0xCC1C1418)
+        else -> Color(0xBF161618)
     }
-    val stroke = Color.White.copy(alpha = if (active) 0.45f else 0.22f)
+    val stroke = Color.White.copy(alpha = if (active) 0.22f else 0.09f)
     return this
         .clip(CircleShape)
         .background(fill, CircleShape)
-        .border(0.9.dp, stroke, CircleShape)
+        .border(0.5.dp, stroke, CircleShape)
 }
 
 fun Modifier.liquidGlassCircle(tinted: Boolean = false, active: Boolean = false): Modifier =
     liquidGlassCapsule(tinted = tinted, active = active)
 
-fun Modifier.liquidGlassCard(cornerRadius: Dp = 22.dp, tinted: Boolean = false): Modifier {
+fun Modifier.liquidGlassCard(cornerRadius: Dp = 16.dp, tinted: Boolean = false): Modifier {
     val shape = RoundedCornerShape(cornerRadius)
-    val fill = if (tinted) Color(0xFF380F1F).copy(alpha = 0.56f) else Color.White.copy(alpha = 0.08f)
+    val fill = if (tinted) Color(0xE61A1418) else Theme.primarySurface
     return this
         .clip(shape)
         .background(fill, shape)
-        .border(0.9.dp, Color.White.copy(alpha = 0.22f), shape)
+        .border(0.5.dp, Color.White.copy(alpha = 0.08f), shape)
 }
 
 fun Modifier.liquidGlassBackground(tinted: Boolean = false): Modifier {
     val bgBrush = if (tinted) {
         Brush.verticalGradient(
             listOf(
-                Color(0xFF210812),
-                Color(0xFF100409)
+                Color(0xFF140D11),
+                Color(0xFF09090B)
             )
         )
     } else {
         Brush.verticalGradient(
             listOf(
-                Color(0xFF120A0F),
-                Color(0xFF060205)
+                Color(0xFF0E0E11),
+                Color(0xFF060608)
             )
         )
     }

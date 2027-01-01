@@ -55,8 +55,8 @@ object RedditPersonalAPI {
     private const val MOBILE_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
 
     suspend fun homeFeed(after: String? = null): GoonedFeedResponse = fetchListing("/best", "/.json", after)
-    suspend fun followingFeed(after: String? = null): GoonedFeedResponse = fetchListing("/best", "/.json", after)
-    suspend fun popularFeed(after: String? = null): GoonedFeedResponse = followingFeed(after)
+    suspend fun followingFeed(after: String? = null): GoonedFeedResponse = fetchListing("/hot", "/.json", after)
+    suspend fun popularFeed(after: String? = null): GoonedFeedResponse = fetchListing("/r/popular/hot", "/r/popular/hot.json", after)
 
     suspend fun savedFeed(after: String? = null): GoonedFeedResponse {
         val uname = UserStore.shared.data.value.redditSession.username
@@ -72,7 +72,7 @@ object RedditPersonalAPI {
 
     fun clearCookies() {
         XWebEngine.clearWebCookiesAndRestoreConnected(
-            listOf("https://www.reddit.com", "https://reddit.com", "https://old.reddit.com", "https://oauth.reddit.com", "https://accounts.google.com")
+            listOf("https://www.reddit.com", "https://reddit.com", "https://old.reddit.com", "https://oauth.reddit.com")
         )
     }
 
@@ -146,27 +146,38 @@ object RedditPersonalAPI {
         return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    private fun refreshTokenV2(rd: RedditAccountSession): String? {
-        return try {
-            val req = Request.Builder()
-                .url("https://www.reddit.com/")
-                .header("User-Agent", MOBILE_UA)
-                .header("Accept", "text/html,application/xhtml+xml")
-                .header("Cookie", fullWebCookieHeader(rd))
-                .get()
-                .build()
-            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                val setCookies = resp.headers("Set-Cookie").joinToString("; ")
-                val m = Regex("token_v2=([^;\\s]+)").find(setCookies)
-                val token = m?.groupValues?.getOrNull(1)?.trim()
-                if (!token.isNullOrEmpty()) {
-                    UserStore.shared.updateRedditSession(rd.copy(tokenV2 = token))
-                    token
-                } else null
+    private suspend fun refreshTokenV2(rd: RedditAccountSession): String? = withContext(Dispatchers.Main) {
+        val origin = "https://www.reddit.com/"
+        val cookies = CookieManager.getInstance()
+        fun currentToken() = cookies.getCookie(origin).orEmpty().split(';')
+            .map { it.trim() }.firstOrNull { it.startsWith("token_v2=") }
+            ?.substringAfter('=')?.takeIf { it.isNotBlank() && it != rd.tokenV2 }
+
+        var token = currentToken()
+        if (token == null) {
+            val view = WebView(FapFeedApplication.instance)
+            try {
+                view.settings.javaScriptEnabled = true
+                view.settings.domStorageEnabled = true
+                view.webViewClient = WebViewClient()
+                view.loadUrl(origin)
+                token = kotlinx.coroutines.withTimeoutOrNull(10000L) {
+                    var fresh = currentToken()
+                    while (fresh == null) {
+                        delay(250)
+                        fresh = currentToken()
+                    }
+                    fresh
+                }
+            } finally {
+                view.stopLoading()
+                view.destroy()
             }
-        } catch (_: Throwable) {
-            null
         }
+        val active = UserStore.shared.data.value.redditSession
+        if (token == null || active.username != rd.username || !active.isConnected) return@withContext null
+        UserStore.shared.updateRedditSession(active.copy(tokenV2 = token))
+        token
     }
 
     private fun fetchOAuth(oauthPath: String, token: String, username: String, after: String?): Pair<Int, String?> {
@@ -334,7 +345,7 @@ object RedditPersonalAPI {
     private fun redditDashMuxUrl(url: String?): String? {
         if (url.isNullOrEmpty()) return null
         val lower = url.lowercase()
-        if (lower.contains("v.redd.it/") && lower.contains("/dash_") && lower.contains(".mp4")) {
+        if (lower.contains("v.redd.it/") && (lower.contains("/dash_") || lower.contains("/cmaf_")) && lower.contains(".mp4")) {
             return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/reddit-mux?video=${URLEncoder.encode(url, "UTF-8")}"
         }
         return null
@@ -445,6 +456,11 @@ object RedditPersonalAPI {
 
         // 4. Direct URL (strip ?query before extension check)
         val rawUrl = (node.optString("url_overridden_by_dest").ifEmpty { node.optString("url") }).replace("&amp;", "&")
+        val redgif = Regex("""^https?://(?:www\.)?redgifs\.com/(?:watch|ifr)/([a-z0-9]+)""", RegexOption.IGNORE_CASE).find(rawUrl)
+        if (redgif != null) {
+            val video = "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/redgifs?play=1&id=${redgif.groupValues[1]}"
+            return ExtractedMedia(false, video, video, video, null, listOf(video), emptyList(), null, null, null)
+        }
         val lower = rawUrl.lowercase()
         val baseNoQuery = rawUrl.substringBefore("?")
         val pathOnly = baseNoQuery.lowercase()

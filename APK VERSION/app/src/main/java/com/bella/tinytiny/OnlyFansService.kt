@@ -408,7 +408,7 @@ object OnlyFansAPI {
             } else emptyList()
         }
 
-        val trendDeferred = async { fetchTrending("$offset").posts }
+        val trendDeferred = async { fetchTrending("${page * 50}").posts }
         val latestDeferred = async { fetchLatest("$offset").posts }
 
         val buckets = listOf(tasteDeferred.await(), similarDeferred.await(), trendDeferred.await(), latestDeferred.await())
@@ -420,15 +420,14 @@ object OnlyFansAPI {
                 if (i < b.size && seen.add(b[i].id)) out.add(b[i])
             }
         }
-        GoonedFeedResponse(posts = out, after = encodePageCursor(page + 1))
+        GoonedFeedResponse(posts = out, after = if (out.isEmpty()) null else encodePageCursor(page + 1))
     }
 
     suspend fun fetchTrending(after: String? = null): GoonedFeedResponse {
         val offset = after?.toIntOrNull() ?: 0
-        val periods = listOf("week", "month")
-        val period = periods.getOrNull((offset / 50) % periods.size) ?: "week"
+        val period = if ((offset / 50) % 2 == 0) "week" else "month"
         val params = withHiddenGenders(
-            mapOf("service" to "onlyfans", "type" to "videos", "period" to period, "o" to "$offset", "n" to "50")
+            mapOf("service" to "onlyfans", "type" to "videos", "period" to period, "o" to "${offset / 100 * 50}", "n" to "50")
         )
         return try {
             val resp: OFFeedResponse = get("/posts/popular", params)
@@ -461,7 +460,7 @@ object OnlyFansAPI {
         val offset = after?.toIntOrNull() ?: 0
         val period = if ((offset / 40) % 2 == 0) "week" else "month"
         val params = withHiddenGenders(
-            mapOf("service" to "onlyfans", "type" to "videos", "period" to period, "o" to "$offset", "n" to "40")
+            mapOf("service" to "onlyfans", "type" to "videos", "period" to period, "o" to "${offset / 80 * 40}", "n" to "40")
         )
         return try {
             val resp: OFFeedResponse = get("/dms/popular", params)

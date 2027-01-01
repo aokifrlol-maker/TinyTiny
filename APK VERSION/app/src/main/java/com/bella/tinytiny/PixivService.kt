@@ -32,7 +32,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -303,7 +305,7 @@ object PixivAPI {
             client.newCall(builder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
                 val raw = resp.body?.string() ?: return null
-                JSONObject(raw)
+                JSONObject(raw).takeUnless { it.optBoolean("error") }
             }
         } catch (_: Throwable) {
             null
@@ -387,6 +389,8 @@ object PixivAPI {
         var highRes = (urlsObj?.optNonNullString("original") ?: "")
             .ifEmpty { urlsObj?.optNonNullString("regular") ?: "" }
             .ifEmpty { rawThumb }
+        if (!highRes.contains("/custom-thumb/")) {
+            highRes = highRes.replace("/c/240x480/", "/")
         if (highRes.contains("/c/250x250_80_a2/")) {
             highRes = highRes.replace("/c/250x250_80_a2/", "/")
         }
@@ -397,6 +401,7 @@ object PixivAPI {
             highRes = highRes.replace("_square1200.", "_master1200.")
         }
 
+        }
         val bestImg = highRes.ifEmpty { rawThumb }
         if (bestImg.isEmpty()) return null
         val thumbUrl = rawThumb.ifEmpty { bestImg }
@@ -455,7 +460,7 @@ object PixivAPI {
             MediaMetaRegistry.registerQualityBadge(fullId, "UGOIRA")
         }
 
-        // Ugoira returned as still image (mediaType = "image", isVideo = false, highRes URL)
+        val animation = if (isUgoira) "${LicenseManager.DEFAULT_SERVER_URL}/v1/pixiv/ugoira?id=$id" else null
         val gif = Gif(
             id = fullId,
             title = title.ifEmpty { "Pixiv" },
@@ -464,8 +469,8 @@ object PixivAPI {
             upvotes = upvotes,
             width = width,
             height = height,
-            mediaType = "image",
-            mediaUrl = bestImg,
+            mediaType = if (isUgoira) "video" else "image",
+            mediaUrl = animation ?: bestImg,
             muxedUrl = null,
             muxedUrlHd = null,
             posterUrl = bestImg,
@@ -566,7 +571,7 @@ object PixivAPI {
         val headers = pixivHeaders(cleanPhp)
 
         return try {
-            if (cleanOp == "ranking" || (cleanPhp.isEmpty() && cleanOp !in setOf("search", "user", "ugoira"))) {
+            if (cleanOp == "ranking" || (cleanOp == "recommended" && safePage > 1) || (cleanPhp.isEmpty() && cleanOp !in setOf("search", "user", "ugoira"))) {
                 var posts = fetchRanking(r18, safePage, headers, aiFilter, blockMale)
                 if ((posts == null || posts.isEmpty()) && r18) {
                     posts = fetchRanking(false, safePage, headers, aiFilter, blockMale)
@@ -578,7 +583,7 @@ object PixivAPI {
                 )
             }
 
-            if (cleanOp == "recommended" || cleanOp == "ugoira") {
+            if (cleanOp == "ugoira" || (cleanOp == "recommended" && safePage == 1)) {
                 val modeParam = if (r18) "r18" else if (cleanOp == "ugoira") "safe" else "all"
                 val url = if (cleanOp == "ugoira") {
                     val enc = urlEncode("うごイラ")
@@ -858,13 +863,88 @@ object PixivAPI {
         headers: Map<String, String>
     ): GoonedFeedResponse {
         val safePage = maxOf(1, page)
+        // Route FANBOX Discover through our VPS (/v1/feed/fanbox) for real R-18 NSFW FANBOX posts
+        // (api.fanbox.cc/creator.listRecommended returns 0% adult creators).
+        try {
+            val payload = JSONObject().apply {
+                put("op", "discover")
+                put("page", safePage)
+            }
+            val req = Request.Builder()
+                .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/fanbox")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .header("Accept", "application/json")
+                .build()
+            FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val j = JSONObject(bodyStr)
+                    val arr = j.optJSONArray("posts")
+                    if (arr != null && arr.length() > 0) {
+                        val out = ArrayList<Gif>(arr.length())
+                        for (i in 0 until arr.length()) {
+                            val p = arr.optJSONObject(i) ?: continue
+                            val id = p.optNonNullString("id")
+                            val mediaUrl = p.optNonNullString("mediaUrl")
+                            if (id.isEmpty() || mediaUrl.isEmpty()) continue
+                            val isVid = p.optNonNullString("mediaType") == "video"
+                            val poster = p.optNonNullString("posterUrl").ifEmpty { mediaUrl }
+                            val cid = p.optNonNullString("creatorId")
+                            val author = p.optNonNullString("author").ifEmpty { cid.ifEmpty { "FANBOX" } }
+                            val albumArr = p.optJSONArray("albumUrls")
+                            val albumItems = ArrayList<AlbumMediaItem>()
+                            if (albumArr != null) {
+                                for (k in 0 until albumArr.length()) {
+                                    val u = albumArr.optString(k).trim()
+                                    if (u.startsWith("http")) {
+                                        albumItems.add(AlbumMediaItem(id = "${id}_$k", url = u, isVideo = false, posterUrl = u))
+                                    }
+                                }
+                            }
+                            MediaMetaRegistry.register(
+                                postId = id,
+                                tags = listOf("fanbox", "r18", "nsfw"),
+                                creatorName = author,
+                                creatorId = cid.takeIf { it.isNotEmpty() },
+                                extraVideoURLs = if (isVid) listOf(mediaUrl) else emptyList(),
+                                albumItems = if (albumItems.size > 1) albumItems else emptyList()
+                            )
+                            MediaMetaRegistry.registerQualityBadge(id, "FANBOX")
+                            out.add(
+                                Gif(
+                                    id = id,
+                                    title = p.optNonNullString("title").ifEmpty { "FANBOX R-18" },
+                                    author = author,
+                                    subreddit = "FANBOX",
+                                    upvotes = p.optInt("upvotes", 0),
+                                    mediaType = if (isVid) "video" else "image",
+                                    mediaUrl = mediaUrl,
+                                    muxedUrl = if (isVid) mediaUrl else null,
+                                    muxedUrlHd = if (isVid) mediaUrl else null,
+                                    posterUrl = poster,
+                                    thumbnailUrl = poster,
+                                    sourceUrl = p.optNonNullString("sourceUrl").takeIf { it.isNotEmpty() },
+                                    permalink = p.optNonNullString("permalink").takeIf { it.isNotEmpty() },
+                                    createdUtc = p.optNonNullString("createdUtc").takeIf { it.isNotEmpty() }
+                                )
+                            )
+                        }
+                        if (out.isNotEmpty()) {
+                            val next = j.optNonNullString("nextCursor").ifEmpty { j.optNonNullString("nextPage") }.takeIf { it.isNotEmpty() }
+                            return GoonedFeedResponse(posts = out, after = next)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
         val root = fetchJson("https://api.fanbox.cc/creator.listRecommended", headers)
             ?: return GoonedFeedResponse()
         val creators = extractJsonObjectList(root, "creators")
             .sortedByDescending { if (it.optBoolean("hasAdultContent", false)) 1 else 0 }
         if (creators.isEmpty()) return GoonedFeedResponse()
 
-        val sliceStart = ((safePage - 1) * 6) % creators.size
+        val sliceStart = ((safePage - 1) * 6).coerceAtMost(creators.size)
         val sliceEnd = minOf(sliceStart + 6, creators.size)
         val chosen = creators.subList(sliceStart, sliceEnd)
             .mapNotNull { it.optNonNullString("creatorId").takeIf { cid -> cid.isNotEmpty() } }
@@ -904,6 +984,13 @@ object PixivAPI {
         return FanboxCursorResult(true, items, root.optJSONObject("body"))
     }
 
+    private fun fanboxDetails(item: JSONObject, headers: Map<String, String>): JSONObject {
+        val id = item.optNonNullString("id")
+        if (id.isEmpty() || item.optJSONObject("body") != null || item.optBoolean("isRestricted")) return item
+        val detail = fetchJson("https://api.fanbox.cc/post.info?postId=$id", headers)
+        return detail?.optJSONObject("body") ?: item
+    }
+
     private suspend fun fetchFanboxDirect(
         op: String,
         creatorId: String,
@@ -932,7 +1019,8 @@ object PixivAPI {
                 return fetchFanboxDiscover(page, headers)
             }
 
-            var res: FanboxCursorResult? = null
+            var res: FanboxCursorResult
+            if (page > 1) return fetchFanboxDiscover(page, headers)
             if (cleanOp == "supporting" || cleanOp == "following") {
                 val primary = if (cleanOp == "supporting") "post.listSupporting" else "post.listHome"
                 val secondary = if (cleanOp == "supporting") "post.listHome" else "post.listSupporting"
@@ -948,20 +1036,26 @@ object PixivAPI {
                 return fetchFanboxDiscover(page, headers)
             }
 
-            if (res == null || !res.ok) {
+            if (!res.ok) {
+                if (maxId.isNotEmpty()) return GoonedFeedResponse()
                 if (cleanOp == "following" || cleanOp == "supporting") {
                     return fetchFanboxDiscover(page, headers)
                 }
                 return GoonedFeedResponse()
             }
 
-            val posts = res.rawItems
+            val details = coroutineScope {
+                res.rawItems.chunked(4).flatMap { batch ->
+                    batch.map { item -> async(Dispatchers.IO) { fanboxDetails(item, headers) } }.awaitAll()
+                }
+            }
+            val posts = details
                 .mapNotNull { normalizeFanboxPost(it) }
                 .filter { cleanOp == "creator" || !it.isRestricted }
                 .map { it.gif }
                 .distinctBy { it.id }
 
-            if (posts.isEmpty() && (cleanOp == "following" || cleanOp == "supporting")) {
+            if (posts.isEmpty() && maxId.isEmpty() && (cleanOp == "following" || cleanOp == "supporting")) {
                 return fetchFanboxDiscover(page, headers)
             }
 
@@ -981,7 +1075,7 @@ object PixivAPI {
                 if (pub.isNotEmpty() && lid.isNotEmpty()) nextCursor = "$pub|$lid"
             }
 
-            GoonedFeedResponse(posts = posts, after = nextCursor)
+            GoonedFeedResponse(posts = posts, after = nextCursor?.takeUnless { it == after })
         } catch (_: Throwable) {
             GoonedFeedResponse()
         }
@@ -1024,7 +1118,7 @@ object PixivAPI {
             userId = sess.effectiveUserId,
             page = page,
             query = query.trim(),
-            order = "popular_d",
+            order = "date_d",
             aiFilter = aiFilterParam(),
             blockMale = SmartTasteEngine.shared.hasMaleOrDickSuppression
         )
@@ -1305,7 +1399,7 @@ fun PixivLoginSheet(
                                     val c = CookieManager.getInstance()
                                     c.flush()
                                     val php = extractCookieValue(c.getCookie("https://www.pixiv.net"), "PHPSESSID")
-                                    if (php.isNotEmpty() && capturedPhp != php) {
+                                    if (php.contains('_') && capturedPhp != php) {
                                         capturedPhp = php
                                         phpInput = php
                                         if (!hoppedToFanbox) {

@@ -47,7 +47,7 @@ object GoonedAPI {
     }
 
     fun categoryExclusionCursor(seenIDs: List<String>): String? {
-        val clean = seenIDs.filter { !it.startsWith("x_") }.take(120)
+        val clean = seenIDs.filter { it.length in 4..12 && it.all { c -> c.isLetterOrDigit() } }.takeLast(120)
         if (clean.isEmpty()) return null
         val payload = JSONObject().apply {
             put("categoryPool", JSONObject().apply {

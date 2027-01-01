@@ -130,7 +130,7 @@ class UserStore private constructor() {
     private val saveFileLock = Any()
 
     private val seenSet = ConcurrentHashMap.newKeySet<String>()
-    private val seenList = mutableListOf<String>()
+    private val seenList = ArrayDeque<String>()
     val localAddedTimestamps = ConcurrentHashMap<String, Double>()
     private val loopCountsByPost = ConcurrentHashMap<String, Int>()
 
@@ -224,7 +224,9 @@ class UserStore private constructor() {
         }
     }
 
+    @Synchronized
     private fun scheduleSave(passive: Boolean = false) {
+        if (passive && saveJob?.isActive == true) return
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(if (passive) 5000L else 500L)
@@ -261,6 +263,8 @@ class UserStore private constructor() {
         }
     }
 
+    fun recentSeenIDs(): List<String> = synchronized(seenList) { seenList.takeLast(240) }
+
     fun isSeen(id: String): Boolean = seenSet.contains(id)
 
     fun isSeen(post: Gif): Boolean =
@@ -275,18 +279,19 @@ class UserStore private constructor() {
     }
 
     fun markSeen(id: String) {
-        if (id.isEmpty() || !seenSet.add(id)) return
+        if (id.isEmpty()) return
         synchronized(seenList) {
+            if (!seenSet.add(id)) return
             seenList.add(id)
-            if (seenList.size > 12_000) {
-                val overflow = seenList.size - 10_000
+            if (seenList.size > 24_000) {
+                val overflow = seenList.size - 22_000
                 repeat(overflow) {
-                    val rem = seenList.removeAt(0)
+                    val rem = seenList.removeFirst()
                     seenSet.remove(rem)
                 }
             }
         }
-        scheduleSave()
+        scheduleSave(passive = true)
     }
 
     fun clearSeenHistory() {
@@ -1011,7 +1016,7 @@ class UserStore private constructor() {
         if (!data.value.settings.algorithmEnabled || filtered.size <= 3) return filtered.shuffled()
         val cats = categories.value
         val algo = data.value.algorithm
-        for (p in filtered) SmartTasteEngine.shared.ingestPostIntoCreatorGraph(p, cats, boost = 0.4)
+        SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(filtered, cats, boost = 0.4)
 
         val scoredPairs = filtered.map { it to scorePost(it) }.sortedByDescending { it.second }
         val vibe = SmartTasteEngine.shared.vibeMode.value

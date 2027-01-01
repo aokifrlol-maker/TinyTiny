@@ -124,7 +124,7 @@ object LongVideoAPI {
         }
         val q = URLEncoder.encode(query.ifEmpty { "all" }, "UTF-8")
         val gayFlag = if (suppressGay && !query.lowercase().contains("gay")) 0 else 1
-        val vpsUrl = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=$q&order=$order&page=$page&per_page=24"
+        val vpsUrl = "https://tinytiny-license.aokifrlol.workers.dev/v1/feed/eporner?q=$q&order=$order&page=$page&per_page=24&gay=$gayFlag"
         val directUrl = "https://www.eporner.com/api/v2/video/search/?query=$q&per_page=24&page=$page&thumbsize=big&order=$order&gay=$gayFlag&format=json"
         val raw = fetchString(vpsUrl)?.takeIf { it.contains("\"videos\"") } ?: fetchString(directUrl) ?: return emptyList()
         val out = mutableListOf<Gif>()
@@ -172,7 +172,7 @@ object LongVideoAPI {
             when (sort) {
                 "new" -> "https://www.xvideos.com/new/${maxOf(1, page)}"
                 "top" -> if (page <= 1) "https://www.xvideos.com/best" else "https://www.xvideos.com/best/${page - 1}"
-                else -> if (page <= 1) "https://www.xvideos.com/" else "https://www.xvideos.com/new/$page"
+                else -> if (page <= 1) "https://www.xvideos.com/" else "https://www.xvideos.com/${page - 1}"
             }
         } else {
             val enc = URLEncoder.encode(query, "UTF-8")
@@ -336,9 +336,9 @@ object LongVideoAPI {
             val idx = html.indexOf("window.initials")
             if (idx >= 0) {
                 val start = html.indexOf('{', idx)
-                val end = html.indexOf(";</script>", start)
+                val end = html.indexOf("</script>", start)
                 if (start >= 0 && end > start) {
-                    val root = JSONObject(html.substring(start, end))
+                    val root = org.json.JSONTokener(html.substring(start, end)).nextValue() as JSONObject
                     fun walkXH(node: Any?, depth: Int) {
                         if (depth > 14 || node == null || out.size >= 24) return
                         when (node) {
@@ -421,7 +421,8 @@ object LongVideoAPI {
             val enc = URLEncoder.encode(query, "UTF-8")
             "https://spankbang.com/s/$enc/$page/"
         }
-        val html = fetchString(url, desktop = true)
+        val listing = "${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/spankbang?q=${URLEncoder.encode(query, "UTF-8")}&sort=$sort&page=$page"
+        val html = fetchString(listing)?.takeIf { it.contains("/video/") } ?: fetchString(url, desktop = true)
         val out = mutableListOf<Gif>()
         val seen = mutableSetOf<String>()
         if (!html.isNullOrEmpty()) {
@@ -514,30 +515,42 @@ object LongVideoAPI {
         return out
     }
 
-    suspend fun resolveViaVPS(pageUrl: String): String? = withContext(Dispatchers.IO) {
-        if (!pageUrl.startsWith("http://") && !pageUrl.startsWith("https://")) return@withContext null
+    private suspend fun resolveViaVPS(pageUrl: String, forceRefresh: Boolean = false): List<String> = withContext(Dispatchers.IO) {
+        if (!pageUrl.startsWith("http://") && !pageUrl.startsWith("https://")) return@withContext emptyList()
         try {
-            val bodyJson = JSONObject().put("url", pageUrl).toString()
+            val bodyJson = JSONObject()
+                .put("url", pageUrl)
+                .apply { if (forceRefresh) put("force", true) }
+                .toString()
             val req = Request.Builder()
                 .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/media/resolve")
                 .post(bodyJson.toRequestBody("application/json".toMediaType()))
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val raw = resp.body?.string() ?: return@withContext null
+                if (!resp.isSuccessful) return@withContext emptyList()
+                val raw = resp.body?.string() ?: return@withContext emptyList()
                 val json = JSONObject(raw)
-                if (!json.optBoolean("ok", false)) return@withContext null
-                json.optString("streamUrl", "").takeIf { it.isNotEmpty() && it != "null" }
+                if (!json.optBoolean("ok", false)) return@withContext emptyList()
+                val formats = json.optJSONArray("formats")
+                val urls = mutableListOf(json.optString("streamUrl"))
+                for (i in 0 until (formats?.length() ?: 0)) {
+                    formats?.optJSONObject(i)?.optString("url")?.let { urls.add(it) }
+                }
+                urls.filter { it.startsWith("https://") || it.startsWith("http://") }.distinct()
             }
         } catch (_: Throwable) {
-            null
+            emptyList()
         }
     }
 
-    suspend fun resolvePlayableURLs(gif: Gif): List<String> {
+    suspend fun resolvePlayableURLs(gif: Gif, forceRefresh: Boolean = false): List<String> {
         val now = System.currentTimeMillis()
-        resolvedCache[gif.id]?.let { (urls, at) ->
-            if (now - at < 30 * 60_000L && urls.isNotEmpty()) return urls
+        if (forceRefresh) {
+            resolvedCache.remove(gif.id)
+        } else {
+            resolvedCache[gif.id]?.let { (urls, at) ->
+                if (now - at < 15 * 60_000L && urls.isNotEmpty()) return urls
+            }
         }
         val pageUrl = gif.sourceUrl ?: gif.permalink ?: return emptyList()
         var urls: List<String> = when {
@@ -549,11 +562,11 @@ object LongVideoAPI {
             gif.id.startsWith("lv_sb_") -> resolveSpankBang(pageUrl)
             else -> emptyList()
         }
-        if (urls.isEmpty()) {
+        if (urls.isEmpty() && MediaMetaRegistry.albumItems(gif.id).isEmpty()) {
             val targetUrl = gif.permalink?.takeIf { it.startsWith("http") }
                 ?: pageUrl.takeIf { it.startsWith("http") }
             if (targetUrl != null) {
-                resolveViaVPS(targetUrl)?.let { urls = listOf(it) }
+                urls = resolveViaVPS(targetUrl, forceRefresh = forceRefresh)
             }
         }
         if (urls.isNotEmpty()) {
@@ -582,10 +595,16 @@ object LongVideoAPI {
                 albumItems.add(AlbumMediaItem(id = s, url = s, isVideo = true))
             }
         }
+        val posters = Regex("""poster="([^"]+)"""", RegexOption.IGNORE_CASE).findAll(cleaned)
+            .map { it.groupValues[1].substringBefore('?') }.toSet()
         for (m in imgRegex.findAll(cleaned)) {
+            if (m.value.substringBefore('?') in posters) continue
             val s = m.value
             val stem = s.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
-            val matchesVideo = videoURLs.any { it.substringAfterLast('/').substringBefore('?').substringBeforeLast('.').startsWith(stem) && stem.isNotEmpty() }
+            val matchesVideo = stem.isNotEmpty() && videoURLs.any {
+                val videoStem = it.substringAfterLast('/').substringBefore('?').substringBeforeLast('.')
+                videoStem == stem || videoStem.startsWith(stem + "_") || stem.startsWith(videoStem + "_")
+            }
             if (!matchesVideo && seen.add(s)) {
                 albumItems.add(AlbumMediaItem(id = s, url = s, posterUrl = s, isVideo = false))
             }
@@ -603,7 +622,7 @@ object LongVideoAPI {
         val low = Regex("""setVideoUrlLow\('([^']+)'\)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
         val hls = Regex("""setVideoHLS\('([^']+)'\)""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.get(1)
         val tags = Regex("""/tags/([a-z0-9\-_]+)""", RegexOption.IGNORE_CASE)
-            .findAll(html).map { it.groupValues[1].lowercase() }.distinct().take(12).toList()
+            .findAll(html.substringAfter("id=\"video-tags\"", "").substringBefore("</div>")).map { it.groupValues[1].lowercase() }.distinct().take(12).toList()
         if (tags.isNotEmpty()) MediaMetaRegistry.register(gifId, tags = tags)
         return listOfNotNull(hls, high, low).distinct()
     }
@@ -742,10 +761,10 @@ object LongVideoAPI {
         val html = fetchString(pageUrl, desktop = false, referer = "https://xhamster.com/") ?: return emptyList()
         // CRITICAL FIX: Unescape \/ -> / BEFORE matching URLs!
         val cleaned = html.replace("\\/", "/")
-        val p1 = Regex("""https?://[^"'\s]+?(?:1080p|720p|480p)[^"'\s]*?\.mp4[^"'\s]*""", RegexOption.IGNORE_CASE).findAll(cleaned).map { it.value }
-        val p2 = Regex("""https?://[^"'\s]+?xhcdn\.com[^"'\s]+?\.mp4[^"'\s]*""", RegexOption.IGNORE_CASE).findAll(cleaned).map { it.value }
-        val p3 = Regex("""https?://[^"'\s]+?xhcdn\.com[^"'\s]+?\.m3u8[^"'\s]*""", RegexOption.IGNORE_CASE).findAll(cleaned).map { it.value }
-        return rankVideoURLs(p1 + p2 + p3)
+        val player = cleaned.substringBefore("relatedVideos").substringBefore("videoThumbs")
+        val streams = Regex("""https?://[^"\x27\s]+?xhcdn\.com[^"\x27\s]+?\.(?:mp4|m3u8)[^"\x27\s]*""", RegexOption.IGNORE_CASE)
+            .findAll(player).map { it.value }.filterNot { it.contains("preview", true) || it.contains("thumb", true) || it.contains("hover", true) }
+        return rankVideoURLs(streams)
     }
 
     private suspend fun resolveSpankBang(pageUrl: String): List<String> {

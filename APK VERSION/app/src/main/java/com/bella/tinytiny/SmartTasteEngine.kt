@@ -116,7 +116,12 @@ object AndroidVisualTasteAnalyzer {
             for ((k, v) in MediaHeaders.headers(url, includeReferer = true)) rb.header(k, v)
             FapFeedApplication.sharedHttpClient.newCall(rb.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                val bytes = resp.body?.bytes() ?: return null
+                val body = resp.body ?: return null
+                val maxBytes = 4L * 1024 * 1024
+                if (body.contentLength() > maxBytes) return null
+                val source = body.source()
+                if (source.request(maxBytes + 1)) return null
+                val bytes = source.readByteArray()
                 val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
                 val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
                 val scaled = Bitmap.createScaledBitmap(raw, 16, 16, true)
@@ -567,9 +572,10 @@ class SmartTasteEngine private constructor() {
                 try {
                     val vec = AndroidVisualTasteAnalyzer.extractVectorFromUrl(url)
                     if (vec != null) {
+                        if (visualScoreMirror.size >= 4000) visualScoreMirror.keys.take(500).forEach { visualScoreMirror.remove(it) }
                         visualScoreMirror[pid] = AndroidVisualTasteAnalyzer.evaluate(vec, pos, neg)
                         updated = true
-                        if (visualScoreMirror.size > 1500) visualScoreMirror.clear()
+
                     }
                 } finally {
                     visualInFlight.remove(pid)
@@ -746,22 +752,28 @@ class SmartTasteEngine private constructor() {
     }
 
     fun ingestPostIntoCreatorGraph(post: Gif, categories: List<GoonedCategory>, boost: Double = 1.0) {
-        val cKey = creatorClusterKey(post) ?: return
-        val tags = extractDirectTagsOnly(post, categories)
-        if (tags.isEmpty()) return
+        ingestPostsIntoCreatorGraph(listOf(post), categories, boost)
+    }
+
+    fun ingestPostsIntoCreatorGraph(posts: List<Gif>, categories: List<GoonedCategory>, boost: Double) {
         val s = state.value
         val clusters = s.creatorLatentClusters.toMutableMap()
-        val inner = (clusters[cKey] ?: emptyMap()).toMutableMap()
-        for (t in tags) {
-            inner[t] = minOf(25.0, (inner[t] ?: 0.0) + boost)
+        for (post in posts) {
+            val cKey = creatorClusterKey(post) ?: continue
+            val tags = extractDirectTagsOnly(post, categories)
+            if (tags.isEmpty()) continue
+            val inner = (clusters[cKey] ?: emptyMap()).toMutableMap()
+            for (t in tags) {
+                inner[t] = minOf(25.0, (inner[t] ?: 0.0) + boost)
+            }
+            val trimmed = inner.entries.sortedByDescending { it.value }.take(16).associate { it.key to it.value }
+            clusters[cKey] = trimmed
         }
-        val trimmed = inner.entries.sortedByDescending { it.value }.take(16).associate { it.key to it.value }
-        clusters[cKey] = trimmed
         if (clusters.size > 800) {
             val dropKeys = clusters.keys.take(clusters.size - 750)
             for (dk in dropKeys) clusters.remove(dk)
         }
-        state.value = s.copy(creatorLatentClusters = clusters)
+        state.compareAndSet(s, s.copy(creatorLatentClusters = clusters))
     }
 
     fun recordPositiveEngagement(post: Gif, intensity: Double, categories: List<GoonedCategory>) {
@@ -844,7 +856,8 @@ class SmartTasteEngine private constructor() {
         next.add(sim)
         if (next.size > 6000) {
             val overflow = next.size - 5000
-            repeat(overflow) { seenSimSet.remove(next.removeAt(0)) }
+            next.take(overflow).forEach { seenSimSet.remove(it) }
+            next.subList(0, overflow).clear()
         }
         state.value = s.copy(seenSimilarityKeys = next)
         scheduleSave()
@@ -916,7 +929,8 @@ class SmartTasteEngine private constructor() {
         if (dislikedIDSet.add(post.id)) nextDislikedIds.add(post.id)
         if (nextDislikedIds.size > 4000) {
             val drop = nextDislikedIds.size - 3500
-            repeat(drop) { dislikedIDSet.remove(nextDislikedIds.removeAt(0)) }
+            nextDislikedIds.take(drop).forEach { dislikedIDSet.remove(it) }
+            nextDislikedIds.subList(0, drop).clear()
         }
 
         val nextMediaKeys = s.dislikedMediaKeys.toMutableList()
@@ -926,6 +940,13 @@ class SmartTasteEngine private constructor() {
         val nextSimKeys = s.dislikedSimilarityKeys.toMutableList()
         post.contentSimilarityKey?.let { if (dislikedSimSet.add(it)) nextSimKeys.add(it) }
 
+        for ((keys, index) in listOf(nextMediaKeys to dislikedMediaSet, nextSimKeys to dislikedSimSet)) {
+            if (keys.size > 4000) {
+                val drop = keys.size - 3500
+                keys.take(drop).forEach { index.remove(it) }
+                keys.subList(0, drop).clear()
+            }
+        }
         val nextSuppressedCreators = s.suppressedCreators.toMutableList()
         val nextWatch = s.creatorWatchStats.toMutableMap()
         val authorClean = post.author?.trim()?.lowercase()?.replace("@", "")

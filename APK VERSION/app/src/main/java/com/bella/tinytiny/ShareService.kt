@@ -67,7 +67,7 @@ object ShareService {
         val localUrl = OfflineManager.localMediaURL(post.id)
         if (localUrl != null && localUrl.startsWith("file://")) {
             val file = File(localUrl.removePrefix("file://"))
-            if (file.exists() && file.length() in 1..(45L * 1024L * 1024L)) {
+            if (file.exists() && file.length() in 1..(24L * 1024L * 1024L)) {
                 val res = createEncryptedFileShareLink(file, post.title ?: post.author ?: "Shared Clip")
                 if (res != null) return@withContext res
             }
@@ -82,7 +82,7 @@ object ShareService {
     }
 
     suspend fun createEncryptedFileShareLink(file: File, title: String): Pair<String, String>? = withContext(Dispatchers.IO) {
-        if (!file.exists() || file.length() !in 1..(90L * 1024L * 1024L)) return@withContext null
+        if (!file.exists() || file.length() !in 1..(24L * 1024L * 1024L)) return@withContext null
         val key = CryptoBox.generateKey()
         val encodedKey = CryptoBox.exportKeyBase64URL(key)
         val sealedBlob = CryptoBox.seal(file.readBytes(), key)
@@ -383,9 +383,21 @@ object ShareService {
                         for ((k, v) in MediaHeaders.headers(cand, includeReferer = useRef)) rb.header(k, v)
                         watchitClient.newCall(rb.build()).execute().use { resp ->
                             if (resp.isSuccessful) {
-                                val stream = resp.body?.byteStream()
-                                if (stream != null) {
-                                    tmp.outputStream().use { out -> stream.copyTo(out) }
+                                val body = resp.body ?: return@use
+                                if (body.contentLength() > maxBytes) return@use
+                                val stream = body.byteStream()
+                                run {
+                                    tmp.outputStream().use { out ->
+                                        val buffer = ByteArray(128 * 1024)
+                                        var total = 0L
+                                        while (true) {
+                                            val read = stream.read(buffer)
+                                            if (read < 0) break
+                                            total += read
+                                            if (total > maxBytes) throw java.io.IOException("Video exceeds 500 MB")
+                                            out.write(buffer, 0, read)
+                                        }
+                                    }
                                     val sz = tmp.length()
                                     if (sz in 4097..maxBytes) {
                                         localFile = tmp
@@ -496,25 +508,45 @@ object ShareService {
         val isIpLocked = lowerPicked.contains("ip=") || lowerPicked.contains("phncdn.com") ||
             lowerPicked.contains("eporner.com") || lowerPicked.contains("xhcdn.com") ||
             lowerPicked.contains("sb-cd.com") || lowerPicked.contains("xvideos-cdn.com")
-        if (isIpLocked) return@withContext null
+        val ingest = isIpLocked || lowerPicked.contains(".m3u8")
         try {
             val referer = MediaHeaders.headers(picked)["Referer"] ?: gif.sourceUrl ?: ""
             val bodyJson = JSONObject().apply {
                 put("key", licKey)
                 put("deviceId", devId)
                 put("videoUrl", picked)
+                if (ingest) put("url", picked)
                 put("pageUrl", gif.permalink ?: "")
                 put("sourceUrl", gif.sourceUrl ?: "")
                 put("title", title)
                 put("referer", referer)
             }.toString()
             val req = Request.Builder()
-                .url("$base/v1/admin/watchit")
+                .url("$base/v1/admin/watchit" + if (ingest) "/ingest" else "")
                 .post(bodyJson.toRequestBody("application/json".toMediaType()))
                 .build()
-            client.newCall(req).execute().use { resp ->
+            val initial = watchitClient.newCall(req).execute().use { resp ->
                 if (resp.code != 200) return@withContext null
-                val json = JSONObject(resp.body?.string() ?: return@withContext null)
+                JSONObject(resp.body?.string() ?: return@withContext null)
+            }
+            val json = if (ingest) {
+                val job = initial.optString("jobId")
+                if (!job.matches(Regex("[A-Za-z0-9]+"))) return@withContext null
+                val poll = Request.Builder().url("$base/v1/admin/dashboard/watchit-job/$job").header("X-Admin-Key", licKey).build()
+                var ready: JSONObject? = null
+                for (attempt in 1..120) {
+                    kotlinx.coroutines.delay(2500)
+                    val result = watchitClient.newCall(poll).execute().use { resp ->
+                        if (!resp.isSuccessful) return@withContext null
+                        JSONObject(resp.body?.string().orEmpty())
+                    }
+                    if (result.optString("status") == "error") return@withContext null
+                    if (result.optString("status") == "done") { ready = result; break }
+                    withContext(Dispatchers.Main) { onProgress?.invoke(result.optString("stage", "Preparing video...")) }
+                }
+                ready ?: return@withContext null
+            } else initial
+            run {
                 val w = json.optString("watchUrl")
                 val d = json.optString("downloadUrl")
                 if (w.isNotEmpty() && d.isNotEmpty()) w to d else null
@@ -557,7 +589,7 @@ fun ShareItemSheet(gif: Gif, onDismiss: () -> Unit) {
         }
     }
 
-    LaunchedEffect(gif.id) { generate() }
+
 
     androidx.compose.ui.window.Dialog(
         onDismissRequest = onDismiss,

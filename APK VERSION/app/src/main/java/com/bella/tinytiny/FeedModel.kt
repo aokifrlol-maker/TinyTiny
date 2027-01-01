@@ -16,6 +16,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -259,6 +261,8 @@ class FeedModel(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var loadGen: Int = 0
     private var mixPersonalRedditCursor: String? = null
+    private val preResolving = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var tailJob: kotlinx.coroutines.Job? = null
 
     fun close() {
         loadGen++
@@ -338,9 +342,8 @@ class FeedModel(
         }
         // Live-purge disabled platforms from For You whenever Settings change
         scope.launch {
-            SmartTasteEngine.shared.state.collect { taste ->
+            SmartTasteEngine.shared.state.map { it.sourceSettings }.distinctUntilChanged().collect { fy ->
                 if (source.value is FeedSource.ForYou) {
-                    val fy = taste.sourceSettings
                     val cur = items.value
                     val filtered = cur.filter { isAllowedByForYouSources(it, fy) }
                     if (filtered.size != cur.size) {
@@ -401,6 +404,8 @@ class FeedModel(
         mediaKeys.clear()
         seenSimKeys.clear()
         emptyPageStreak = 0
+        followingCursors.clear()
+        followingRoundRobin = 0
         mixOfCursor = null
         mixR34Cursor = null
         mixXCursor = null
@@ -420,13 +425,7 @@ class FeedModel(
             items.value = emptyList()
             hasMore = newSource !is FeedSource.CustomList
             afterCursor = if (isProfileOrSearch(newSource)) null else UserStore.shared.savedCursor(cursorKey(newSource, sort.value))
-            activeJob = scope.launch {
-                try {
-                    refresh(keepSavedCursor = !isProfileOrSearch(newSource))
-                } finally {
-                    isSwitching.value = false
-                }
-            }
+            activeJob = scope.launch { refresh(keepSavedCursor = !isProfileOrSearch(newSource)) }
         }
     }
 
@@ -489,9 +488,15 @@ class FeedModel(
         if (cur.size >= 3) {
             val idx = currentID?.let { id -> cur.indexOfFirst { it.id == id } } ?: lastAppearedIndex
             val split = (idx + 1).coerceIn(1, cur.size)
-            val head = cur.subList(0, split)
-            val tail = UserStore.shared.rankWithAlgorithm(cur.subList(split, cur.size))
-            items.value = head + tail
+            val generation = loadGen
+            val index = lastAppearedIndex
+            tailJob?.cancel()
+            tailJob = scope.launch {
+                val tail = withContext(Dispatchers.Default) { UserStore.shared.rankWithAlgorithm(cur.subList(split, cur.size)) }
+                if (generation == loadGen && items.value === cur && index == lastAppearedIndex) {
+                    items.value = cur.take(split) + tail
+                }
+            }
         }
         if (fetchFresh && canLoadMore && !isLoading.value) {
             scope.launch { loadMore() }
@@ -512,8 +517,18 @@ class FeedModel(
     }
 
     fun onItemAppear(gif: Gif) {
-        val list = items.value
-        val idx = list.indexOfFirst { it.id == gif.id }
+        var list = items.value
+        var idx = list.indexOfFirst { it.id == gif.id }
+        if (list.size > 600 && idx > 400 && source.value.isDiscoverySource) {
+            val removed = idx - 150
+            list = list.drop(removed)
+            idx -= removed
+            items.value = list
+            ids.clear()
+            mediaKeys.clear()
+            seenSimKeys.clear()
+            recordDedupKeys(list)
+        }
         if (idx >= 0) {
             lastAppearedIndex = idx
             val ctx = FapFeedApplication.instance
@@ -528,13 +543,17 @@ class FeedModel(
             // Pre-resolve next 3 long video / rule34video URLs in background
             for (nextIdx in (idx + 1)..minOf(list.lastIndex, idx + 3)) {
                 val nextItem = list[nextIdx]
-                if (nextItem.isLongVideoPost) {
+                if ((nextItem.isLongVideoPost || nextItem.isRule34VideoPost) && preResolving.add(nextItem.id)) {
                     scope.launch(Dispatchers.IO) {
-                        try { LongVideoAPI.resolvePlayableURLs(nextItem) } catch (_: Throwable) {}
-                    }
-                } else if (nextItem.isRule34VideoPost) {
-                    scope.launch(Dispatchers.IO) {
-                        try { Rule34VideoAPI.resolvePlayableURLs(nextItem) } catch (_: Throwable) {}
+                        try {
+                            if (nextItem.isLongVideoPost) LongVideoAPI.resolvePlayableURLs(nextItem)
+                            else Rule34VideoAPI.resolvePlayableURLs(nextItem)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        } finally {
+                            preResolving.remove(nextItem.id)
+                        }
                     }
                 }
             }
@@ -550,6 +569,9 @@ class FeedModel(
 
     suspend fun refresh(rotateCursor: Boolean = false, keepSavedCursor: Boolean = false) {
         if (source.value is FeedSource.CustomList) return
+        loadGen++
+        isLoading.value = false
+        lastAppearedIndex = 0
         ids.clear()
         mediaKeys.clear()
         seenSimKeys.clear()
@@ -585,7 +607,7 @@ class FeedModel(
         val curSort = sort.value
         val gen = loadGen
         val profileOrSearch = isProfileOrSearch(src)
-        val maxAttempts = if (profileOrSearch || src is FeedSource.Rule34) 4 else if (src is FeedSource.Following) 2 else 3
+        val maxAttempts = if (src is FeedSource.Following) 5 else if (profileOrSearch || src is FeedSource.Rule34) 4 else 3
 
         try {
             var added = 0
@@ -607,6 +629,9 @@ class FeedModel(
                 }
 
                 // Offload filtering, deduping, and taste ranking off the Main thread so VerticalPager never hitches
+                val pendingIds = mutableSetOf<String>()
+                val pendingMedia = mutableSetOf<String>()
+                val pendingSimilarity = mutableSetOf<String>()
                 val (dedupedBatch, seenBatch) = withContext(Dispatchers.Default) {
                     val playable = resp.posts.filter { post ->
                         post.hasPlayableMedia &&
@@ -617,10 +642,10 @@ class FeedModel(
                     val batch = mutableListOf<Gif>()
                     val seenLocal = mutableListOf<Gif>()
                     for (post in playable) {
-                        if (!ids.add(post.id)) continue
-                        if (!mediaKeys.add(post.canonicalDedupeKey)) continue
+                        if (post.id in ids || !pendingIds.add(post.id)) continue
+                        if (post.canonicalDedupeKey in mediaKeys || !pendingMedia.add(post.canonicalDedupeKey)) continue
                         val sim = post.contentSimilarityKey
-                        if (!profileOrSearch && sim != null && !seenSimKeys.add(sim)) continue
+                        if (!profileOrSearch && sim != null && (sim in seenSimKeys || !pendingSimilarity.add(sim))) continue
                         if (!profileOrSearch && UserStore.shared.isSeen(post)) {
                             seenLocal.add(post)
                         } else {
@@ -635,7 +660,7 @@ class FeedModel(
                         src is FeedSource.ForYou -> {
                             // A5: Asynchronously re-rank unviewed queue tail after visual similarity finishes
                             SmartTasteEngine.shared.precomputeVisualSimilarity(dedupedBatch) {
-                                scope.launch { refreshTailForUpdatedTaste() }
+                                scope.launch { if (gen == loadGen) refreshTailForUpdatedTaste() }
                             }
                             dedupedBatch
                         }
@@ -649,6 +674,9 @@ class FeedModel(
                     }
                 }
                 if (gen != loadGen || source.value != src) return
+                ids.addAll(pendingIds)
+                mediaKeys.addAll(pendingMedia)
+                seenSimKeys.addAll(pendingSimilarity)
                 fallbackSeen.addAll(seenBatch)
                 if (ranked.isNotEmpty()) {
                     emptyPageStreak = 0
@@ -686,11 +714,8 @@ class FeedModel(
                                 val filteredTail = tail.filter { g ->
                                     g.id !in batchIdSet || g.id in keptRank
                                 }
-                                val reorderedTail = filteredTail.sortedWith { a, b ->
-                                    val ra = keptRank[a.id]
-                                    val rb = keptRank[b.id]
-                                    if (ra != null && rb != null) ra.compareTo(rb) else 0
-                                }
+                                val survivors = filteredTail.filter { it.id in batchIdSet }.sortedBy { keptRank[it.id] }.iterator()
+                                val reorderedTail = filteredTail.map { if (it.id in batchIdSet) survivors.next() else it }
                                 if (reorderedTail.size != tail.size || reorderedTail.zip(tail).any { it.first.id != it.second.id }) {
                                     items.value = head + reorderedTail
                                 }
@@ -701,6 +726,10 @@ class FeedModel(
                     if (src.isXFeed && (!profileOrSearch || added >= 8)) break
                 } else {
                     emptyPageStreak++
+                    if (emptyPageStreak >= 5) {
+                        hasMore = false
+                        break
+                    }
                     // Infinite cursor rotation & dry-streak fallbacks
                     if (src is FeedSource.ForYou) {
                         afterCursor = GoonedAPI.randomForYouCursor(Random.nextInt(0, 13) * 25)
@@ -723,11 +752,14 @@ class FeedModel(
                     } else if (src is FeedSource.XForYou && emptyPageStreak >= 2 && !XWebEngine.isRateLimitedNow) {
                         val fallbackTag = UserStore.shared.data.value.algorithm.boostedTags.firstOrNull() ?: "nsfw"
                         val extra = try { XAPI.search("nsfw $fallbackTag", "hot", null).posts } catch (_: Throwable) { emptyList() }
+                        if (gen != loadGen) return
                         if (extra.isNotEmpty()) {
                             items.value = items.value + UserStore.shared.rankWithAlgorithm(extra.filter { ids.add(it.id) })
                             added += extra.size
                             break
                         }
+                    } else if (src is FeedSource.Following && emptyPageStreak < 5) {
+                        continue
                     } else if (resp.after.isNullOrEmpty() && !src.isInfiniteSource) {
                         hasMore = false
                         break
@@ -735,6 +767,7 @@ class FeedModel(
                 }
             }
 
+            if (gen != loadGen) return
             if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && !src.isXFeed) {
                 items.value = fallbackSeen.shuffled()
             }
@@ -758,17 +791,20 @@ class FeedModel(
                 // Auto-prefetch continuation matching iOS
                 scope.launch {
                     delay(280)
-                    if (!isLoading.value && canLoadMore) loadMore()
+                    if (gen == loadGen && !isLoading.value && canLoadMore) loadMore()
                 }
             }
         } catch (e: CancellationException) {
             throw e // CRITICAL FIX: never swallow CancellationException!
         } catch (e: Throwable) {
-            if (items.value.isEmpty()) {
+            if (gen == loadGen && items.value.isEmpty()) {
                 errorText.value = e.localizedMessage ?: "Couldn't load ${src.displayTitle}."
             }
         } finally {
-            isLoading.value = false
+            if (gen == loadGen) {
+                isLoading.value = false
+                isSwitching.value = false
+            }
         }
     }
 
@@ -776,7 +812,7 @@ class FeedModel(
         is FeedSource.ForYou -> fetchBalancedForYou(s, cursor)
         is FeedSource.Following -> fetchMultiFollowing()
         is FeedSource.Category -> {
-            val seenTail = UserStore.shared.exportSnapshotForBackup().seenIDs.takeLast(120)
+            val seenTail = UserStore.shared.recentSeenIDs()
             val primary = GoonedAPI.category(src.name, s.rawValue, after = cursor, excludedHead = seenTail, limit = 25)
             if (primary.posts.isNotEmpty()) primary
             else {
@@ -795,7 +831,7 @@ class FeedModel(
         is FeedSource.XSearch -> XAPI.search(src.query, s.rawValue, cursor)
         is FeedSource.XUser -> XAPI.userTweets(src.handle, cursor)
         is FeedSource.RedditHome -> fetchTailoredRedditHome(s, cursor)
-        is FeedSource.RedditPopular -> RedditPersonalAPI.followingFeed(cursor)
+        is FeedSource.RedditPopular -> RedditPersonalAPI.popularFeed(cursor)
         is FeedSource.RedditSaved -> RedditPersonalAPI.savedFeed(cursor)
         is FeedSource.RedditUpvoted -> RedditPersonalAPI.upvotedFeed(cursor)
         is FeedSource.Rule34 -> Rule34API.fetchFeed(
@@ -837,13 +873,15 @@ class FeedModel(
         val tasteTags = SmartTasteEngine.shared.activeQueryTags(algo.boostedTags, algo.blockedTags, 6)
         val topSubs = UserStore.shared.topAlgorithmSubreddits(4)
 
+        val generation = loadGen
         val personalDef = if (d.redditSession.isConnected) async {
-            try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(4500L) { try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null } }
         } else null
         val generalDef = async {
-            try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null }
+            withTimeoutOrNull(4500L) { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } }
         }
         val tasteDef = async {
+            withTimeoutOrNull(4500L) {
             val out = mutableListOf<Gif>()
             // A4: Track per-tag / per-sub pagination cursors so Reddit Home paginates into fresh pages
             val pickTag = tasteTags.randomOrNull()?.replace("_", "")
@@ -868,11 +906,13 @@ class FeedModel(
                 out.addAll(subResp?.posts ?: emptyList())
             }
             out
+            } ?: emptyList()
         }
 
         val pResp = personalDef?.await()
         val gResp = generalDef.await()
         val tPosts = tasteDef.await()
+        if (generation != loadGen) return@coroutineScope GoonedFeedResponse()
         pResp?.after?.let { mixPersonalRedditCursor = it }
 
         val buckets = listOf(pResp?.posts ?: emptyList(), tPosts, gResp?.posts ?: emptyList())
@@ -891,6 +931,7 @@ class FeedModel(
     // Multi-source Following feed (Reddit + X + Rule34 + IG + OnlyFans + Pixiv) with platform filter & parallel fetch
     private suspend fun fetchMultiFollowing(): GoonedFeedResponse = coroutineScope {
         val d = UserStore.shared.data.value
+        val generation = loadGen
         val filter = followingPlatformFilter.value
         val pools = mutableListOf<String>()
 
@@ -951,7 +992,7 @@ class FeedModel(
                             pool.startsWith("x_user:") -> XAPI.userTweets(pool.removePrefix("x_user:"), cur)
                             else -> GoonedFeedResponse()
                         }
-                        resp.after?.let { followingCursors[pool] = it }
+                        if (generation == loadGen) resp.after?.let { followingCursors[pool] = it }
                         resp.posts
                     } catch (_: Throwable) {
                         emptyList()
@@ -1001,6 +1042,7 @@ class FeedModel(
             withTimeoutOrNull(3500L) { try { PixivAPI.search(query, "$pageNum").posts } catch (_: Throwable) { emptyList() } } ?: emptyList()
         } else null
 
+        return@coroutineScope withContext(Dispatchers.Default) {
         val qLower = query.trim().lowercase()
         val tokens = qLower.split(Regex("\\s+")).filter { it.length >= 2 }
         fun rankBucket(list: List<Gif>): List<Gif> {
@@ -1029,10 +1071,12 @@ class FeedModel(
             for (b in buckets) if (i < b.size) mixed.add(b[i])
         }
         GoonedFeedResponse(mixed, if (mixed.isEmpty()) null else "${pageNum + 1}")
+        }
     }
 
     // Balanced For You with Deficit Round-Robin (DRR), redditTasteTask, and strict sourceSettings enforcement
     private suspend fun fetchBalancedForYou(s: FeedSort, cursor: String?): GoonedFeedResponse = coroutineScope {
+        val generation = loadGen
         val tasteState = SmartTasteEngine.shared.state.value
         val fy = tasteState.sourceSettings
         val d = UserStore.shared.data.value
@@ -1093,6 +1137,7 @@ class FeedModel(
         val pixivResp = pixivDef?.await()
         val fanboxResp = fanboxDef?.await()
 
+        if (generation != loadGen) return@coroutineScope GoonedFeedResponse()
         ofResp?.after?.let { mixOfCursor = it }
         r34Resp?.after?.let { mixR34Cursor = it }
         xResp?.after?.let { mixXCursor = it }
@@ -1101,6 +1146,7 @@ class FeedModel(
         pixivResp?.after?.let { mixPixivCursor = it }
         fanboxResp?.after?.let { mixFanboxCursor = it }
 
+        return@coroutineScope withContext(Dispatchers.Default) {
         fun prepBucket(list: List<Gif>?): MutableList<Gif> =
             UserStore.shared.rankWithAlgorithm((list ?: emptyList()).filter { !UserStore.shared.isBlockedByAlgorithm(it) }).toMutableList()
 
@@ -1140,6 +1186,7 @@ class FeedModel(
         }
         val nextCursor = rResp?.after ?: GoonedAPI.randomForYouCursor(Random.nextInt(1, 9) * 25)
         GoonedFeedResponse(mixed, nextCursor)
+        }
     }
 
     private suspend fun loadDiskCache(key: String): List<Gif> = withContext(Dispatchers.IO) {

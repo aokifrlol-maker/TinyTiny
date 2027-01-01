@@ -69,15 +69,21 @@ class FapFeedApplication : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         val headerClient = sharedHttpClient.newBuilder()
+            .cache(null)
             .addInterceptor { chain ->
                 val req = chain.request()
                 val urlStr = req.url.toString()
-                val headers = MediaHeaders.headers(urlStr, includeReferer = true)
+                val noRef = req.header("X-TT-No-Referer") == "1"
+                val headers = MediaHeaders.headers(urlStr, includeReferer = !noRef)
                 val b = req.newBuilder()
+                if (noRef) {
+                    b.removeHeader("X-TT-No-Referer")
+                    b.removeHeader("Referer")
+                }
                 for ((k, v) in headers) {
                     if (req.header(k) == null) b.header(k, v)
                 }
-                if (req.header("Cookie") == null) {
+                if (req.header("Cookie").isNullOrBlank() && headers["Cookie"].isNullOrBlank()) {
                     try {
                         val cookies = CookieManager.getInstance().getCookie(urlStr)
                         if (!cookies.isNullOrEmpty()) b.header("Cookie", cookies)

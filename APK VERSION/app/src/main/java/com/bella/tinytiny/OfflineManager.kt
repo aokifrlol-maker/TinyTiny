@@ -124,6 +124,14 @@ object OfflineManager {
                 val resolved = LongVideoAPI.resolvePlayableURLs(gif)
                 candidates.addAll(resolved.filter { !it.lowercase().contains(".m3u8") })
             }
+            if (gif.isRule34VideoPost ||
+                gif.permalink?.contains("rule34video.com/video/", ignoreCase = true) == true ||
+                gif.sourceUrl?.contains("rule34video.com/video/", ignoreCase = true) == true ||
+                gif.mediaUrl?.contains("rule34video.com/video/", ignoreCase = true) == true
+            ) {
+                val resolved = Rule34VideoAPI.resolvePlayableURLs(gif)
+                candidates.addAll(resolved.filter { !it.lowercase().contains(".m3u8") })
+            }
             if (gif.isImage) {
                 candidates.addAll(gif.imageFallbackURLs)
             } else {
@@ -214,13 +222,16 @@ object OfflineManager {
         for (useRef in listOf(true, false)) {
             try {
                 val rb = Request.Builder().url(url)
-                for ((k, v) in MediaHeaders.headers(url, includeReferer = useRef)) {
+                val mediaHeaders = MediaHeaders.headers(url, includeReferer = useRef)
+                for ((k, v) in mediaHeaders) {
                     rb.header(k, v)
                 }
-                try {
-                    val cookies = CookieManager.getInstance().getCookie(url)
-                    if (!cookies.isNullOrEmpty()) rb.header("Cookie", cookies)
-                } catch (_: Throwable) {}
+                if (mediaHeaders["Cookie"].isNullOrBlank()) {
+                    try {
+                        val cookies = CookieManager.getInstance().getCookie(url)
+                        if (!cookies.isNullOrEmpty()) rb.header("Cookie", cookies)
+                    } catch (_: Throwable) {}
+                }
 
                 client.newCall(rb.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use

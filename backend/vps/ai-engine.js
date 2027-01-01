@@ -19,14 +19,16 @@ const VISUAL_PROMPTS = [
 ];
 
 const CACHE_TTL_SEC = 6 * 3600;
-const FETCH_TIMEOUT_MS = 3500;
+const FETCH_TIMEOUT_MS = 2000;
 const MAX_IMG_BYTES = 2 * 1024 * 1024;
 const MAX_CONCURRENCY = 6;
+const RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 
 let clipState = {
   loading: false,
   ready: false,
   failed: false,
+  failedAt: 0,
   error: null,
   classifier: null,
   RawImage: null,
@@ -34,9 +36,10 @@ let clipState = {
 
 async function ensureClipLoaded() {
   if (clipState.ready) return true;
-  if (clipState.failed) return false;
+  if (clipState.failed && Date.now() - clipState.failedAt < RETRY_COOLDOWN_MS) return false;
   if (clipState.loading) return false;
   clipState.loading = true;
+  clipState.failed = false;
   try {
     const mod = await import("@huggingface/transformers");
     mod.env.cacheDir = "/mnt/tt-ram/hf-cache";
@@ -50,6 +53,7 @@ async function ensureClipLoaded() {
     return true;
   } catch (err) {
     clipState.failed = true;
+    clipState.failedAt = Date.now();
     clipState.loading = false;
     clipState.error = String(err?.message || err).slice(0, 200);
     return false;
@@ -103,15 +107,35 @@ async function computeDHash(buffer) {
   return bits.toString(16).padStart(16, "0");
 }
 
+function inferThumbReferer(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    if (h.includes("pximg.net") || h.includes("pixiv.net")) return "https://www.pixiv.net/";
+    if (h.includes("fanbox.cc")) return "https://www.fanbox.cc/";
+    if (h.includes("rule34video")) return "https://rule34video.com/";
+    if (h.includes("rule34.xxx") || h.includes("r34.xxx")) return "https://rule34.xxx/";
+    if (h.includes("phncdn") || h.includes("pornhub")) return "https://www.pornhub.com/";
+    if (h.includes("xhcdn") || h.includes("xhamster")) return "https://xhamster.com/";
+    if (h.includes("eporner")) return "https://www.eporner.com/";
+    if (h.includes("redgifs")) return "https://www.redgifs.com/";
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 async function fetchImageBuffer(url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
+    const hdrs = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+      Accept: "image/*,*/*;q=0.8",
+    };
+    const ref = inferThumbReferer(url);
+    if (ref) hdrs.Referer = ref;
     const r = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        Accept: "image/*,*/*;q=0.8",
-      },
+      headers: hdrs,
       signal: ctrl.signal,
     });
     if (!r.ok) return null;

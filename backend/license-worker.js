@@ -1755,21 +1755,26 @@ async function handleTelegramUpdate(env, update) {
       return new Response("ok");
     }
     try {
-      const seedr = await getEffectiveSeedrCreds(env);
+      const id = randomId(10);
+      const ttlSec = 7 * DAY_SEC;
+      const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
       const r = await vpsFetch(env, "/vps/watchit/create", {
         method: "POST",
+        timeoutMs: 20000,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          id,
           url: targetUrl,
           title: parts.slice(2).join(" ").trim() || undefined,
-          ttlDays: 7,
+          ttlSec,
           quality: "best",
-          seedrUser: seedr.user || undefined,
-          seedrPass: seedr.pass || undefined,
+          seedrAuth: seedrAuth || undefined,
+          async: true,
         }),
       });
       const data = await r.json().catch(() => ({}));
       if (data.ok && data.jobId) {
+        await env.LICENSES.put(`watchit:job:${data.jobId}`, JSON.stringify({ id: data.jobId, ttlSec }), { expirationTtl: 3600 });
         await sendTelegram(env, chatId, `🎬 Encrypted Watchit ingest started!\nJob: <code>${data.jobId}</code>\nCheck progress in /admin → Watchit Studio.`);
       } else {
         await sendTelegram(env, chatId, `❌ Watchit failed: ${data.error || r.status}`);
@@ -3251,6 +3256,50 @@ export default {
     }
 
     // 8. Seedr "Watchit" Folder & Admin Long-Video Watchit -> Public Watch + Direct Download URLs
+    if (request.method === "POST" && path === "/v1/admin/watchit/ingest") {
+      const body = await request.json().catch(() => ({}));
+      const rec = await getLicense(env, body.key || request.headers.get("X-License-Key"));
+      const devId = body.deviceId || request.headers.get("X-Device-Id");
+      const check = validateRecordAccess(rec, devId, { requireDeviceId: true, requireBoundDevice: true });
+      if (!check.ok) return json({ ok: false, error: check.error }, 403);
+      if (!rec.admin) return json({ ok: false, error: "Admin license required." }, 403);
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "VPS not configured" }, 503);
+      const targetUrl = String(body.url || "").trim();
+      if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+        return json({ ok: false, error: "Invalid URL" }, 400);
+      }
+      const id = randomId(10);
+      const ttlSec = Math.min(Math.max(Number(body.ttlSec) || 7 * DAY_SEC, 3600), 30 * DAY_SEC);
+      const seedrAuth = await getSeedrAuthHeader(env).catch(() => null);
+      const vr = await vpsFetch(env, "/vps/watchit/create", {
+        method: "POST",
+        timeoutMs: 25000,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          url: targetUrl,
+          title: String(body.title || "").trim().slice(0, 90) || undefined,
+          referer: String(body.referer || "").trim() || undefined,
+          ttlSec,
+          quality: String(body.quality || "best"),
+          seedrAuth: seedrAuth || undefined,
+          async: true,
+        }),
+      });
+      const vData = await vr.json().catch(() => ({ ok: false, error: "VPS error" }));
+      if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
+      await env.LICENSES.put(`watchit:job:${id}`, JSON.stringify({ id, ttlSec }), { expirationTtl: 3600 });
+      const baseUrl = getPublicBaseUrl(env) || url.origin;
+      return json({
+        ok: true,
+        async: true,
+        id,
+        jobId: id,
+        watchUrl: `${baseUrl}/w/${id}`,
+        downloadUrl: `${baseUrl}/w/${id}/download`,
+      });
+    }
+
     if (request.method === "POST" && path === "/v1/admin/watchit/init") {
       const body = await request.json().catch(() => ({}));
       const rec = await getLicense(env, body.key);
@@ -3580,6 +3629,7 @@ export default {
         const upstream = await vpsFetch(env, "/vps/watchit/seedr-stream", {
           method: request.method,
           headers: fwdHeaders,
+          timeoutMs: null,
         });
         const outHeaders = new Headers(upstream.headers);
         outHeaders.set("Access-Control-Allow-Origin", "*");
@@ -3601,6 +3651,7 @@ export default {
         const upstream = await vpsFetch(env, `/vps/watchit/${encodeURIComponent(id)}/${vpsSub}`, {
           method: request.method,
           headers: fwdHeaders,
+          timeoutMs: null,
         });
         const outHeaders = new Headers(upstream.headers);
         outHeaders.set("Access-Control-Allow-Origin", "*");
@@ -3897,12 +3948,31 @@ export default {
       return json({ ok: Boolean(res.apk?.ok && res.ipa?.ok), ...res });
     }
 
-    // Worker-native media proxy & fast fail for offline VPS transcode
+    // VPS-accelerated media transcoding, thumbnailing, & remuxing (with graceful Worker fallback)
     if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/webm2mp4") {
-      return json({ ok: false, error: "transcode_unavailable" }, 501);
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "transcode_unavailable" }, 503);
+      const fwdHeaders = {};
+      const range = request.headers.get("Range");
+      if (range) fwdHeaders["Range"] = range;
+      const upstream = await vpsFetch(env, `/vps/transcode/webm${url.search}`, {
+        method: request.method,
+        headers: fwdHeaders,
+        timeoutMs: null,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
     if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/thumb") {
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const upstream = await vpsFetch(env, `/vps/thumb${url.search}`, { method: request.method, timeoutMs: 15000 });
+        if (upstream.ok) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
       return handleWorkerMediaProxy(request, url, env);
     }
 
@@ -3911,7 +3981,43 @@ export default {
       const target = url.searchParams.get("url") || "";
       if (!target) return json({ ok: false, error: "missing_url" }, 400);
       const ref = url.searchParams.get("referer") || "";
-      const upstream = await vpsFetch(env, `/vps/remux/hls?url=${encodeURIComponent(target)}${ref ? `&referer=${encodeURIComponent(ref)}` : ""}`);
+      const fwdHeaders = {};
+      const range = request.headers.get("Range");
+      if (range) fwdHeaders["Range"] = range;
+      const upstream = await vpsFetch(env, `/vps/remux/hls?url=${encodeURIComponent(target)}${ref ? `&referer=${encodeURIComponent(ref)}` : ""}`, {
+        headers: fwdHeaders,
+        timeoutMs: null,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/media/warm") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const rawBody = await request.text();
+      const upstream = await vpsFetch(env, "/vps/media/warm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawBody,
+        timeoutMs: 8000,
+      });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path === "/v1/media/redgifs") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/media/redgifs${url.search}`, { timeoutMs: 15000 });
+      if (url.searchParams.get("play") === "1" && upstream.ok) {
+        const { hd } = await upstream.json();
+        const target = new URL(hd);
+        if (target.protocol !== "https:" || !target.hostname.endsWith(".redgifs.com")) {
+          return json({ ok: false, error: "invalid_redgifs_url" }, 502);
+        }
+        return new Response(null, { status: 302, headers: { Location: target.href, "Cache-Control": "no-store" } });
+      }
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
@@ -3966,6 +4072,12 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
+    if (request.method === "GET" && path === "/v1/feed/spankbang") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, "/vps/scrape/spankbang" + url.search, { timeoutMs: 12000 });
+      return new Response(upstream.body, { status: upstream.status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    }
+
     if (request.method === "GET" && path === "/v1/feed/eporner") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/cache/eporner${url.search}`);
@@ -4001,15 +4113,45 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/feed/pixiv") {
-      const body = await request.json().catch(() => ({}));
+      const rawBody = await request.text();
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const upstream = await vpsFetch(env, "/vps/pixiv/feed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody,
+          timeoutMs: 25000,
+        });
+        if (upstream.status !== 503) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
+      const body = safeJsonParse(rawBody, {});
       const out = await handlePixivFeed(body, PIXIV_MEM_CACHE, workerFetch);
       return json(out, out.ok ? 200 : (out.status || 502));
     }
 
-    if (request.method === "GET" && path === "/v1/pixiv/ugoira") {
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/pixiv/ugoira") {
       const id = String(url.searchParams.get("id") || "").replace(/[^0-9]/g, "");
       if (!id) return json({ ok: false, error: "missing_id" }, 400);
       const phpSess = String(request.headers.get("X-Pixiv-Session") || url.searchParams.get("sess") || "").trim();
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const fwdHeaders = {};
+        if (phpSess) fwdHeaders["X-Pixiv-Session"] = phpSess;
+        const range = request.headers.get("Range");
+        if (range) fwdHeaders["Range"] = range;
+        const upstream = await vpsFetch(env, `/vps/pixiv/ugoira?id=${encodeURIComponent(id)}`, {
+          method: request.method,
+          headers: fwdHeaders,
+          timeoutMs: null,
+        });
+        if (upstream.ok || upstream.status === 206) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
       const hdrs = { "User-Agent": PIXIV_UA, Referer: "https://www.pixiv.net/", Accept: "application/json" };
       if (phpSess) hdrs.Cookie = `PHPSESSID=${phpSess}`;
       try {
@@ -4026,20 +4168,38 @@ export default {
     }
 
     if (request.method === "POST" && path === "/v1/feed/fanbox") {
-      const body = await request.json().catch(() => ({}));
+      const rawBody = await request.text();
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const upstream = await vpsFetch(env, "/vps/fanbox/feed", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: rawBody,
+          timeoutMs: 25000,
+        });
+        if (upstream.status !== 503) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
+      const body = safeJsonParse(rawBody, {});
       const out = await handleFanboxFeed(body, PIXIV_MEM_CACHE, workerFetch, env);
       return json(out, out.ok ? 200 : (out.status || 502));
     }
 
-    if (request.method === "GET" && path === "/v1/media/reddit-mux") {
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/reddit-mux") {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const fwdHeaders = {};
       const range = request.headers.get("Range");
       if (range) fwdHeaders["Range"] = range;
-      const upstream = await vpsFetch(env, `/vps/reddit/mux${url.search}`, { headers: fwdHeaders });
+      const upstream = await vpsFetch(env, `/vps/reddit/mux${url.search}`, {
+        method: request.method,
+        headers: fwdHeaders,
+        timeoutMs: null,
+      });
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
-      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
     if (request.method === "GET" && path === "/v1/ai/status") {
@@ -4070,6 +4230,7 @@ export default {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: rawBody,
+        timeoutMs: 35000,
       });
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
@@ -4088,7 +4249,9 @@ export default {
     if (path.startsWith("/v1/vault/")) {
       const licKey = String(request.headers.get("X-License-Key") || url.searchParams.get("key") || "").trim().toUpperCase();
       const licRec = licKey ? await getLicense(env, licKey) : null;
-      if (!licRec || licRec.revoked) return json({ ok: false, error: "unauthorized_license" }, 401);
+      if (!licRec || licRec.revoked || (!licRec.lifetime && licRec.expiresAt && licRec.expiresAt <= nowSec())) {
+        return json({ ok: false, error: "unauthorized_license" }, 401);
+      }
       const vaultKey = `vault:list:${licRec.key}`;
       const listRaw = await kvGet(env, vaultKey);
       const items = listRaw ? (JSON.parse(listRaw) || []) : [];
@@ -4117,7 +4280,7 @@ export default {
           hdrs["X-Seedr-User"] = seedr.user;
           hdrs["X-Seedr-Pass"] = seedr.pass;
         }
-        const upstream = await vpsFetch(env, "/vps/vault/upload", { method: "POST", headers: hdrs, body: request.body });
+        const upstream = await vpsFetch(env, "/vps/vault/upload", { method: "POST", headers: hdrs, body: request.body, timeoutMs: null });
         const out = await upstream.json().catch(() => ({ ok: false, error: "upload_failed" }));
         if (!out.ok) return json(out, upstream.status || 502);
         const filtered = items.filter((it) => it.id !== out.id);
@@ -4144,17 +4307,18 @@ export default {
           id: item.id,
           storage: item.storage || "vps",
           seedrPath: item.seedrPath || `/Vault/${item.id}.ttenc`,
-          keyHex: item.keyHex,
-          ivHex: item.ivHex,
           sizeBytes: String(item.sizeBytes || 0),
         });
-        const fwd = {};
+        const fwd = {
+          "X-Vault-Key": item.keyHex,
+          "X-Vault-Iv": item.ivHex,
+        };
         if (request.headers.get("Range")) fwd["Range"] = request.headers.get("Range");
         if (seedr.user && seedr.pass) {
           fwd["X-Seedr-User"] = seedr.user;
           fwd["X-Seedr-Pass"] = seedr.pass;
         }
-        const upstream = await vpsFetch(env, `/vps/vault/stream?${qs.toString()}`, { headers: fwd });
+        const upstream = await vpsFetch(env, `/vps/vault/stream?${qs.toString()}`, { headers: fwd, timeoutMs: null });
         const outHeaders = new Headers(upstream.headers);
         outHeaders.set("Access-Control-Allow-Origin", "*");
         return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
@@ -4175,14 +4339,56 @@ export default {
       }
     }
 
-    if ((request.method === "GET" || request.method === "HEAD") && (path === "/v1/media/faststart" || path === "/v1/media/proxy")) {
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/faststart") {
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const fwdHeaders = {};
+        const range = request.headers.get("Range");
+        if (range) fwdHeaders["Range"] = range;
+        const upstream = await vpsFetch(env, `/vps/media/faststart${url.search}`, {
+          method: request.method,
+          headers: fwdHeaders,
+          timeoutMs: null,
+        });
+        if (upstream.ok || upstream.status === 206) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
+      return handleWorkerMediaProxy(request, url, env);
+    }
+
+    if ((request.method === "GET" || request.method === "HEAD") && path === "/v1/media/proxy") {
+      if (env.VPS_ORIGIN && env.VPS_SHARED_SECRET) {
+        const fwdHeaders = {};
+        const range = request.headers.get("Range");
+        if (range) fwdHeaders["Range"] = range;
+        const fsTok = url.searchParams.get("fs") || "";
+        const explicitCookie = request.headers.get("X-Upstream-Cookie") || "";
+        if (explicitCookie) {
+          fwdHeaders["X-Upstream-Cookie"] = explicitCookie;
+        } else if (fsTok) {
+          const sess = await resolveFanboxMediaToken(env, fsTok).catch(() => "");
+          if (sess) fwdHeaders["X-Upstream-Cookie"] = `FANBOXSESSID=${sess}`;
+        }
+        const upstream = await vpsFetch(env, `/vps/media/proxy${url.search}`, {
+          method: request.method,
+          headers: fwdHeaders,
+          timeoutMs: null,
+        });
+        if (upstream.ok || upstream.status === 206) {
+          const outHeaders = new Headers(upstream.headers);
+          outHeaders.set("Access-Control-Allow-Origin", "*");
+          return new Response(request.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: outHeaders });
+        }
+      }
       return handleWorkerMediaProxy(request, url, env);
     }
 
     if (request.method === "GET" && (path === "/v1/media/sprite" || path === "/v1/media/cover")) {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const vpsPath = path === "/v1/media/sprite" ? "/vps/media/sprite" : "/vps/media/cover";
-      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`);
+      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`, { timeoutMs: 45000 });
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
@@ -4204,7 +4410,7 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
-    if (request.method === "GET" && path === "/v1/scrape/rule34video") {
+    if (request.method === "GET" && ["/v1/scrape/rule34video", "/v1/r34video/feed"].includes(path)) {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
       const upstream = await vpsFetch(env, `/vps/scrape/rule34video${url.search}`);
       const outHeaders = new Headers(upstream.headers);
@@ -4212,9 +4418,9 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
-    if (request.method === "GET" && path === "/v1/scrape/rule34video/resolve") {
+    if (request.method === "GET" && ["/v1/scrape/rule34video/resolve", "/v1/r34video/resolve"].includes(path)) {
       if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
-      const upstream = await vpsFetch(env, `/vps/scrape/rule34video/resolve${url.search}`);
+      const upstream = await vpsFetch(env, `/vps/scrape/rule34video/resolve${url.search}`, { timeoutMs: 30000 });
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
@@ -4596,6 +4802,7 @@ export default {
           method: "POST",
           headers: fwdHeaders,
           body: request.body,
+          timeoutMs: null,
         });
         const vData = await vr.json().catch(() => ({ ok: false, error: "VPS upload error" }));
         if (!vr.ok || !vData.ok) return json({ ok: false, error: vData.error || `VPS HTTP ${vr.status}` }, 502);
@@ -5603,14 +5810,17 @@ async function vpsFetch(env, vpsPath, init = {}) {
       headers: { "Content-Type": "application/json" },
     });
   }
-  const headers = new Headers(init.headers || {});
+  const { timeoutMs = 15000, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers || {});
   headers.set("X-VPS-Secret", String(env.VPS_SHARED_SECRET || ""));
+  const reqOpts = { ...fetchInit, headers };
+  if (fetchInit.signal) {
+    reqOpts.signal = fetchInit.signal;
+  } else if (timeoutMs !== null && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    reqOpts.signal = AbortSignal.timeout(timeoutMs);
+  }
   try {
-    return await fetch(`${origin}${vpsPath}`, {
-      ...init,
-      headers,
-      signal: init.signal || AbortSignal.timeout(6000),
-    });
+    return await fetch(`${origin}${vpsPath}`, reqOpts);
   } catch {
     return new Response(JSON.stringify({ ok: false, error: "vps_offline" }), {
       status: 503,

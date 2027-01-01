@@ -138,9 +138,8 @@ struct RootView: View {
                 pendingOpenURL = url
             }
         }
-        .onChange(of: app.isLocked) { _, locked in
-            if !locked, let pending = pendingOpenURL,
-               app.ageConfirmed && app.onboardingCompleted && app.licenseActivated && app.passcodeChoiceCompleted {
+        .onChange(of: app.ageConfirmed && app.onboardingCompleted && app.licenseActivated && app.passcodeChoiceCompleted && !app.isLocked) { _, ready in
+            if ready, let pending = pendingOpenURL {
                 pendingOpenURL = nil
                 handleUnlockedOpenURL(pending)
             }
@@ -352,6 +351,7 @@ struct GoonedMainShell: View {
     @State private var pendingFeedAfterLogin: FeedSource? = nil
     @State private var creatorGridSource: FeedSource? = nil
     @State private var didPrewarm = false
+    @State private var lastTasteTags: [String]?
 
     private var tinted: Bool { store.data.settings.tintedGlass }
 
@@ -461,6 +461,7 @@ struct GoonedMainShell: View {
             .background(
                 HorizontalSwipeBridge(
                     isEnabled: activeTab == .home
+                        && activeChannel != .longErome
                         && !showSettingsModal
                         && !showXLoginSheet
                         && !showRedditLoginSheet
@@ -817,18 +818,14 @@ struct GoonedMainShell: View {
         .onChange(of: activeChannel) { _, _ in syncOrientationLock() }
         .onChange(of: activeTab) { _, _ in syncOrientationLock() }
         .onChange(of: customModel.source) { _, _ in syncOrientationLock() }
-        .onChange(of: store.data.algorithm.boostedTags) { _, _ in
-            forYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.forYou])
-            if store.data.xSession.isConnected {
-                xForYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.xForYou])
-            }
-            ofForYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.ofForYou])
-            r34Model.refreshTailForUpdatedTaste(currentID: slotPostIDs[.rule34])
-            if store.data.pixivSession.isConnected {
-                pixivModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.pixiv])
-            }
-            longEromeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longErome])
-            longAllModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.longAll])
+        .task(id: store.data.algorithm.boostedTags) {
+            let tags = store.data.algorithm.boostedTags
+            guard let previous = lastTasteTags else { lastTasteTags = tags; return }
+            guard tags != previous else { return }
+            lastTasteTags = tags
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            guard activeTab == .home else { return }
+            activeModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[activeChannel])
         }
         .onChange(of: store.data.algorithm.blockedTags) { _, _ in
             forYouModel.purgeSuppressedItems(afterCurrentID: slotPostIDs[.forYou], purgeUpcomingOF: false)
@@ -1092,7 +1089,9 @@ struct GoonedMainShell: View {
             case .erome: mapped = .longErome; model = longEromeModel
             }
             activeChannel = mapped
-            lastLongChannel = mapped
+            if site != .erome {
+                lastLongChannel = mapped
+            }
             if forceReload {
                 slotPostIDs[mapped] = nil
                 Task { await model.refresh(rotateCursor: true) }

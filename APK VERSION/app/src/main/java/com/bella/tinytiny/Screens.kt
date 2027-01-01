@@ -110,7 +110,7 @@ fun GoonedBrowseOverlay(
             isSearching = false
             return@LaunchedEffect
         }
-        delay(180)
+        delay(350)
         isSearching = true
         coroutineScope {
             val ofDef = if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.ONLYFANS) {
@@ -142,12 +142,14 @@ fun GoonedBrowseOverlay(
         UserStore.shared.recordSearchSignal(q)
         val lower = q.lowercase()
         when {
+            lower.startsWith("pixiv:") -> onSelectFeed(FeedSource.PixivSearch(q.drop(6).trim()))
             lower.startsWith("of:") -> onSelectFeed(FeedSource.OFSearch(q.drop(3).trim()))
             lower.startsWith("r34:") -> onSelectFeed(FeedSource.Rule34(q.drop(4).trim()))
             lower.startsWith("#") -> onSelectFeed(FeedSource.Rule34(q.drop(1).trim()))
             lower.startsWith("r/") -> onSelectFeed(FeedSource.Subreddit(q.drop(2).trim()))
             lower.startsWith("u/") -> onSelectFeed(FeedSource.User(q.drop(2).trim()))
             lower.startsWith("@") -> onSelectFeed(FeedSource.XUser(q.drop(1).trim()))
+            searchScope == BrowseScope.PIXIV -> onSelectFeed(FeedSource.PixivSearch(q))
             searchScope == BrowseScope.ONLYFANS -> onSelectFeed(FeedSource.OFSearch(q))
             searchScope == BrowseScope.REDDIT -> onSelectFeed(FeedSource.Subreddit(q))
             searchScope == BrowseScope.RULE34 -> onSelectFeed(FeedSource.Rule34(Rule34API.parseTags(q).joinToString(" ")))
@@ -1552,7 +1554,7 @@ fun CreatorProfileGridView(
     }
 
     LaunchedEffect(items.size, isLoading, canLoadMore) {
-        if (items.size < 12 && canLoadMore && !isLoading) {
+        if (items.isNotEmpty() && items.size < 12 && canLoadMore && !isLoading) {
             model.loadMore()
         }
     }
@@ -2104,8 +2106,14 @@ fun GoonedSettingsModal(
                 SettingSwitch("HD Video Quality", userData.settings.hd) { v -> UserStore.shared.updateSettings { it.copy(hd = v) } }
                 SettingSwitch("Start Videos Muted", userData.settings.muted) { v -> UserStore.shared.updateSettings { it.copy(muted = v) } }
                 SettingSwitch("Auto-Scroll Videos", userData.settings.autoScroll) { v -> UserStore.shared.updateSettings { it.copy(autoScroll = v) } }
+                if (userData.settings.autoScroll) {
+                    Text("Auto-scroll delay: ${userData.settings.autoScrollDelay}s", color = Theme.textSecondary)
+                    Slider(value = userData.settings.autoScrollDelay.toFloat().coerceIn(3f, 30f),
+                        onValueChange = { value -> UserStore.shared.updateSettings { it.copy(autoScrollDelay = value.toInt()) } },
+                        valueRange = 3f..30f, steps = 26)
+                }
                 SettingSwitch("Play Videos to End (Auto-Scroll)", userData.settings.playVideosToEnd) { v -> UserStore.shared.updateSettings { it.copy(playVideosToEnd = v) } }
-                SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v) } }
+                SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v, videoFitScreen = !v) } }
                 SettingSwitch("Tinted Crimson Glass", userData.settings.tintedGlass) { v -> UserStore.shared.updateSettings { it.copy(tintedGlass = v) } }
                 SettingSwitch("Data-Saver 720p Stream", userData.settings.dataSaverStream) { v -> UserStore.shared.updateSettings { it.copy(dataSaverStream = v) } }
                 SettingSwitch("Auto Data-Saver on Cellular", userData.settings.autoDataSaverOnCellular) { v -> UserStore.shared.updateSettings { it.copy(autoDataSaverOnCellular = v) } }
@@ -2240,10 +2248,14 @@ fun GoonedSettingsModal(
                 syncMsg?.let { Text(it, color = Theme.accentBright, fontSize = 12.sp) }
 
                 HorizontalDivider(color = Theme.borderSubtle)
-                SettingSwitch("Require Passcode on Open", requireOnOpen) { v -> AppState.setRequirePasscodeOnOpen(v) }
+                SettingSwitch("Require Passcode on Open", requireOnOpen) { v ->
+                    if (v && !hasPasscode) showPasscodeSetup = true else AppState.setRequirePasscodeOnOpen(v)
+                }
                 if (Biometrics.available(ctx)) {
                     SettingSwitch("Biometric Unlock", userData.settings.faceID) { v ->
-                        if (v) {
+                        if (v && !hasPasscode) {
+                            showPasscodeSetup = true
+                        } else if (v) {
                             Biometrics.authenticate(activity) { ok ->
                                 if (ok) UserStore.shared.updateSettings { it.copy(faceID = true) }
                             }

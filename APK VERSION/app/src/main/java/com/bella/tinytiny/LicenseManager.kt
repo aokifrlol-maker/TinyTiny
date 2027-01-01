@@ -131,7 +131,9 @@ object LicenseManager {
     private val _latestAppVersion = MutableStateFlow<String?>(null)
     val latestAppVersion: StateFlow<String?> = _latestAppVersion.asStateFlow()
     @Volatile private var lastRemoteBackupJson: JsonObject? = null
-    @Volatile private var lastRemoteBackupVersion: String? = null
+    private var lastRemoteBackupVersion: String?
+        get() = if (prefs !== fallbackPrefs) prefs.getString("backupVersion", null) else null
+        set(value) { if (prefs !== fallbackPrefs) prefs.edit().putString("backupVersion", value).apply() }
     @Volatile private var lastSyncError: String? = null
     @Volatile var serverClockOffsetSec: Double = 0.0
     private val syncMutex = Mutex()
@@ -266,10 +268,14 @@ object LicenseManager {
             uiPrefs.getLong(CLOCK_OFFSET_KEY, java.lang.Double.doubleToRawLongBits(0.0))
         ).let { if (it.isFinite()) it else 0.0 }
 
-        val rawStatus = runCatching { prefs.getString(STATUS_KEY, null) }.getOrNull()
-            ?: fallbackPrefs.getString(STATUS_KEY, null)
+        val encryptedStatus = if (prefs !== fallbackPrefs) runCatching { prefs.getString(STATUS_KEY, null) }.getOrNull() else null
+        val rawStatus = encryptedStatus ?: fallbackPrefs.getString(STATUS_KEY, null)
         if (!rawStatus.isNullOrEmpty()) {
-            try { status.value = CryptoBox.json.decodeFromString(rawStatus) } catch (_: Throwable) {}
+            try {
+                status.value = CryptoBox.json.decodeFromString(rawStatus)
+                if (encryptedStatus == null) saveStatus(status.value)
+            } catch (_: Throwable) {}
+            fallbackPrefs.edit().remove(STATUS_KEY).apply()
         }
 
         // L4: Persist deviceId stably across encrypted & fallback prefs, with deterministic ANDROID_ID fallback
@@ -378,6 +384,7 @@ object LicenseManager {
         verifyJob?.cancel()
         verifyJob = null
         stopLiveAutoSync()
+        lastRemoteBackupVersion = null
         val empty = LicenseStatus()
         status.value = empty
         errorMessage.value = null
@@ -415,8 +422,8 @@ object LicenseManager {
     private fun saveStatus(next: LicenseStatus) {
         status.value = next
         val encoded = CryptoBox.json.encodeToString(next)
-        runCatching { prefs.edit().putString(STATUS_KEY, encoded).apply() }
-        fallbackPrefs.edit().putString(STATUS_KEY, encoded).apply()
+        if (prefs !== fallbackPrefs) runCatching { prefs.edit().putString(STATUS_KEY, encoded).apply() }
+        fallbackPrefs.edit().remove(STATUS_KEY).apply()
     }
 
     private fun applyRemoteConfig(json: JSONObject) {
@@ -761,14 +768,14 @@ object LicenseManager {
                 val local = UserStore.shared.data.value
                 val isTrulyEmpty = local.liked.isEmpty() && local.downloaded.isEmpty() &&
                     !local.xSession.isConnected &&
-                    !local.redditSession.isConnected && !local.r34Credentials.isConnected &&
+                    !local.redditSession.isConnected && !local.r34Credentials.isConnected && !local.pixivSession.isConnected &&
                     local.followedUsers.isEmpty() && local.followedXUsers.isEmpty() &&
                     local.followedSubreddits.isEmpty() &&
                     local.followedOFCreators.isEmpty() &&
                     local.removedLikedIDs.isEmpty() && local.removedDownloadedIDs.isEmpty() && local.removedFollows.isEmpty()
                 val remoteHasData = backup.userData.liked.isNotEmpty() || backup.userData.downloaded.isNotEmpty() ||
                     backup.userData.xSession.isConnected ||
-                    backup.userData.redditSession.isConnected || backup.userData.r34Credentials.isConnected ||
+                    backup.userData.redditSession.isConnected || backup.userData.r34Credentials.isConnected || backup.userData.pixivSession.isConnected ||
                     backup.userData.followedUsers.isNotEmpty() || backup.userData.followedXUsers.isNotEmpty() ||
                     backup.userData.followedSubreddits.isNotEmpty() ||
                     backup.userData.followedOFCreators.isNotEmpty()
@@ -870,10 +877,16 @@ object LicenseManager {
                                 !local.redditSession.isConnected && backup.userData.redditSession.isConnected -> backup.userData.redditSession
                                 else -> local.redditSession
                             },
+                            pixivSession = when {
+                                "session:pixiv" in mergedRemovedFollows && !keepLocalFollow("session:pixiv") -> PixivSession()
+                                !local.pixivSession.isConnected -> backup.userData.pixivSession
+                                local.pixivSession.fanboxSessId.isEmpty() -> local.pixivSession.copy(fanboxSessId = backup.userData.pixivSession.fanboxSessId)
+                                else -> local.pixivSession
+                            },
                             r34Credentials = if (!local.r34Credentials.isConnected && backup.userData.r34Credentials.isConnected) backup.userData.r34Credentials else local.r34Credentials,
                             r34AiFilterMode = local.r34AiFilterMode.ifEmpty { backup.userData.r34AiFilterMode },
                             savedRule34Tags = (local.savedRule34Tags + backup.userData.savedRule34Tags).distinct().take(60),
-                            seenIDs = (UserStore.shared.exportSnapshotForBackup().seenIDs + backup.userData.seenIDs).distinct().takeLast(12_000)
+                            seenIDs = (UserStore.shared.exportSnapshotForBackup().seenIDs + backup.userData.seenIDs).distinct().takeLast(24_000)
                         )
                     )
                 }
@@ -915,6 +928,12 @@ object LicenseManager {
                     }
                 }
             }
+            val pixiv = UserStore.shared.data.value.pixivSession
+            for ((domain, name, value) in listOf(Triple("pixiv.net", "PHPSESSID", pixiv.phpSessId), Triple("fanbox.cc", "FANBOXSESSID", pixiv.fanboxSessId))) {
+                if (value.isNotBlank() && value.none { it == ';' || it == '\r' || it == '\n' }) {
+                    cm.setCookie("https://www.$domain", "$name=$value; Domain=.$domain; Path=/; Secure; HttpOnly")
+                }
+            }
             cm.flush()
         } catch (_: Throwable) {}
     }
@@ -927,7 +946,7 @@ object LicenseManager {
         }
         val d = UserStore.shared.data.value
         val hasData = d.liked.isNotEmpty() || d.downloaded.isNotEmpty() || d.xSession.isConnected ||
-            d.redditSession.isConnected || d.r34Credentials.isConnected ||
+            d.redditSession.isConnected || d.r34Credentials.isConnected || d.pixivSession.isConnected ||
             d.followedUsers.isNotEmpty() || d.followedXUsers.isNotEmpty() ||
             d.followedSubreddits.isNotEmpty() || d.followedOFCreators.isNotEmpty() ||
             d.removedLikedIDs.isNotEmpty() || d.removedDownloadedIDs.isNotEmpty() || d.removedFollows.isNotEmpty()

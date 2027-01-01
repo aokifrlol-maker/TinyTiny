@@ -166,15 +166,19 @@ final class UserStore: ObservableObject {
                 data.removedFollows.removeValue(forKey: "session:pixiv")
                 localAddedTimestamps["session:pixiv"] = now
             }
+            if oldValue.settings.privacyMediaProxy != data.settings.privacyMediaProxy || oldValue.settings.dataSaverStream != data.settings.dataSaverStream || oldValue.settings.autoDataSaverOnCellular != data.settings.autoDataSaverOnCellular {
             MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
                 dataSaverStream: data.settings.dataSaverStream,
                 autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
             )
+            }
+            if oldValue.pixivSession != data.pixivSession {
             PixivSessionCache.update(
                 phpSessId: data.pixivSession.phpSessId,
                 fanboxSessId: data.pixivSession.fanboxSessId
             )
+            }
             let passive = nextSaveIsPassive
             nextSaveIsPassive = false
             scheduleSave(passive: passive)
@@ -304,14 +308,16 @@ final class UserStore: ObservableObject {
         }
     }
 
+    var recentSeenIDs: [String] { Array(_seenIDs.suffix(240)) }
+
     func markSeenBulk(_ ids: [String]) {
         var addedAny = false
         for id in ids where !id.isEmpty && seenSet.insert(id).inserted {
             _seenIDs.append(id)
             addedAny = true
         }
-        if _seenIDs.count > 12_000 {
-            let overflow = _seenIDs.count - 10_000
+        if _seenIDs.count > 24_000 {
+            let overflow = _seenIDs.count - 22_000
             for old in _seenIDs.prefix(overflow) { seenSet.remove(old) }
             _seenIDs.removeFirst(overflow)
         }
@@ -455,8 +461,8 @@ final class UserStore: ObservableObject {
     func markSeen(_ id: String) {
         guard !id.isEmpty, seenSet.insert(id).inserted else { return }
         _seenIDs.append(id)
-        if _seenIDs.count > 12_000 {
-            let overflow = _seenIDs.count - 10_000
+        if _seenIDs.count > 24_000 {
+            let overflow = _seenIDs.count - 22_000
             let removed = _seenIDs.prefix(overflow)
             for r in removed { seenSet.remove(r) }
             _seenIDs.removeFirst(overflow)
@@ -1273,17 +1279,62 @@ final class UserStore: ObservableObject {
             jitter = 1.0
         }
 
+        let scores = posts.reduce(into: [String: Double]()) { $0[$1.id] = scorePost($1) }
+        return Self.rankScored(posts, scores: scores, algorithm: data.algorithm, categories: categories, effectiveExplore: effectiveExplore, jitter: jitter)
+    }
+
+    func rankForFeed(_ posts: [Gif], triggerVisualPrecompute: Bool = true) async -> [Gif] {
+        let categories = self.categories
+        await Task.detached(priority: .userInitiated) {
+            for post in posts { _ = SmartTasteEngine.extractExtendedTags(from: post, categories: categories) }
+        }.value
+        guard !Task.isCancelled else { return [] }
+        SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(posts, categories: categories)
+        if triggerVisualPrecompute {
+            SmartTasteEngine.shared.precomputeVisualSimilarity(for: posts)
+        }
+        guard data.settings.algorithmEnabled, posts.count > 3 else {
+            return await Task.detached { Self.diversify(posts.shuffled(), categories: categories) }.value
+        }
+
+        let mode = SmartTasteEngine.shared.sessionMode
+        let baseExplore = SmartTasteEngine.shared.state.explorationRatio
+        let effectiveExplore: Double
+        let jitter: Double
+        switch mode {
+        case .balanced:
+            effectiveExplore = min(max(baseExplore, 0.0), 0.5)
+            jitter = 0.65
+        case .deepDive:
+            effectiveExplore = 0.05
+            jitter = 0.25
+        case .explore:
+            effectiveExplore = max(0.38, baseExplore)
+            jitter = 1.4
+        case .incognito:
+            effectiveExplore = 0.22
+            jitter = 1.0
+        }
+
+        let scores = posts.reduce(into: [String: Double]()) { $0[$1.id] = scorePost($1) }
+        let algorithm = data.algorithm
+        return await Task.detached(priority: .userInitiated) {
+            Self.rankScored(posts, scores: scores, algorithm: algorithm, categories: categories, effectiveExplore: effectiveExplore, jitter: jitter)
+        }.value
+    }
+
+    private nonisolated static func rankScored(_ posts: [Gif], scores: [String: Double], algorithm: AlgorithmProfile, categories: [GoonedCategory], effectiveExplore: Double, jitter: Double) -> [Gif] {
         // Top 3 familiar tags so we can identify genuinely novel high-quality exploration candidates
         let familiarTags = Set(
-            data.algorithm.boostedTags.prefix(3).map { $0.lowercased() }
-            + data.algorithm.tagWeights.filter { $0.value >= 3.0 }.sorted { $0.value > $1.value }.prefix(3).map(\.key)
+            algorithm.boostedTags.prefix(3).map { $0.lowercased() }
+            + algorithm.tagWeights.filter { $0.value >= 3.0 }.sorted { $0.value > $1.value }.prefix(3).map(\.key)
         )
 
         var exploitCandidates: [(post: Gif, score: Double)] = []
         var exploreCandidates: [(post: Gif, score: Double)] = []
 
         for post in posts {
-            let rawScore = scorePost(post)
+            let rawScore = scores[post.id] ?? 0
             let jittered = rawScore + Double.random(in: -jitter...jitter)
             let tags = Set(SmartTasteEngine.extractExtendedTags(from: post, categories: categories))
             let isNovel = familiarTags.isEmpty || tags.isDisjoint(with: familiarTags)
@@ -1299,8 +1350,8 @@ final class UserStore: ObservableObject {
         exploitCandidates.sort { $0.score > $1.score }
         exploreCandidates.sort { $0.score > $1.score }
 
-        var topPool = exploitCandidates.map(\.post)
-        var explorePool = exploreCandidates.map(\.post)
+        var topPool = ArraySlice(exploitCandidates.map(\.post))
+        var explorePool = ArraySlice(exploreCandidates.map(\.post))
 
         // Interleave at effectiveExplore ratio (e.g. 0.18 -> ~1 explore slot every 5-6 posts)
         let exploreStride = effectiveExplore <= 0.01 ? Int.max : max(2, Int(round(1.0 / effectiveExplore)))
@@ -1318,7 +1369,7 @@ final class UserStore: ObservableObject {
             counter += 1
         }
 
-        return applyDiversityReranker(blended)
+        return Self.diversify(blended, categories: categories)
     }
 
     /// A2: Sliding-window diversity re-ranker:
@@ -1326,6 +1377,10 @@ final class UserStore: ObservableObject {
     /// - Max 2 posts per subreddit/niche in any 5-post window
     /// - Avoid back-to-back identical primary tag
     func applyDiversityReranker(_ posts: [Gif]) -> [Gif] {
+        Self.diversify(posts, categories: categories)
+    }
+
+    private nonisolated static func diversify(_ posts: [Gif], categories: [GoonedCategory]) -> [Gif] {
         guard posts.count > 2 else { return posts }
         var remaining = posts
         var result: [Gif] = []
