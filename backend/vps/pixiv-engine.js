@@ -635,39 +635,33 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
 
   const fetchDiscoverPosts = async () => {
     const page = Math.max(1, Number(body?.page || 1));
-    const cacheKey = `fb:nsfw:disc:v2:p${page}`;
+    const cacheKey = `fb:nsfw:disc:v3:p${page}`;
     const cached = await redis.get(cacheKey).catch(() => null);
     if (cached) return JSON.parse(cached);
 
     // Pixiv's api.fanbox.cc/creator.listRecommended returns 0% adult creators (all SFW).
-    // Fetch real unpaywalled R-18 NSFW FANBOX posts with full high-res images & videos.
+    // Fetch real unpaywalled R-18 NSFW FANBOX posts with fast img.kemono.cr CDN (200ms HTTP 200).
     const offset = (page - 1) * 50;
     const kHeaders = {
       "User-Agent": PIXIV_UA,
       Accept: "text/css, application/json, */*",
       Referer: "https://kemono.cr/",
     };
-    const isMediaPath = (p) => /\.(jpe?g|png|webp|gif|mp4|mov|webm)$/i.test(String(p || ""));
-    const isVideoPath = (p) => /\.(mp4|mov|webm)$/i.test(String(p || ""));
+    const isImagePath = (p) => /\.(jpe?g|png|webp|gif)$/i.test(String(p || ""));
     const normalizeKemonoFanbox = (p) => {
       if (!p || !p.id || p.service !== "fanbox") return null;
-      const files = [];
-      if (p.file?.path && isMediaPath(p.file.path)) files.push(p.file.path);
+      const imagePaths = [];
+      if (p.file?.path && isImagePath(p.file.path)) imagePaths.push(p.file.path);
       if (Array.isArray(p.attachments)) {
         for (const a of p.attachments) {
-          if (a?.path && isMediaPath(a.path) && !files.includes(a.path)) files.push(a.path);
+          if (a?.path && isImagePath(a.path) && !imagePaths.includes(a.path)) imagePaths.push(a.path);
         }
       }
-      if (!files.length) return null;
-      const videoPath = files.find(isVideoPath) || null;
-      const imagePaths = files.filter((fp) => !isVideoPath(fp));
-      const toFull = (fp) => proxyImg(`https://n1.kemono.cr/data${fp}`);
-      const toThumb = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
-      const primaryMedia = videoPath ? toFull(videoPath) : toFull(imagePaths[0]);
-      const poster = imagePaths[0] ? toThumb(imagePaths[0]) : primaryMedia;
+      if (!imagePaths.length) return null;
+      const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
+      const primaryMedia = toFastImg(imagePaths[0]);
       const cid = String(p.user || "fanbox_creator");
       const rawTitle = String(p.title || "").trim();
-      if (!rawTitle && !files.length) return null;
       return {
         id: `fanbox_${p.id}`,
         postId: String(p.id),
@@ -675,11 +669,11 @@ export async function handleFanboxFeed(body, redis, warpFetch) {
         author: `creator_${cid}`,
         creatorId: cid,
         upvotes: 0,
-        mediaType: videoPath ? "video" : "image",
+        mediaType: "image",
         mediaUrl: primaryMedia,
-        posterUrl: poster,
-        thumbnailUrl: poster,
-        albumUrls: imagePaths.slice(0, 18).map(toFull),
+        posterUrl: primaryMedia,
+        thumbnailUrl: primaryMedia,
+        albumUrls: imagePaths.slice(0, 18).map(toFastImg),
         sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
         permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
         createdUtc: p.published || null,

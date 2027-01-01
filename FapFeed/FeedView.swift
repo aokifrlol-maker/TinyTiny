@@ -2833,8 +2833,18 @@ struct GoonedReelCell: View {
                 player.scrubPreviewImage = nil
                 withAnimation(.easeOut(duration: 0.15)) { isScrubbing = false }
             } : nil,
-            onSwipeLeft: nil,
-            onSwipeRight: nil
+            onSwipeLeft: albumItems.count > 1 ? {
+                if albumIndex + 1 < albumItems.count {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeOut(duration: 0.2)) { albumIndex += 1 }
+                }
+            } : nil,
+            onSwipeRight: albumItems.count > 1 ? {
+                if albumIndex > 0 {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.easeOut(duration: 0.2)) { albumIndex -= 1 }
+                }
+            } : nil
         )
         .frame(width: size.width, height: size.height)
     }
@@ -2949,7 +2959,7 @@ struct GoonedReelCell: View {
                                     url: item.url,
                                     fill: fill,
                                     showSpinnerOnLoad: true,
-                                    allowTallScroll: true,
+                                    allowTallScroll: false,
                                     maxPixelSize: 2048
                                 )
                             }

@@ -1263,12 +1263,22 @@ enum PixivAPI {
 
     private static func fanboxDetails(_ items: [[String: Any]], headers: [String: String]) async -> [[String: Any]] {
         var result = items
-        for (index, item) in items.enumerated() where item["body"] as? [String: Any] == nil {
-            let id = stringValue(item["id"])
-            guard !id.isEmpty, item["isRestricted"] as? Bool != true,
-                  let json = await fetchJSON(urlString: "https://api.fanbox.cc/post.info?postId=\(id)", headers: headers),
-                  let detail = json["body"] as? [String: Any] else { continue }
-            result[index] = detail
+        let indicesToFetch = items.enumerated()
+            .filter { $0.element["body"] as? [String: Any] == nil && $0.element["isRestricted"] as? Bool != true }
+            .prefix(8)
+            .map { ($0.offset, stringValue($0.element["id"])) }
+            .filter { !$0.1.isEmpty }
+        guard !indicesToFetch.isEmpty else { return result }
+        await withTaskGroup(of: (Int, [String: Any]?).self) { group in
+            for (idx, id) in indicesToFetch {
+                group.addTask {
+                    let json = await fetchJSON(urlString: "https://api.fanbox.cc/post.info?postId=\(id)", headers: headers)
+                    return (idx, json?["body"] as? [String: Any])
+                }
+            }
+            for await (idx, detail) in group {
+                if let detail { result[idx] = detail }
+            }
         }
         return result
     }

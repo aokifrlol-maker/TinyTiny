@@ -84,25 +84,19 @@ class MainActivity : FragmentActivity() {
                 .collect { syncFlagSecure() }
         }
         handleIntent(intent)
-        lifecycleScope.launch {
-            kotlinx.coroutines.withContext(Dispatchers.IO) {
-                UserStore.shared.data.value
-                SmartTasteEngine.shared.state.value
-            }
-            setContent {
-                androidx.compose.material3.MaterialTheme(
-                    colorScheme = androidx.compose.material3.darkColorScheme(
-                        primary = Theme.accent,
-                        onPrimary = Color.White,
-                        secondary = Theme.accentBright,
-                        background = Theme.bg,
-                        surface = Theme.surface,
-                        onBackground = Color.White,
-                        onSurface = Color.White
-                    )
-                ) {
-                    RootView()
-                }
+        setContent {
+            androidx.compose.material3.MaterialTheme(
+                colorScheme = androidx.compose.material3.darkColorScheme(
+                    primary = Theme.accent,
+                    onPrimary = Color.White,
+                    secondary = Theme.accentBright,
+                    background = Theme.bg,
+                    surface = Theme.surface,
+                    onBackground = Color.White,
+                    onSurface = Color.White
+                )
+            ) {
+                RootView()
             }
         }
     }
