@@ -13,7 +13,7 @@ import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
 import { SocksProxyAgent } from "socks-proxy-agent";
-import { warmUpAI, getAIStatus, rankBatchWithAI, scoreNsfwImage } from "./ai-engine.js";
+import { warmUpAI, getAIStatus, rankBatchWithAI, scoreNsfwImage, waitForClipReady } from "./ai-engine.js";
 import {
   resolveMediaUrl,
   faststartMedia,
@@ -2226,5 +2226,5 @@ await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
 app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);
   warmUpAI();
-  startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl);
+  startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady);
 });

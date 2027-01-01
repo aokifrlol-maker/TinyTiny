@@ -170,6 +170,8 @@ fun GoonedBrowseOverlay(
         }
     }
 
+    val parsedR34Tags = remember(query) { Rule34API.parseTags(query) }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -179,616 +181,47 @@ fun GoonedBrowseOverlay(
             .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Search Bar Header (matches iOS)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    placeholder = { Text("Search creators, tags, r/subs, @handles...", fontSize = 13.5.sp, color = Theme.textMuted) },
-                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Theme.textSecondary) },
-                    trailingIcon = {
-                        if (query.isNotEmpty()) {
-                            IconButton(onClick = { query = "" }) {
-                                Icon(Icons.Default.Cancel, contentDescription = "Clear", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(999.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { submitSearch() }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = Theme.accentBright,
-                        unfocusedBorderColor = Theme.borderSubtle,
-                        focusedContainerColor = Color.White.copy(0.06f),
-                        unfocusedContainerColor = Color.White.copy(0.06f)
-                    ),
+            BrowseSearchHeader(
+                query = query,
+                onQueryChange = { query = it },
+                searchScope = searchScope,
+                onScopeChange = { searchScope = it },
+                parsedR34Tags = parsedR34Tags,
+                tinted = tinted,
+                onSubmitSearch = { submitSearch() },
+                onClose = onClose
+            )
+
+            if (query.trim().isNotEmpty()) {
+                BrowseSearchResultsBody(
+                    query = query.trim(),
+                    searchScope = searchScope,
+                    isSearching = isSearching,
+                    parsedR34Tags = parsedR34Tags,
+                    creatorResults = creatorResults,
+                    eromePreview = eromePreview,
+                    r34Suggestions = r34Suggestions,
+                    categories = categories,
+                    subredditResults = subredditResults,
+                    userResults = userResults,
+                    userData = userData,
+                    tinted = tinted,
+                    onSelectFeed = onSelectFeed,
+                    onOpenPost = onOpenPost,
+                    onAppendRule34Tag = { appendRule34Tag(it) },
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(Modifier.width(8.dp))
-                IconButton(onClick = onClose, modifier = Modifier.size(42.dp).liquidGlassCircle(tinted)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
-                }
-            }
-
-            // BrowseScope Pill Bar (exact iOS parity: All, OnlyFans, Reddit, Rule34, 𝕏, IG, Erome, Long Videos)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 14.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                BrowseScope.entries.forEach { sc ->
-                    val active = searchScope == sc
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted = true, active = active)
-                            .clickable { searchScope = sc }
-                            .padding(horizontal = 14.dp, vertical = 7.dp)
-                    ) {
-                        Text(
-                            sc.label,
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
-                }
-            }
-
-            // Live Rule34 multi-tag preview pills
-            val parsedR34Tags = remember(query) { Rule34API.parseTags(query) }
-            if (query.isNotBlank() && (searchScope == BrowseScope.RULE34 || parsedR34Tags.size > 1)) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        parsedR34Tags.forEach { t ->
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF478042).copy(0.55f))
-                                    .border(0.8.dp, Color(0xFF9EE493).copy(0.5f), CircleShape)
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("#$t", color = Color(0xFFB0EBA6), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                    Text("Space = new tag · _ = combine", color = Theme.textMuted, fontSize = 11.sp)
-                }
-            }
-
-            LazyColumn(
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.weight(1f)
-            ) {
-                if (query.trim().isNotEmpty()) {
-                    val q = query.trim()
-                    val subClean = q.replace(Regex("[^A-Za-z0-9_]"), "")
-                    val handleClean = q.replace("@", "").replace(" ", "")
-
-                    if (isSearching) {
-                        item {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                modifier = Modifier.padding(vertical = 2.dp)
-                            ) {
-                                CircularProgressIndicator(color = Theme.accentBright, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Text("Searching...", color = Theme.textSecondary, fontSize = 12.sp)
-                            }
-                        }
-                    }
-
-                    // 1. Hero "Search Across All Sources" card (matches iOS screenshot)
-                    if (searchScope == BrowseScope.ALL && q.length >= 2) {
-                        item {
-                            SearchHeroCard(
-                                title = "Search \"$q\" Across All Sources",
-                                subtitle = "𝕏, OnlyFans, Rule34, Reddit & Long Videos combined",
-                                tinted = tinted,
-                                leading = {
-                                    Box(
-                                        modifier = Modifier.size(38.dp).clip(CircleShape).background(Theme.accent),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
-                                    }
-                                },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.MultiSearch(q))
-                                }
-                            )
-                        }
-                    }
-
-                    // 2. ONLYFANS CREATORS section with avatar, @handle · N videos, #tags & inline Follow button!
-                    if (creatorResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.ONLYFANS)) {
-                        item {
-                            Text("ONLYFANS CREATORS", color = Color(0xFF00B8F5), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
-                        }
-                        items(creatorResults.take(6), key = { "of_${it.id}" }) { c ->
-                            val isFollowed = UserStore.shared.isFollowingOFCreator(c.id, c.cleanHandle)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(18.dp, tinted)
-                                    .clickable { onSelectFeed(FeedSource.OFCreator(c.id, c.cleanHandle, c.displayName)) }
-                                    .padding(12.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .background(Brush.linearGradient(listOf(Color(0xFF00B8F5), Color(0xFF0085D6)))),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("OF", color = Color.White, fontWeight = FontWeight.Black, fontSize = 13.sp)
-                                    AsyncImage(
-                                        model = c.avatarURL,
-                                        contentDescription = c.label,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize().clip(CircleShape)
-                                    )
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(c.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    val vidText = c.videoCount?.takeIf { it > 0 }?.let { " · $it videos" } ?: ""
-                                    Text("@${c.cleanHandle}$vidText", color = Theme.textSecondary, fontSize = 12.sp, maxLines = 1)
-                                    val cTags = (c.creatorTags ?: emptyList()).take(3)
-                                    if (cTags.isNotEmpty()) {
-                                        Text(
-                                            cTags.joinToString(" ") { "#$it" },
-                                            color = Color(0xFF38BDF8),
-                                            fontSize = 11.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .liquidGlassCapsule(tinted = tinted, active = isFollowed)
-                                        .clickable { UserStore.shared.toggleFollowOFCreator(c.id, c.cleanHandle, c.displayName, c.avatarURL) }
-                                        .padding(horizontal = 14.dp, vertical = 7.dp)
-                                ) {
-                                    Text(if (isFollowed) "Following" else "Follow", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-
-                    // 3. Direct Source Action Cards (Rule34, r/sub, Search on X, Search on Erome)
-                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.RULE34) {
-                        item {
-                            SearchHeroCard(
-                                title = "Rule34: #${parsedR34Tags.joinToString(" #")}",
-                                subtitle = "Videos, GIFs & artwork",
-                                tinted = tinted,
-                                leading = { BrandLogoRule34(34.dp) },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.Rule34(parsedR34Tags.joinToString(" ")))
-                                }
-                            )
-                        }
-                    }
-                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.PIXIV) {
-                        item {
-                            SearchHeroCard(
-                                title = "Search \"$q\" on Pixiv",
-                                subtitle = "Illustrations, Ugoira & EN→JP tags",
-                                tinted = tinted,
-                                leading = { BrandLogoPixiv(34.dp, connected = userData.pixivSession.isConnected) },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.PixivSearch(q))
-                                }
-                            )
-                        }
-                    }
-                    if ((searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT) && subClean.isNotEmpty()) {
-                        item {
-                            SearchHeroCard(
-                                title = "r/$subClean",
-                                subtitle = "Open subreddit feed",
-                                tinted = tinted,
-                                leading = {
-                                    Box(
-                                        modifier = Modifier.size(34.dp).clip(CircleShape).background(Theme.accent),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Default.NorthEast, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                    }
-                                },
-                                onClick = { onSelectFeed(FeedSource.Subreddit(subClean)) }
-                            )
-                        }
-                    }
-                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.X) {
-                        item {
-                            SearchHeroCard(
-                                title = "Search \"$q\" on 𝕏",
-                                subtitle = "18+ video posts",
-                                tinted = tinted,
-                                leading = { BrandLogoX(34.dp, connected = userData.xSession.isConnected) },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.XSearch(q))
-                                }
-                            )
-                        }
-                    }
-                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.EROME) {
-                        item {
-                            SearchHeroCard(
-                                title = "Search \"$q\" on Erome",
-                                subtitle = "Open full Erome video/album scroller for \"$q\"",
-                                tinted = tinted,
-                                leading = { BrandLogoErome(34.dp) },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.LongSearch(LongVideoSite.EROME, q))
-                                }
-                            )
-                        }
-                    }
-
-                    // 4. EROME ALBUMS 2-column thumbnail grid (matches iOS screenshot!)
-                    if (eromePreview.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.EROME)) {
-                        item {
-                            Text("EROME ALBUMS", color = Color(0xFFF03D8F), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
-                        }
-                        items(eromePreview.take(6).chunked(2)) { pair ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                                pair.forEach { album ->
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .liquidGlassCard(16.dp, tinted)
-                                            .clickable { onOpenPost(album) }
-                                            .padding(8.dp)
-                                    ) {
-                                        AsyncImage(
-                                            model = album.thumbURL,
-                                            contentDescription = album.title,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.size(width = 44.dp, height = 58.dp).clip(RoundedCornerShape(10.dp))
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            album.title ?: "Erome Album",
-                                            color = Color.White,
-                                            fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                }
-                                if (pair.size == 1) Spacer(Modifier.weight(1f))
-                            }
-                        }
-                    }
-
-                    // 5. Search in Long Videos card
-                    if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.LONG_VIDEOS) {
-                        item {
-                            SearchHeroCard(
-                                title = "Search \"$q\" in Long Videos",
-                                subtitle = "Erome, Eporner, Pornhub, xHamster & SpankBang",
-                                tinted = tinted,
-                                leading = { BrandLogoLongVideos(34.dp) },
-                                onClick = {
-                                    UserStore.shared.recordSearchSignal(q)
-                                    onSelectFeed(FeedSource.LongSearch(LongVideoSite.ALL, q))
-                                }
-                            )
-                        }
-                    }
-
-                    // 6. X @handle card
-                    if (handleClean.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.X)) {
-                        item {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(16.dp, tinted)
-                                    .clickable { onSelectFeed(FeedSource.XUser(handleClean)) }
-                                    .padding(12.dp)
-                            ) {
-                                BrandLogoX(28.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text("@$handleClean", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-
-                    // 7. RULE34 TAG SUGGESTIONS with green "+" multi-tag composer button (matches iOS screenshot!)
-                    if (r34Suggestions.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.RULE34)) {
-                        item {
-                            Text("RULE34 TAG SUGGESTIONS", color = Color(0xFF9EE493), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
-                        }
-                        items(r34Suggestions.take(8), key = { "r34_${it.value}" }) { sug ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(16.dp, tinted)
-                                    .clickable { onSelectFeed(FeedSource.Rule34(sug.value)) }
-                                    .padding(horizontal = 14.dp, vertical = 11.dp)
-                            ) {
-                                Text(
-                                    text = "#${sug.label.ifEmpty { sug.value }}",
-                                    color = Color.White,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(28.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFF9EE493))
-                                        .clickable { appendRule34Tag(sug.value) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(Icons.Default.Add, contentDescription = "Add Tag", tint = Color(0xFF0F380F), modifier = Modifier.size(18.dp))
-                                }
-                            }
-                        }
-                    }
-
-                    // 8. Matching CATEGORIES
-                    val matchingCats = categories.filter { it.displayName.contains(q, ignoreCase = true) }
-                    if (matchingCats.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
-                        item { Text("CATEGORIES", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                        items(matchingCats.take(6), key = { "cat_${it.name}" }) { cat ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(16.dp, tinted)
-                                    .clickable {
-                                        if (cat.name.equals("Rule34", ignoreCase = true)) onSelectFeed(FeedSource.Rule34(""))
-                                        else onSelectFeed(FeedSource.Category(cat.name))
-                                    }
-                                    .padding(14.dp)
-                            ) {
-                                Text(cat.displayName, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                Text(Gif.shortCount(cat.subscribers), color = Theme.textSecondary, fontSize = 12.sp)
-                            }
-                        }
-                    }
-
-                    // 9. SUBREDDITS (with iconUrl + subscriber count!)
-                    if (subredditResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
-                        item { Text("SUBREDDITS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                        items(subredditResults.take(8), key = { "sub_${it.id}" }) { sub ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(16.dp, tinted)
-                                    .clickable { onSelectFeed(FeedSource.Subreddit(sub.name)) }
-                                    .padding(12.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(34.dp).clip(CircleShape).background(Color(0xFFF078A0)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("r/", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 12.sp)
-                                    if (!sub.iconUrl.isNullOrEmpty()) {
-                                        AsyncImage(model = sub.iconUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().clip(CircleShape))
-                                    }
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Text("r/${sub.name}", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                                sub.subscribers?.takeIf { it > 0 }?.let {
-                                    Text(Gif.shortCount(it), color = Theme.textSecondary, fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-
-                    // 10. REDDIT USERS
-                    if (userResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
-                        item { Text("REDDIT USERS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                        items(userResults.take(6), key = { "usr_${it.id}" }) { u ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .liquidGlassCard(16.dp, tinted)
-                                    .clickable { onSelectFeed(FeedSource.User(u.name)) }
-                                    .padding(12.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier.size(34.dp).clip(CircleShape).background(Theme.surfaceElevated),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text("u/", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                }
-                                Spacer(Modifier.width(10.dp))
-                                Text("u/${u.name}", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
-                } else {
-                    // Default Browse View (hidden while searching)
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            QuickPlatformPill("𝕏", { BrandLogoX(18.dp, connected = userData.xSession.isConnected) }, tinted) {
-                                if (userData.xSession.isConnected) onSelectFeed(FeedSource.XForYou) else onConnectX()
-                            }
-                            QuickPlatformPill("Rule34", { BrandLogoRule34(18.dp) }, tinted) { onSelectFeed(FeedSource.Rule34("")) }
-                            QuickPlatformPill("OnlyFans", { BrandLogoOnlyFans(18.dp) }, tinted) { onSelectFeed(FeedSource.OFForYou) }
-                            QuickPlatformPill("Long", { BrandLogoLongVideos(18.dp) }, tinted) { onSelectFeed(FeedSource.LongVideos(LongVideoSite.ALL)) }
-                            QuickPlatformPill("Erome", { BrandLogoErome(18.dp) }, tinted) { onSelectFeed(FeedSource.LongVideos(LongVideoSite.EROME)) }
-                            QuickPlatformPill("Share Drop", { Icon(Icons.Default.Lock, null, tint = Theme.accentBright, modifier = Modifier.size(16.dp)) }, tinted) {
-                                showReceiveDrop = true
-                            }
-                        }
-                    }
-
-                    // Continue Watching Card — handles ALL 20+ recent.kind values (fallback: For You)
-                    val recent = userData.recentFeeds.firstOrNull()
-                    item {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .liquidGlassCard(20.dp, tinted)
-                                .clickable {
-                                    val target: FeedSource = when (recent?.kind) {
-                                        "foryou" -> FeedSource.ForYou
-                                        "following" -> FeedSource.Following
-                                        "category" -> FeedSource.Category(recent.name)
-                                        "subreddit" -> FeedSource.Subreddit(recent.name)
-                                        "user" -> FeedSource.User(recent.name)
-                                        "xforyou" -> FeedSource.XForYou
-                                        "xfollowing" -> FeedSource.XFollowing
-                                        "xbookmarks" -> FeedSource.XBookmarks
-                                        "xlikes" -> FeedSource.XLikes
-                                        "ximages" -> FeedSource.XImages
-                                        "xsearch" -> FeedSource.XSearch(recent.name)
-                                        "xuser" -> FeedSource.XUser(recent.name)
-                                        "rule34" -> FeedSource.Rule34(if (recent.name == "all") "" else recent.name)
-                                        "offoryou" -> FeedSource.OFForYou
-                                        "oftrending" -> FeedSource.OFTrending
-                                        "oflatest" -> FeedSource.OFLatest
-                                        "ofdms" -> FeedSource.OFDMs
-                                        "ofcreator" -> {
-                                            val parts = recent.name.split("|")
-                                            FeedSource.OFCreator(parts.first(), parts.getOrElse(1) { parts.first() }, null)
-                                        }
-                                        "ofsearch" -> FeedSource.OFSearch(recent.name)
-                                        "longvideos", "long" -> {
-                                            val site = LongVideoSite.entries.firstOrNull { it.rawValue == recent.name } ?: LongVideoSite.ALL
-                                            FeedSource.LongVideos(site)
-                                        }
-                                        "multisearch" -> FeedSource.MultiSearch(recent.name)
-                                        "reddithome" -> FeedSource.RedditHome
-                                        "redditpopular" -> FeedSource.RedditPopular
-                                        "redditsaved" -> FeedSource.RedditSaved
-                                        "redditupvoted" -> FeedSource.RedditUpvoted
-                                        "longsearch" -> {
-                                            val parts = recent.name.split("|", limit = 2)
-                                            val site = LongVideoSite.entries.firstOrNull { it.rawValue == parts.first() } ?: LongVideoSite.ALL
-                                            FeedSource.LongSearch(site, parts.getOrElse(1) { recent.name })
-                                        }
-                                        else -> FeedSource.ForYou
-                                    }
-                                    onSelectFeed(target)
-                                }
-                                .padding(14.dp)
-                        ) {
-                            Icon(Icons.Default.PlayCircle, contentDescription = null, tint = Theme.accentBright, modifier = Modifier.size(34.dp))
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("CONTINUE WATCHING", color = Theme.accentBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
-                                Text(recent?.displayTitle ?: "Continue: For You", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                                if (recent != null) {
-                                    Text("${recent.swipedCount} videos watched", color = Theme.textSecondary, fontSize = 11.5.sp)
-                                }
-                            }
-                            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Theme.textSecondary)
-                        }
-                    }
-
-                    // Trending OnlyFans Creators with "OF" gradient fallback avatar
-                    if (topCreators.isNotEmpty()) {
-                        item { Text("TRENDING CREATORS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                        item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                topCreators.forEach { c ->
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier.width(74.dp).clickable { onSelectFeed(FeedSource.OFCreator(c.id, c.cleanHandle, c.displayName)) }
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(62.dp)
-                                                .clip(CircleShape)
-                                                .background(Brush.linearGradient(listOf(Color(0xFF00B8F5), Color(0xFF0085D6))))
-                                                .border(1.5.dp, Theme.accentBright, CircleShape),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text("OF", color = Color.White, fontWeight = FontWeight.Black, fontSize = 16.sp)
-                                            AsyncImage(
-                                                model = c.avatarURL,
-                                                contentDescription = c.label,
-                                                contentScale = ContentScale.Crop,
-                                                modifier = Modifier.fillMaxSize().clip(CircleShape)
-                                            )
-                                        }
-                                        Spacer(Modifier.height(4.dp))
-                                        Text(c.label, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Featured Categories
-                    item { Text("FEATURED", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                    item {
-                        val featured = categories.filter { it.name in GoonedCategory.featuredNames }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            featured.forEach { cat ->
-                                Box(
-                                    modifier = Modifier
-                                        .liquidGlassCapsule(tinted = true)
-                                        .clickable { onSelectFeed(FeedSource.Category(cat.name)) }
-                                        .padding(horizontal = 14.dp, vertical = 9.dp)
-                                ) {
-                                    Text(cat.displayName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                }
-                            }
-                        }
-                    }
-
-                    // All Categories (A–Z) pill grid excluding featured, routing "Rule34" -> FeedSource.Rule34("")
-                    item { Text("ALL CATEGORIES (A–Z)", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-                    item {
-                        val rest = categories.filterNot { it.name in GoonedCategory.featuredNames }.sortedBy { it.displayName }
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rest.forEach { cat ->
-                                Box(
-                                    modifier = Modifier
-                                        .liquidGlassCapsule(tinted = tinted)
-                                        .clickable {
-                                            if (cat.name.equals("Rule34", ignoreCase = true)) onSelectFeed(FeedSource.Rule34(""))
-                                            else onSelectFeed(FeedSource.Category(cat.name))
-                                        }
-                                        .padding(horizontal = 13.dp, vertical = 8.dp)
-                                ) {
-                                    Text(cat.displayName, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
-                    }
-                }
+            } else {
+                BrowseDiscoveryBody(
+                    userData = userData,
+                    topCreators = topCreators,
+                    categories = categories,
+                    tinted = tinted,
+                    onSelectFeed = onSelectFeed,
+                    onConnectX = onConnectX,
+                    onShowReceiveDrop = { showReceiveDrop = true },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
@@ -798,6 +231,667 @@ fun GoonedBrowseOverlay(
             onDismiss = { showReceiveDrop = false },
             onOpenPost = { post -> showReceiveDrop = false; onOpenPost(post) }
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BrowseSearchHeader(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    searchScope: BrowseScope,
+    onScopeChange: (BrowseScope) -> Unit,
+    parsedR34Tags: List<String>,
+    tinted: Boolean,
+    onSubmitSearch: () -> Unit,
+    onClose: () -> Unit
+) {
+    // Search Bar Header (matches iOS)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            placeholder = { Text("Search creators, tags, r/subs, @handles...", fontSize = 13.5.sp, color = Theme.textMuted) },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Theme.textSecondary) },
+            trailingIcon = {
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(Icons.Default.Cancel, contentDescription = "Clear", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(999.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSubmitSearch() }),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedBorderColor = Theme.accentBright,
+                unfocusedBorderColor = Theme.borderSubtle,
+                focusedContainerColor = Color.White.copy(0.06f),
+                unfocusedContainerColor = Color.White.copy(0.06f)
+            ),
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(8.dp))
+        IconButton(onClick = onClose, modifier = Modifier.size(42.dp).liquidGlassCircle(tinted)) {
+            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White)
+        }
+    }
+
+    // BrowseScope Pill Bar (exact iOS parity: All, OnlyFans, Reddit, Rule34, 𝕏, IG, Erome, Long Videos)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        BrowseScope.entries.forEach { sc ->
+            val active = searchScope == sc
+            Box(
+                modifier = Modifier
+                    .liquidGlassCapsule(tinted = true, active = active)
+                    .clickable { onScopeChange(sc) }
+                    .padding(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Text(
+                    sc.label,
+                    color = Color.White,
+                    fontSize = 12.5.sp,
+                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                )
+            }
+        }
+    }
+
+    // Live Rule34 multi-tag preview pills
+    if (query.isNotBlank() && (searchScope == BrowseScope.RULE34 || parsedR34Tags.size > 1)) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                parsedR34Tags.forEach { t ->
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xFF478042).copy(0.55f))
+                            .border(0.8.dp, Color(0xFF9EE493).copy(0.5f), CircleShape)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("#$t", color = Color(0xFFB0EBA6), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Text("Space = new tag · _ = combine", color = Theme.textMuted, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun BrowseSearchResultsBody(
+    query: String,
+    searchScope: BrowseScope,
+    isSearching: Boolean,
+    parsedR34Tags: List<String>,
+    creatorResults: List<OFCreator>,
+    eromePreview: List<Gif>,
+    r34Suggestions: List<Rule34TagSuggestion>,
+    categories: List<GoonedCategory>,
+    subredditResults: List<GoonedSearchItem>,
+    userResults: List<GoonedSearchItem>,
+    userData: UserData,
+    tinted: Boolean,
+    onSelectFeed: (FeedSource) -> Unit,
+    onOpenPost: (Gif) -> Unit,
+    onAppendRule34Tag: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val q = query
+    val subClean = q.replace(Regex("[^A-Za-z0-9_]"), "")
+    val handleClean = q.replace("@", "").replace(" ", "")
+
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier
+    ) {
+        if (isSearching) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(vertical = 2.dp)
+                ) {
+                    CircularProgressIndicator(color = Theme.accentBright, modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Text("Searching...", color = Theme.textSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // 1. Hero "Search Across All Sources" card (matches iOS screenshot)
+        if (searchScope == BrowseScope.ALL && q.length >= 2) {
+            item {
+                SearchHeroCard(
+                    title = "Search \"$q\" Across All Sources",
+                    subtitle = "𝕏, OnlyFans, Rule34, Reddit & Long Videos combined",
+                    tinted = tinted,
+                    leading = {
+                        Box(
+                            modifier = Modifier.size(38.dp).clip(CircleShape).background(Theme.accent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                        }
+                    },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.MultiSearch(q))
+                    }
+                )
+            }
+        }
+
+        // 2. ONLYFANS CREATORS section with avatar, @handle · N videos, #tags & inline Follow button!
+        if (creatorResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.ONLYFANS)) {
+            item {
+                Text("ONLYFANS CREATORS", color = Color(0xFF00B8F5), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+            }
+            items(creatorResults.take(6), key = { "of_${it.id}" }) { c ->
+                val isFollowed = UserStore.shared.isFollowingOFCreator(c.id, c.cleanHandle)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(18.dp, tinted)
+                        .clickable { onSelectFeed(FeedSource.OFCreator(c.id, c.cleanHandle, c.displayName)) }
+                        .padding(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(Brush.linearGradient(listOf(Color(0xFF00B8F5), Color(0xFF0085D6)))),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("OF", color = Color.White, fontWeight = FontWeight.Black, fontSize = 13.sp)
+                        AsyncImage(
+                            model = c.avatarURL,
+                            contentDescription = c.label,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(c.label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        val vidText = c.videoCount?.takeIf { it > 0 }?.let { " · $it videos" } ?: ""
+                        Text("@${c.cleanHandle}$vidText", color = Theme.textSecondary, fontSize = 12.sp, maxLines = 1)
+                        val cTags = (c.creatorTags ?: emptyList()).take(3)
+                        if (cTags.isNotEmpty()) {
+                            Text(
+                                cTags.joinToString(" ") { "#$it" },
+                                color = Color(0xFF38BDF8),
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted = tinted, active = isFollowed)
+                            .clickable { UserStore.shared.toggleFollowOFCreator(c.id, c.cleanHandle, c.displayName, c.avatarURL) }
+                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                    ) {
+                        Text(if (isFollowed) "Following" else "Follow", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        // 3. Direct Source Action Cards (Rule34, r/sub, Search on X, Search on Erome)
+        if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.RULE34) {
+            item {
+                SearchHeroCard(
+                    title = "Rule34: #${parsedR34Tags.joinToString(" #")}",
+                    subtitle = "Videos, GIFs & artwork",
+                    tinted = tinted,
+                    leading = { BrandLogoRule34(34.dp) },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.Rule34(parsedR34Tags.joinToString(" ")))
+                    }
+                )
+            }
+        }
+        if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.PIXIV) {
+            item {
+                SearchHeroCard(
+                    title = "Search \"$q\" on Pixiv",
+                    subtitle = "Illustrations, Ugoira & EN→JP tags",
+                    tinted = tinted,
+                    leading = { BrandLogoPixiv(34.dp, connected = userData.pixivSession.isConnected) },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.PixivSearch(q))
+                    }
+                )
+            }
+        }
+        if ((searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT) && subClean.isNotEmpty()) {
+            item {
+                SearchHeroCard(
+                    title = "r/$subClean",
+                    subtitle = "Open subreddit feed",
+                    tinted = tinted,
+                    leading = {
+                        Box(
+                            modifier = Modifier.size(34.dp).clip(CircleShape).background(Theme.accent),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.NorthEast, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        }
+                    },
+                    onClick = { onSelectFeed(FeedSource.Subreddit(subClean)) }
+                )
+            }
+        }
+        if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.X) {
+            item {
+                SearchHeroCard(
+                    title = "Search \"$q\" on 𝕏",
+                    subtitle = "18+ video posts",
+                    tinted = tinted,
+                    leading = { BrandLogoX(34.dp, connected = userData.xSession.isConnected) },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.XSearch(q))
+                    }
+                )
+            }
+        }
+        if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.EROME) {
+            item {
+                SearchHeroCard(
+                    title = "Search \"$q\" on Erome",
+                    subtitle = "Open full Erome video/album scroller for \"$q\"",
+                    tinted = tinted,
+                    leading = { BrandLogoErome(34.dp) },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.LongSearch(LongVideoSite.EROME, q))
+                    }
+                )
+            }
+        }
+
+        // 4. EROME ALBUMS 2-column thumbnail grid (matches iOS screenshot!)
+        if (eromePreview.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.EROME)) {
+            item {
+                Text("EROME ALBUMS", color = Color(0xFFF03D8F), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+            }
+            items(eromePreview.take(6).chunked(2)) { pair ->
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    pair.forEach { album ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .weight(1f)
+                                .liquidGlassCard(16.dp, tinted)
+                                .clickable { onOpenPost(album) }
+                                .padding(8.dp)
+                        ) {
+                            AsyncImage(
+                                model = album.thumbURL,
+                                contentDescription = album.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(width = 44.dp, height = 58.dp).clip(RoundedCornerShape(10.dp))
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                album.title ?: "Erome Album",
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        // 5. Search in Long Videos card
+        if (searchScope == BrowseScope.ALL || searchScope == BrowseScope.LONG_VIDEOS) {
+            item {
+                SearchHeroCard(
+                    title = "Search \"$q\" in Long Videos",
+                    subtitle = "Erome, Eporner, Pornhub, xHamster & SpankBang",
+                    tinted = tinted,
+                    leading = { BrandLogoLongVideos(34.dp) },
+                    onClick = {
+                        UserStore.shared.recordSearchSignal(q)
+                        onSelectFeed(FeedSource.LongSearch(LongVideoSite.ALL, q))
+                    }
+                )
+            }
+        }
+
+        // 6. X @handle card
+        if (handleClean.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.X)) {
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(16.dp, tinted)
+                        .clickable { onSelectFeed(FeedSource.XUser(handleClean)) }
+                        .padding(12.dp)
+                ) {
+                    BrandLogoX(28.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text("@$handleClean", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
+
+        // 7. RULE34 TAG SUGGESTIONS with green "+" multi-tag composer button (matches iOS screenshot!)
+        if (r34Suggestions.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.RULE34)) {
+            item {
+                Text("RULE34 TAG SUGGESTIONS", color = Color(0xFF9EE493), fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold)
+            }
+            items(r34Suggestions.take(8), key = { "r34_${it.value}" }) { sug ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(16.dp, tinted)
+                        .clickable { onSelectFeed(FeedSource.Rule34(sug.value)) }
+                        .padding(horizontal = 14.dp, vertical = 11.dp)
+                ) {
+                    Text(
+                        text = "#${sug.label.ifEmpty { sug.value }}",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF9EE493))
+                            .clickable { onAppendRule34Tag(sug.value) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Add Tag", tint = Color(0xFF0F380F), modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+        }
+
+        // 8. Matching CATEGORIES
+        val matchingCats = categories.filter { it.displayName.contains(q, ignoreCase = true) }
+        if (matchingCats.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
+            item { Text("CATEGORIES", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+            items(matchingCats.take(6), key = { "cat_${it.name}" }) { cat ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(16.dp, tinted)
+                        .clickable {
+                            if (cat.name.equals("Rule34", ignoreCase = true)) onSelectFeed(FeedSource.Rule34(""))
+                            else onSelectFeed(FeedSource.Category(cat.name))
+                        }
+                        .padding(14.dp)
+                ) {
+                    Text(cat.displayName, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(Gif.shortCount(cat.subscribers), color = Theme.textSecondary, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // 9. SUBREDDITS (with iconUrl + subscriber count!)
+        if (subredditResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
+            item { Text("SUBREDDITS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+            items(subredditResults.take(8), key = { "sub_${it.id}" }) { sub ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(16.dp, tinted)
+                        .clickable { onSelectFeed(FeedSource.Subreddit(sub.name)) }
+                        .padding(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.size(34.dp).clip(CircleShape).background(Color(0xFFF078A0)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("r/", color = Color.Black, fontWeight = FontWeight.Black, fontSize = 12.sp)
+                        if (!sub.iconUrl.isNullOrEmpty()) {
+                            AsyncImage(model = sub.iconUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().clip(CircleShape))
+                        }
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text("r/${sub.name}", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    sub.subscribers?.takeIf { it > 0 }?.let {
+                        Text(Gif.shortCount(it), color = Theme.textSecondary, fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // 10. REDDIT USERS
+        if (userResults.isNotEmpty() && (searchScope == BrowseScope.ALL || searchScope == BrowseScope.REDDIT)) {
+            item { Text("REDDIT USERS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+            items(userResults.take(6), key = { "usr_${it.id}" }) { u ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .liquidGlassCard(16.dp, tinted)
+                        .clickable { onSelectFeed(FeedSource.User(u.name)) }
+                        .padding(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.size(34.dp).clip(CircleShape).background(Theme.surfaceElevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("u/", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Text("u/${u.name}", color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BrowseDiscoveryBody(
+    userData: UserData,
+    topCreators: List<OFCreator>,
+    categories: List<GoonedCategory>,
+    tinted: Boolean,
+    onSelectFeed: (FeedSource) -> Unit,
+    onConnectX: () -> Unit,
+    onShowReceiveDrop: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = modifier
+    ) {
+        // Default Browse View (hidden while searching)
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                QuickPlatformPill("𝕏", { BrandLogoX(18.dp, connected = userData.xSession.isConnected) }, tinted) {
+                    if (userData.xSession.isConnected) onSelectFeed(FeedSource.XForYou) else onConnectX()
+                }
+                QuickPlatformPill("Rule34", { BrandLogoRule34(18.dp) }, tinted) { onSelectFeed(FeedSource.Rule34("")) }
+                QuickPlatformPill("OnlyFans", { BrandLogoOnlyFans(18.dp) }, tinted) { onSelectFeed(FeedSource.OFForYou) }
+                QuickPlatformPill("Long", { BrandLogoLongVideos(18.dp) }, tinted) { onSelectFeed(FeedSource.LongVideos(LongVideoSite.ALL)) }
+                QuickPlatformPill("Erome", { BrandLogoErome(18.dp) }, tinted) { onSelectFeed(FeedSource.LongVideos(LongVideoSite.EROME)) }
+                QuickPlatformPill("Share Drop", { Icon(Icons.Default.Lock, null, tint = Theme.accentBright, modifier = Modifier.size(16.dp)) }, tinted) {
+                    onShowReceiveDrop()
+                }
+            }
+        }
+
+        // Continue Watching Card — handles ALL 20+ recent.kind values (fallback: For You)
+        val recent = userData.recentFeeds.firstOrNull()
+        item {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassCard(20.dp, tinted)
+                    .clickable {
+                        val target: FeedSource = when (recent?.kind) {
+                            "foryou" -> FeedSource.ForYou
+                            "following" -> FeedSource.Following
+                            "category" -> FeedSource.Category(recent.name)
+                            "subreddit" -> FeedSource.Subreddit(recent.name)
+                            "user" -> FeedSource.User(recent.name)
+                            "xforyou" -> FeedSource.XForYou
+                            "xfollowing" -> FeedSource.XFollowing
+                            "xbookmarks" -> FeedSource.XBookmarks
+                            "xlikes" -> FeedSource.XLikes
+                            "ximages" -> FeedSource.XImages
+                            "xsearch" -> FeedSource.XSearch(recent.name)
+                            "xuser" -> FeedSource.XUser(recent.name)
+                            "rule34" -> FeedSource.Rule34(if (recent.name == "all") "" else recent.name)
+                            "offoryou" -> FeedSource.OFForYou
+                            "oftrending" -> FeedSource.OFTrending
+                            "oflatest" -> FeedSource.OFLatest
+                            "ofdms" -> FeedSource.OFDMs
+                            "ofcreator" -> {
+                                val parts = recent.name.split("|")
+                                FeedSource.OFCreator(parts.first(), parts.getOrElse(1) { parts.first() }, null)
+                            }
+                            "ofsearch" -> FeedSource.OFSearch(recent.name)
+                            "longvideos", "long" -> {
+                                val site = LongVideoSite.entries.firstOrNull { it.rawValue == recent.name } ?: LongVideoSite.ALL
+                                FeedSource.LongVideos(site)
+                            }
+                            "multisearch" -> FeedSource.MultiSearch(recent.name)
+                            "reddithome" -> FeedSource.RedditHome
+                            "redditpopular" -> FeedSource.RedditPopular
+                            "redditsaved" -> FeedSource.RedditSaved
+                            "redditupvoted" -> FeedSource.RedditUpvoted
+                            "longsearch" -> {
+                                val parts = recent.name.split("|", limit = 2)
+                                val site = LongVideoSite.entries.firstOrNull { it.rawValue == parts.first() } ?: LongVideoSite.ALL
+                                FeedSource.LongSearch(site, parts.getOrElse(1) { recent.name })
+                            }
+                            else -> FeedSource.ForYou
+                        }
+                        onSelectFeed(target)
+                    }
+                    .padding(14.dp)
+            ) {
+                Icon(Icons.Default.PlayCircle, contentDescription = null, tint = Theme.accentBright, modifier = Modifier.size(34.dp))
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("CONTINUE WATCHING", color = Theme.accentBright, fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                    Text(recent?.displayTitle ?: "Continue: For You", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    if (recent != null) {
+                        Text("${recent.swipedCount} videos watched", color = Theme.textSecondary, fontSize = 11.5.sp)
+                    }
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Theme.textSecondary)
+            }
+        }
+
+        // Trending OnlyFans Creators with "OF" gradient fallback avatar
+        if (topCreators.isNotEmpty()) {
+            item { Text("TRENDING CREATORS", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    topCreators.forEach { c ->
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.width(74.dp).clickable { onSelectFeed(FeedSource.OFCreator(c.id, c.cleanHandle, c.displayName)) }
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(62.dp)
+                                    .clip(CircleShape)
+                                    .background(Brush.linearGradient(listOf(Color(0xFF00B8F5), Color(0xFF0085D6))))
+                                    .border(1.5.dp, Theme.accentBright, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text("OF", color = Color.White, fontWeight = FontWeight.Black, fontSize = 16.sp)
+                                AsyncImage(
+                                    model = c.avatarURL,
+                                    contentDescription = c.label,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize().clip(CircleShape)
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            Text(c.label, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Featured Categories
+        item { Text("FEATURED", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+        item {
+            val featured = categories.filter { it.name in GoonedCategory.featuredNames }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                featured.forEach { cat ->
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted = true)
+                            .clickable { onSelectFeed(FeedSource.Category(cat.name)) }
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Text(cat.displayName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+
+        // All Categories (A–Z) pill grid excluding featured, routing "Rule34" -> FeedSource.Rule34("")
+        item { Text("ALL CATEGORIES (A–Z)", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
+        item {
+            val rest = categories.filterNot { it.name in GoonedCategory.featuredNames }.sortedBy { it.displayName }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                rest.forEach { cat ->
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted = tinted)
+                            .clickable {
+                                if (cat.name.equals("Rule34", ignoreCase = true)) onSelectFeed(FeedSource.Rule34(""))
+                                else onSelectFeed(FeedSource.Category(cat.name))
+                            }
+                            .padding(horizontal = 13.dp, vertical = 8.dp)
+                    ) {
+                        Text(cat.displayName, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -839,6 +933,386 @@ private fun QuickPlatformPill(label: String, icon: @Composable () -> Unit, tinte
     ) {
         icon()
         Text(label, color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun LikesTopHeader(
+    tab: Int,
+    likedCount: Int,
+    offlineCount: Int,
+    hasItems: Boolean,
+    selectMode: Boolean,
+    diskUsage: String,
+    tinted: Boolean,
+    onSelectTab: (Int) -> Unit,
+    onToggleSelectMode: () -> Unit,
+    onSync: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onPlayOffline: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
+            Box(
+                modifier = Modifier
+                    .liquidGlassCapsule(tinted, active = tab == 0)
+                    .clickable { onSelectTab(0) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) { Text("Liked ($likedCount)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+            Box(
+                modifier = Modifier
+                    .liquidGlassCapsule(tinted, active = tab == 1)
+                    .clickable { onSelectTab(1) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) { Text("Offline ($offlineCount)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
+        }
+        if (hasItems) {
+            TextButton(onClick = onToggleSelectMode) {
+                Text(if (selectMode) "Done" else "Select", color = Theme.accentBright, fontWeight = FontWeight.Bold)
+            }
+        }
+        IconButton(
+            onClick = onSync,
+            modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)
+        ) {
+            Icon(Icons.Default.Sync, contentDescription = "Sync", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+        Spacer(Modifier.width(6.dp))
+        IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)) {
+            Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+
+    if (tab == 1 && hasItems) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp)
+                .liquidGlassCapsule(tinted = true, active = true)
+                .clickable { onPlayOffline() }
+                .padding(vertical = 10.dp)
+        ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Play Offline ($diskUsage)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun LikesGridOrEmptyBody(
+    tab: Int,
+    list: List<Gif>,
+    selectMode: Boolean,
+    selectedIds: Set<String>,
+    onStartStash: () -> Unit,
+    onToggleItemSelected: (String) -> Unit,
+    onPlayItem: (Gif) -> Unit,
+    onLongClickItem: (Gif) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (list.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(28.dp)
+            ) {
+                Icon(if (tab == 0) Icons.Default.FavoriteBorder else Icons.Default.Download, contentDescription = null, tint = Theme.textMuted, modifier = Modifier.size(44.dp))
+                Text(if (tab == 0) "No Liked Videos Yet" else "Offline Vault Empty", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    if (tab == 0) "Double-tap any clip or hit the heart icon to save it here."
+                    else "Download videos to watch offline anytime without internet.",
+                    color = Theme.textSecondary,
+                    fontSize = 13.sp
+                )
+                Box(
+                    modifier = Modifier
+                        .liquidGlassCapsule(tinted = true, active = true)
+                        .clickable { onStartStash() }
+                        .padding(horizontal = 20.dp, vertical = 10.dp)
+                ) {
+                    Text(if (tab == 0) "Start your stash" else "Browse videos to download", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                }
+            }
+        }
+    } else {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = modifier
+        ) {
+            items(list, key = { it.id }) { gif ->
+                val isSel = gif.id in selectedIds
+                Box(
+                    modifier = Modifier
+                        .aspectRatio(0.68f)
+                        .combinedClickable(
+                            onClick = {
+                                if (selectMode) onToggleItemSelected(gif.id)
+                                else onPlayItem(gif)
+                            },
+                            onLongClick = { onLongClickItem(gif) }
+                        )
+                ) {
+                    GridThumb(gif = gif, showUpvotes = true)
+                    if (selectMode) {
+                        if (isSel) {
+                            Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(0.45f)))
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(if (isSel) Theme.accent else Color.Black.copy(0.55f))
+                                .border(1.5.dp, Color.White, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isSel) Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LikesBulkSelectionBar(
+    chosen: List<Gif>,
+    allSelected: Boolean,
+    tab: Int,
+    onToggleSelectAll: () -> Unit,
+    onDelete: () -> Unit,
+    onSaveToGallery: () -> Unit,
+    onShare: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .liquidGlassCard(20.dp, tinted = true)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("${chosen.size} selected", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onToggleSelectAll) {
+                Text(if (allSelected) "Deselect All" else "Select All", color = Theme.accentBright, fontSize = 12.sp)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onDelete,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+            ) { Text("Delete", color = Color(0xFFFF6B6B), fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+
+            OutlinedButton(
+                onClick = onSaveToGallery,
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+            ) { Text("Photos", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+
+            Button(
+                onClick = onShare,
+                colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
+            ) { Text("Share", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CreatorProfileR34FilterSection(
+    r34Src: FeedSource.Rule34,
+    r34Input: String,
+    onR34InputChange: (String) -> Unit,
+    r34Suggestions: List<Rule34TagSuggestion>,
+    r34Chips: List<String>,
+    aiMode: String,
+    activeSort: FeedSort,
+    blockedTags: List<String>,
+    tinted: Boolean,
+    onSubmitSearch: (List<String>, Boolean, Int) -> Unit,
+    onClearInput: () -> Unit,
+    onCycleAiMode: (String) -> Unit,
+    onSelectSort: (FeedSort) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+    ) {
+        OutlinedTextField(
+            value = r34Input,
+            onValueChange = onR34InputChange,
+            placeholder = { Text("Add tags (e.g. solo, animated, -ai)...", fontSize = 12.5.sp, color = Theme.textMuted) },
+            singleLine = true,
+            shape = RoundedCornerShape(999.dp),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(r34Chips, r34Src.soundOnly, r34Src.minScore) }),
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(
+            onClick = { onSubmitSearch(r34Chips, r34Src.soundOnly, r34Src.minScore) },
+            modifier = Modifier.size(40.dp).liquidGlassCircle(tinted, active = true)
+        ) {
+            Icon(Icons.Default.Search, contentDescription = "Search R34", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+
+    if (r34Suggestions.isNotEmpty()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            r34Suggestions.forEach { sug ->
+                val isExcl = sug.value.startsWith("-")
+                Box(
+                    modifier = Modifier
+                        .liquidGlassCapsule(tinted)
+                        .clickable {
+                            val next = (r34Chips + sug.value).distinct()
+                            onClearInput()
+                            onSubmitSearch(next, r34Src.soundOnly, r34Src.minScore)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        if (isExcl) sug.value else "+${sug.value}",
+                        color = if (isExcl) Color(0xFFFF6B6B) else Color(0xFF9EE493),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+
+    if (r34Chips.isNotEmpty()) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            r34Chips.forEach { chip ->
+                val isExcl = chip.startsWith("-")
+                val base = chip.removePrefix("-")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (isExcl) Color(0xFFB91C1C).copy(0.75f) else Color(0xFF2E7D32).copy(0.75f))
+                        .clickable {
+                            val toggled = if (isExcl) base else "-$base"
+                            onSubmitSearch(r34Chips.map { if (it == chip) toggled else it }, r34Src.soundOnly, r34Src.minScore)
+                        }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(if (isExcl) "-$base" else "+$base", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "×",
+                        color = Color.White.copy(0.85f),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.clickable {
+                            onSubmitSearch(r34Chips.filterNot { it == chip }, r34Src.soundOnly, r34Src.minScore)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val aiLabel = when (aiMode) {
+            "hide" -> "No AI"
+            "only" -> "AI Only"
+            else -> "All AI"
+        }
+        Box(
+            modifier = Modifier
+                .liquidGlassCapsule(tinted, active = aiMode == "hide")
+                .clickable {
+                    val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
+                    onCycleAiMode(next)
+                }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) { Text(aiLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+        Box(
+            modifier = Modifier
+                .liquidGlassCapsule(tinted, active = r34Src.soundOnly)
+                .clickable { onSubmitSearch(r34Chips, !r34Src.soundOnly, r34Src.minScore) }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) { Text("🔊 Sound", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+        Box(
+            modifier = Modifier
+                .liquidGlassCapsule(tinted, active = r34Src.minScore >= 50)
+                .clickable { onSubmitSearch(r34Chips, r34Src.soundOnly, if (r34Src.minScore >= 50) 0 else 50) }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) { Text("★ 50+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+
+        FeedSort.entries.forEach { sOpt ->
+            Box(
+                modifier = Modifier
+                    .liquidGlassCapsule(tinted, active = activeSort == sOpt)
+                    .clickable { onSelectSort(sOpt) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            ) { Text(sOpt.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+        }
+    }
+
+    val blockedSet = blockedTags.map { it.lowercase() }.toSet()
+    val quickTags = remember(blockedSet) {
+        Rule34API.curatedDiscoveryTags.filter { it !in blockedSet }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 12.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        quickTags.forEach { qt ->
+            val active = qt in r34Chips
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (active) Color(0xFF478042) else Color.White.copy(0.08f))
+                    .clickable {
+                        val next = if (active) r34Chips.filterNot { it == qt } else (r34Chips + qt).distinct()
+                        onSubmitSearch(next, r34Src.soundOnly, r34Src.minScore)
+                    }
+                    .padding(horizontal = 9.dp, vertical = 4.dp)
+            ) { Text("#$qt", color = if (active) Color.White else Theme.textSecondary, fontSize = 11.sp) }
+        }
     }
 }
 
@@ -884,199 +1358,77 @@ fun GoonedLikesView(
             .padding(bottom = 68.dp)
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Header with Liked / Offline pills directly in top bar (matches iOS)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f)) {
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = tab == 0)
-                            .clickable { tab = 0; selectedIds = emptySet() }
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
-                    ) { Text("Liked (${userData.liked.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = tab == 1)
-                            .clickable { tab = 1; selectedIds = emptySet() }
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
-                    ) { Text("Offline (${userData.downloaded.size})", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp) }
-                }
-                if (list.isNotEmpty()) {
-                    TextButton(onClick = { selectMode = !selectMode; selectedIds = emptySet() }) {
-                        Text(if (selectMode) "Done" else "Select", color = Theme.accentBright, fontWeight = FontWeight.Bold)
+            LikesTopHeader(
+                tab = tab,
+                likedCount = userData.liked.size,
+                offlineCount = userData.downloaded.size,
+                hasItems = list.isNotEmpty(),
+                selectMode = selectMode,
+                diskUsage = diskUsage,
+                tinted = tinted,
+                onSelectTab = { tab = it; selectedIds = emptySet() },
+                onToggleSelectMode = { selectMode = !selectMode; selectedIds = emptySet() },
+                onSync = {
+                    scope.launch {
+                        showBulkToast("Syncing cloud backup...")
+                        val res = LicenseManager.syncBidirectionalBackup()
+                        showBulkToast(res)
                     }
-                }
-                IconButton(
-                    onClick = {
-                        scope.launch {
-                            showBulkToast("Syncing cloud backup...")
-                            val res = LicenseManager.syncBidirectionalBackup()
-                            showBulkToast(res)
-                        }
-                    },
-                    modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)
-                ) {
-                    Icon(Icons.Default.Sync, contentDescription = "Sync", tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-                Spacer(Modifier.width(6.dp))
-                IconButton(onClick = onOpenSettings, modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-            }
+                },
+                onOpenSettings = onOpenSettings,
+                onPlayOffline = { if (list.isNotEmpty()) onPlayOfflinePost(list.first()) }
+            )
 
-            // "Play Offline (X MB)" button on Offline tab (exact iOS parity)
-            if (tab == 1 && list.isNotEmpty()) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp)
-                        .liquidGlassCapsule(tinted = true, active = true)
-                        .clickable { onPlayOfflinePost(list.first()) }
-                        .padding(vertical = 10.dp)
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Play Offline ($diskUsage)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                }
-            }
-
-            if (list.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.padding(28.dp)
-                    ) {
-                        Icon(if (tab == 0) Icons.Default.FavoriteBorder else Icons.Default.Download, contentDescription = null, tint = Theme.textMuted, modifier = Modifier.size(44.dp))
-                        Text(if (tab == 0) "No Liked Videos Yet" else "Offline Vault Empty", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                        Text(
-                            if (tab == 0) "Double-tap any clip or hit the heart icon to save it here."
-                            else "Download videos to watch offline anytime without internet.",
-                            color = Theme.textSecondary,
-                            fontSize = 13.sp
-                        )
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted = true, active = true)
-                                .clickable { onStartStash() }
-                                .padding(horizontal = 20.dp, vertical = 10.dp)
-                        ) {
-                            Text(if (tab == 0) "Start your stash" else "Browse videos to download", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                        }
-                    }
-                }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(list, key = { it.id }) { gif ->
-                        val isSel = gif.id in selectedIds
-                        Box(
-                            modifier = Modifier
-                                .aspectRatio(0.68f)
-                                .combinedClickable(
-                                    onClick = {
-                                        if (selectMode) {
-                                            selectedIds = if (isSel) selectedIds - gif.id else selectedIds + gif.id
-                                        } else {
-                                            if (tab == 0) onPlayLikedPost(gif) else onPlayOfflinePost(gif)
-                                        }
-                                    },
-                                    onLongClick = { contextTarget = gif }
-                                )
-                        ) {
-                            GridThumb(gif = gif, showUpvotes = true)
-                            if (selectMode) {
-                                if (isSel) {
-                                    Box(modifier = Modifier.fillMaxSize().background(Color.Black.copy(0.45f)))
-                                }
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(6.dp)
-                                        .size(24.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSel) Theme.accent else Color.Black.copy(0.55f))
-                                        .border(1.5.dp, Color.White, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (isSel) Icon(Icons.Default.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            LikesGridOrEmptyBody(
+                tab = tab,
+                list = list,
+                selectMode = selectMode,
+                selectedIds = selectedIds,
+                onStartStash = onStartStash,
+                onToggleItemSelected = { id ->
+                    selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                },
+                onPlayItem = { gif ->
+                    if (tab == 0) onPlayLikedPost(gif) else onPlayOfflinePost(gif)
+                },
+                onLongClickItem = { contextTarget = it },
+                modifier = Modifier.weight(1f)
+            )
 
             // 2-Row Bulk Selection Bar (matches iOS: Select All, Delete, Save File, Save to Photos, Share)
             if (selectMode && selectedIds.isNotEmpty()) {
                 val chosen = list.filter { it.id in selectedIds }
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .liquidGlassCard(20.dp, tinted = true)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("${chosen.size} selected", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = {
-                            selectedIds = if (selectedIds.size == list.size) emptySet() else list.map { it.id }.toSet()
-                        }) {
-                            Text(if (selectedIds.size == list.size) "Deselect All" else "Select All", color = Theme.accentBright, fontSize = 12.sp)
+                LikesBulkSelectionBar(
+                    chosen = chosen,
+                    allSelected = selectedIds.size == list.size,
+                    tab = tab,
+                    onToggleSelectAll = {
+                        selectedIds = if (selectedIds.size == list.size) emptySet() else list.map { it.id }.toSet()
+                    },
+                    onDelete = {
+                        chosen.forEach { g ->
+                            if (tab == 0) UserStore.shared.toggleLike(g) else OfflineManager.removeDownload(g)
                         }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = {
-                                chosen.forEach { g ->
-                                    if (tab == 0) UserStore.shared.toggleLike(g) else OfflineManager.removeDownload(g)
+                        selectedIds = emptySet()
+                        selectMode = false
+                        showBulkToast("Removed ${chosen.size} items")
+                    },
+                    onSaveToGallery = {
+                        scope.launch {
+                            var saved = 0
+                            for (g in chosen) {
+                                if (!OfflineManager.isDownloaded(g)) OfflineManager.download(g)
+                                val path = OfflineManager.localMediaURL(g.id)?.removePrefix("file://") ?: continue
+                                val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    OfflineManager.saveToMediaStoreGallery(File(path))
                                 }
-                                selectedIds = emptySet()
-                                selectMode = false
-                                showBulkToast("Removed ${chosen.size} items")
-                            },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
-                        ) { Text("Delete", color = Color(0xFFFF6B6B), fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
-
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    var saved = 0
-                                    for (g in chosen) {
-                                        if (!OfflineManager.isDownloaded(g)) OfflineManager.download(g)
-                                        val path = OfflineManager.localMediaURL(g.id)?.removePrefix("file://") ?: continue
-                                        val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                            OfflineManager.saveToMediaStoreGallery(File(path))
-                                        }
-                                        if (ok) saved++
-                                    }
-                                    showBulkToast("Saved $saved to Gallery")
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
-                        ) { Text("Photos", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
-
-                        Button(
-                            onClick = { shareCollection = chosen },
-                            colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
-                            modifier = Modifier.weight(1f),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp)
-                        ) { Text("Share", fontSize = 11.5.sp, fontWeight = FontWeight.Bold) }
-                    }
-                }
+                                if (ok) saved++
+                            }
+                            showBulkToast("Saved $saved to Gallery")
+                        }
+                    },
+                    onShare = { shareCollection = chosen }
+                )
             }
         }
 
@@ -1655,174 +2007,30 @@ fun CreatorProfileGridView(
 
             // R6 + R7 + R9: In-section Rule34 Tag Search, Multi-Tag +/- Chips, Quick Filter Pills & Curated Discovery Tags
             if (isR34 && r34Src != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
-                ) {
-                    OutlinedTextField(
-                        value = r34Input,
-                        onValueChange = { r34Input = it },
-                        placeholder = { Text("Add tags (e.g. solo, animated, -ai)...", fontSize = 12.5.sp, color = Theme.textMuted) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(999.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submitR34RemoteSearch() }),
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(
-                        onClick = { submitR34RemoteSearch() },
-                        modifier = Modifier.size(40.dp).liquidGlassCircle(tinted, active = true)
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = "Search R34", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                // Live autocomplete suggestions
-                if (r34Suggestions.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        r34Suggestions.forEach { sug ->
-                            val isExcl = sug.value.startsWith("-")
-                            Box(
-                                modifier = Modifier
-                                    .liquidGlassCapsule(tinted)
-                                    .clickable {
-                                        val next = (r34Chips + sug.value).distinct()
-                                        r34Input = ""
-                                        submitR34RemoteSearch(nextChips = next)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                            ) {
-                                Text(
-                                    if (isExcl) sug.value else "+${sug.value}",
-                                    color = if (isExcl) Color(0xFFFF6B6B) else Color(0xFF9EE493),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Removable green +tag / red -tag chips (tap to toggle +/- or remove)
-                if (r34Chips.isNotEmpty()) {
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        r34Chips.forEach { chip ->
-                            val isExcl = chip.startsWith("-")
-                            val base = chip.removePrefix("-")
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (isExcl) Color(0xFFB91C1C).copy(0.75f) else Color(0xFF2E7D32).copy(0.75f))
-                                    .clickable {
-                                        val toggled = if (isExcl) base else "-$base"
-                                        submitR34RemoteSearch(nextChips = r34Chips.map { if (it == chip) toggled else it })
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text(if (isExcl) "-$base" else "+$base", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                                Text(
-                                    "×",
-                                    color = Color.White.copy(0.85f),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.clickable {
-                                        submitR34RemoteSearch(nextChips = r34Chips.filterNot { it == chip })
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Quick filter pills: AI Mode · Sound · Score 50+ · Sort
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val aiMode = userData.r34AiFilterMode
-                    val aiLabel = when (aiMode) {
-                        "hide" -> "No AI"
-                        "only" -> "AI Only"
-                        else -> "All AI"
-                    }
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = aiMode == "hide")
-                            .clickable {
-                                val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
-                                UserStore.shared.setR34AiFilterMode(next)
-                                scope.launch { model.refresh() }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) { Text(aiLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = r34Src.soundOnly)
-                            .clickable { submitR34RemoteSearch(nextSound = !r34Src.soundOnly) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) { Text("🔊 Sound", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-
-                    Box(
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted, active = r34Src.minScore >= 50)
-                            .clickable { submitR34RemoteSearch(nextMinScore = if (r34Src.minScore >= 50) 0 else 50) }
-                            .padding(horizontal = 10.dp, vertical = 5.dp)
-                    ) { Text("★ 50+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-
-                    FeedSort.entries.forEach { sOpt ->
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted, active = activeSort == sOpt)
-                                .clickable { model.setSort(sOpt) }
-                                .padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) { Text(sOpt.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                    }
-                }
-
-                // R9: Curated quick-discovery tag chips respecting blocked filters
-                val blockedSet = userData.algorithm.blockedTags.map { it.lowercase() }.toSet()
-                val quickTags = remember(blockedSet) {
-                    Rule34API.curatedDiscoveryTags.filter { it !in blockedSet }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    quickTags.forEach { qt ->
-                        val active = qt in r34Chips
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (active) Color(0xFF478042) else Color.White.copy(0.08f))
-                                .clickable {
-                                    val next = if (active) r34Chips.filterNot { it == qt } else (r34Chips + qt).distinct()
-                                    submitR34RemoteSearch(nextChips = next)
-                                }
-                                .padding(horizontal = 9.dp, vertical = 4.dp)
-                        ) { Text("#$qt", color = if (active) Color.White else Theme.textSecondary, fontSize = 11.sp) }
-                    }
-                }
+                CreatorProfileR34FilterSection(
+                    r34Src = r34Src,
+                    r34Input = r34Input,
+                    onR34InputChange = { r34Input = it },
+                    r34Suggestions = r34Suggestions,
+                    r34Chips = r34Chips,
+                    aiMode = userData.r34AiFilterMode,
+                    activeSort = activeSort,
+                    blockedTags = userData.algorithm.blockedTags,
+                    tinted = tinted,
+                    onSubmitSearch = { nextChips, nextSound, nextMinScore ->
+                        submitR34RemoteSearch(
+                            nextChips = nextChips,
+                            nextSound = nextSound,
+                            nextMinScore = nextMinScore
+                        )
+                    },
+                    onClearInput = { r34Input = "" },
+                    onCycleAiMode = { next ->
+                        UserStore.shared.setR34AiFilterMode(next)
+                        scope.launch { model.refresh() }
+                    },
+                    onSelectSort = { model.setSort(it) }
+                )
             }
 
             if (isLoading && items.isEmpty()) {

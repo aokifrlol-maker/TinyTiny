@@ -1288,170 +1288,235 @@ fun PixivLoginSheet(
             .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Top bar
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
-            ) {
-                BrandLogoPixiv(28.dp, active = true)
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Pixiv & FANBOX", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Text(statusText, color = Theme.textSecondary, fontSize = 11.5.sp, maxLines = 1)
-                }
-                Box(
-                    modifier = Modifier
-                        .liquidGlassCapsule(tinted, active = manualMode)
-                        .clickable { manualMode = !manualMode }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Default.Key, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                        Text(if (manualMode) "Web Login" else "Cookies", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            if (capturedPhp.isNotEmpty() && !manualMode) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF0096FA).copy(alpha = 0.20f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                ) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF34C759), modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (capturedFanbox.isNotEmpty()) "Both Pixiv & FANBOX captured!" else "Pixiv captured · Sign in on FANBOX or finish now",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { saveAndFinish(capturedPhp, capturedFanbox) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        shape = RoundedCornerShape(999.dp)
-                    ) {
-                        Text("Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
+            PixivLoginHeader(
+                statusText = statusText,
+                manualMode = manualMode,
+                tinted = tinted,
+                capturedPhp = capturedPhp,
+                capturedFanbox = capturedFanbox,
+                onToggleManual = { manualMode = !manualMode },
+                onDoneCaptured = { saveAndFinish(capturedPhp, capturedFanbox) },
+                onDismiss = onDismiss
+            )
 
             if (manualMode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Text(
-                        "Manual Cookie Login",
-                        color = Color.White,
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        "Paste your PHPSESSID from pixiv.net and/or FANBOXSESSID from fanbox.cc. Stored encrypted on your device.",
-                        color = Theme.textSecondary,
-                        fontSize = 13.sp
-                    )
-                    OutlinedTextField(
-                        value = phpInput,
-                        onValueChange = { phpInput = it },
-                        label = { Text("PHPSESSID (pixiv.net)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF0096FA),
-                            unfocusedBorderColor = Theme.border
-                        )
-                    )
-                    OutlinedTextField(
-                        value = fanboxInput,
-                        onValueChange = { fanboxInput = it },
-                        label = { Text("FANBOXSESSID (fanbox.cc, optional)") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF0096FA),
-                            unfocusedBorderColor = Theme.border
-                        )
-                    )
-                    Button(
-                        onClick = { saveAndFinish(phpInput, fanboxInput) },
-                        enabled = phpInput.trim().isNotEmpty() || fanboxInput.trim().isNotEmpty(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)),
-                        shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.fillMaxWidth().height(46.dp)
-                    ) {
-                        Text("Save & Connect", color = Color.White, fontWeight = FontWeight.Bold)
-                    }
-                }
+                PixivManualCookiePanel(
+                    phpInput = phpInput,
+                    fanboxInput = fanboxInput,
+                    onPhpChange = { phpInput = it },
+                    onFanboxChange = { fanboxInput = it },
+                    onSave = { saveAndFinish(phpInput, fanboxInput) }
+                )
             } else {
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            val cm = CookieManager.getInstance()
-                            cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, true)
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.userAgentString =
-                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                    return false
-                                }
-
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    super.onPageFinished(view, url)
-                                    val c = CookieManager.getInstance()
-                                    c.flush()
-                                    val php = extractCookieValue(c.getCookie("https://www.pixiv.net"), "PHPSESSID")
-                                    if (php.contains('_') && capturedPhp != php) {
-                                        capturedPhp = php
-                                        phpInput = php
-                                        if (!hoppedToFanbox) {
-                                            hoppedToFanbox = true
-                                            statusText = "Pixiv connected! Capturing FANBOX session..."
-                                            view?.loadUrl("https://www.fanbox.cc/")
-                                        }
-                                    }
-                                    val fb = extractCookieValue(c.getCookie("https://www.fanbox.cc"), "FANBOXSESSID")
-                                    if (fb.isNotEmpty()) {
-                                        capturedFanbox = fb
-                                        fanboxInput = fb
-                                        if (capturedPhp.isNotEmpty()) {
-                                            statusText = "Pixiv & FANBOX connected!"
-                                            saveAndFinish(capturedPhp, capturedFanbox)
-                                        }
-                                    }
-                                }
-                            }
-                            webViewRef = this
-                            loadUrl("https://accounts.pixiv.net/login")
+                PixivWebViewPanel(
+                    capturedPhp = capturedPhp,
+                    hoppedToFanbox = hoppedToFanbox,
+                    onWebViewCreated = { webViewRef = it },
+                    onPhpCaptured = { php, view ->
+                        capturedPhp = php
+                        phpInput = php
+                        if (!hoppedToFanbox) {
+                            hoppedToFanbox = true
+                            statusText = "Pixiv connected! Capturing FANBOX session..."
+                            view?.loadUrl("https://www.fanbox.cc/")
                         }
                     },
-                    modifier = Modifier.fillMaxSize()
+                    onFanboxCaptured = { fb ->
+                        capturedFanbox = fb
+                        fanboxInput = fb
+                        if (capturedPhp.isNotEmpty()) {
+                            statusText = "Pixiv & FANBOX connected!"
+                            saveAndFinish(capturedPhp, capturedFanbox)
+                        }
+                    }
                 )
             }
         }
     }
+}
+
+@Composable
+private fun PixivLoginHeader(
+    statusText: String,
+    manualMode: Boolean,
+    tinted: Boolean,
+    capturedPhp: String,
+    capturedFanbox: String,
+    onToggleManual: () -> Unit,
+    onDoneCaptured: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        BrandLogoPixiv(28.dp, active = true)
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text("Pixiv & FANBOX", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+            Text(statusText, color = Theme.textSecondary, fontSize = 11.5.sp, maxLines = 1)
+        }
+        Box(
+            modifier = Modifier
+                .liquidGlassCapsule(tinted, active = manualMode)
+                .clickable { onToggleManual() }
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Icon(Icons.Default.Key, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
+                Text(if (manualMode) "Web Login" else "Cookies", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        IconButton(onClick = onDismiss, modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)) {
+            Icon(Icons.Default.Close, contentDescription = "Close", tint = Color.White, modifier = Modifier.size(18.dp))
+        }
+    }
+
+    if (capturedPhp.isNotEmpty() && !manualMode) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF0096FA).copy(alpha = 0.20f))
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Color(0xFF34C759), modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (capturedFanbox.isNotEmpty()) "Both Pixiv & FANBOX captured!" else "Pixiv captured · Sign in on FANBOX or finish now",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onDoneCaptured,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(999.dp)
+            ) {
+                Text("Done", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PixivManualCookiePanel(
+    phpInput: String,
+    fanboxInput: String,
+    onPhpChange: (String) -> Unit,
+    onFanboxChange: (String) -> Unit,
+    onSave: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(
+            "Manual Cookie Login",
+            color = Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            "Paste your PHPSESSID from pixiv.net and/or FANBOXSESSID from fanbox.cc. Stored encrypted on your device.",
+            color = Theme.textSecondary,
+            fontSize = 13.sp
+        )
+        OutlinedTextField(
+            value = phpInput,
+            onValueChange = onPhpChange,
+            label = { Text("PHPSESSID (pixiv.net)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedBorderColor = Color(0xFF0096FA),
+                unfocusedBorderColor = Theme.border
+            )
+        )
+        OutlinedTextField(
+            value = fanboxInput,
+            onValueChange = onFanboxChange,
+            label = { Text("FANBOXSESSID (fanbox.cc, optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+                focusedBorderColor = Color(0xFF0096FA),
+                unfocusedBorderColor = Theme.border
+            )
+        )
+        Button(
+            onClick = onSave,
+            enabled = phpInput.trim().isNotEmpty() || fanboxInput.trim().isNotEmpty(),
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0096FA)),
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.fillMaxWidth().height(46.dp)
+        ) {
+            Text("Save & Connect", color = Color.White, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun PixivWebViewPanel(
+    capturedPhp: String,
+    hoppedToFanbox: Boolean,
+    onWebViewCreated: (WebView) -> Unit,
+    onPhpCaptured: (String, WebView?) -> Unit,
+    onFanboxCaptured: (String) -> Unit
+) {
+    val latestCapturedPhp = rememberUpdatedState(capturedPhp)
+    val latestOnPhpCaptured = rememberUpdatedState(onPhpCaptured)
+    val latestOnFanboxCaptured = rememberUpdatedState(onFanboxCaptured)
+
+    AndroidView(
+        factory = { ctx ->
+            WebView(ctx).apply {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(this, true)
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.userAgentString =
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        return false
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        val c = CookieManager.getInstance()
+                        c.flush()
+                        val php = extractCookieValue(c.getCookie("https://www.pixiv.net"), "PHPSESSID")
+                        if (php.contains('_') && latestCapturedPhp.value != php) {
+                            latestOnPhpCaptured.value(php, view)
+                        }
+                        val fb = extractCookieValue(c.getCookie("https://www.fanbox.cc"), "FANBOXSESSID")
+                        if (fb.isNotEmpty()) {
+                            latestOnFanboxCaptured.value(fb)
+                        }
+                    }
+                }
+                onWebViewCreated(this)
+                loadUrl("https://accounts.pixiv.net/login")
+            }
+        },
+        modifier = Modifier.fillMaxSize()
+    )
 }

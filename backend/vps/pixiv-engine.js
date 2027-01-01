@@ -560,8 +560,8 @@ export async function transcodeUgoiraToMp4(illustId, phpSessId, ramDir, execFile
 // 5-Layer Strictly-NSFW FANBOX Engine + Background Pre-Curated Redis Pool
 // ============================================================================
 
-const FANBOX_POOL_KEY = "fb:strict_nsfw:pool:v2";
-const FANBOX_BAD_CREATORS_KEY = "fb:bad_creators:v1";
+const FANBOX_POOL_KEY = "fb:strict_nsfw:pool:v3";
+const FANBOX_BAD_CREATORS_KEY = "fb:bad_creators:v2";
 
 const FANBOX_TASTE_TAG_MAP = [
   [/巨乳|爆乳|おっぱい|乳上|big.?boob|big.?breast|busty|oppai|huge.?tit/i, "big_breasts"],
@@ -644,7 +644,7 @@ async function resolveFanboxCreatorProfile(cid, redis, warpFetch) {
   return { name: `artist_${cleanCid}`, publicId: "" };
 }
 
-const FANBOX_NOISE_RE = /(お知らせ|進捗|告知|スケジュール|ありがとう|支援のお礼|雑談|日記|更新予定|募集|アンケート|ラフ集|ボツネーム|ネーム|線画|メイキング|講座|解説|チュートリアル|announcement|schedule|thank you|commission|poll|update log|tutorial|lineart|\bwip\b|\bsketch\b|work in progress|notice|maintenance)/i;
+const FANBOX_NOISE_RE = /(お知らせ|進捗|告知|スケジュール|ありがとう|支援のお礼|雑談|日記|更新予定|募集|アンケート|ラフ集|ボツネーム|ネーム|線画|メイキング|講座|解説|チュートリアル|無料|まとめ|sample|サンプル|건전|굿즈|goods|설정화|진행중|time-?lapse|announcement|schedule|thank you|commission|poll|update log|tutorial|lineart|\bwip\b|\bsketch\b|work in progress|notice|maintenance)/i;
 const FANBOX_NSFW_TITLE_RE = /(r-?18|nsfw|hentai|lewd|nude|naked|uncensored|ecchi|sex|cum|paizuri|blowjob|ahegao|bondage|creampie|futanari|milf|boobs|pussy|dick|差分|無修正|全裸|裸|エロ|えっち|エッチ|セックス|中出し|フェラ|パイズリ|おっぱい|調教|種付け|交尾|催眠|凌辱|巨乳|爆乳|触手|アヘ顔|輪姦|痴漢|ぶっかけ|孕|ボテ腹|おまんこ|騎乗位|バック|正常位|絶頂|潮吹き|拘束|羞恥|露出|黒ギャル|人妻|ntr)/i;
 const FANBOX_EXPLICIT_FILE_RE = /(nude|naked|nsfw|r18|r-18|uncensored|sex|cum|lewd|ecchi|no_?cloth|bikini|lingerie|裸|全裸|無修正|差分|本番|中出し|事後|射精|フェラ|パイズリ|エロ|ver[2-9]|_[2-9]\.|_[1-9][0-9]\.)/i;
 const FANBOX_MALE_RE = /(yaoi|bara|bl\b|gay|ゲイ|ホモ|野郎|男同士|薔薇|男性向けではない|乙女)/i;
@@ -653,17 +653,19 @@ const FANBOX_AI_RE = /(\bai\b|ai生成|novelai|stable\s*diffusion|nai\b)/i;
 const R18_KEMONO_QUERIES = [
   "r18",
   "R-18",
-  "差分",
   "無修正",
   "全裸",
-  "エロ",
   "中出し",
   "パイズリ",
   "フェラ",
+  "エロ",
   "nsfw",
   "nude",
   "uncensored",
   "hentai",
+  "sex",
+  "cum",
+  "creampie",
 ];
 
 let fanboxPoolRefreshInFlight = false;
@@ -682,10 +684,14 @@ function scoreAttachmentFilename(att, idx, total) {
   return s;
 }
 
-export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl) {
+export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady = null) {
   if (fanboxPoolRefreshInFlight) return;
   fanboxPoolRefreshInFlight = true;
   try {
+    if (typeof waitForClipReady === "function") {
+      const ready = await waitForClipReady(60_000);
+      if (!ready) return;
+    }
     const kHeaders = {
       "User-Agent": PIXIV_UA,
       Accept: "text/css, application/json, */*",
@@ -695,13 +701,11 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
     const rawCandidates = [];
     const seenIds = new Set();
 
-    // Layer 1: Pull from spaced R-18 queries + popular fanbox posts (gentle 350ms spacing to avoid Kemono 429)
-    const batchQueries = R18_KEMONO_QUERIES.slice(0, 7);
+    // Layer 1: ONLY explicit R-18 queries (NO posts/popular, NO generic 差分!)
     const urls = [
-      "https://kemono.cr/api/v1/posts/popular",
-      ...batchQueries.map((q) => `https://kemono.cr/api/v1/posts?q=${encodeURIComponent(q)}&o=0`),
+      ...R18_KEMONO_QUERIES.slice(0, 10).map((q) => `https://kemono.cr/api/v1/posts?q=${encodeURIComponent(q)}&o=0`),
       `https://kemono.cr/api/v1/posts?q=r18&o=50`,
-      `https://kemono.cr/api/v1/posts?q=${encodeURIComponent("差分")}&o=50`,
+      `https://kemono.cr/api/v1/posts?q=nsfw&o=50`,
     ];
 
     for (const u of urls) {
@@ -719,24 +723,25 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
           }
         }
       } catch {}
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise((r) => setTimeout(r, 400));
     }
 
     const verifiedPosts = [];
+    const creatorPostCounts = new Map();
     const creatorFailCounts = new Map();
 
     for (const p of rawCandidates) {
       const cid = String(p.user || "").trim();
       if (!cid || badCreators.has(cid)) continue;
+      // Cap max 2 posts per creator in the pool so one artist can never flood the feed!
+      if ((creatorPostCounts.get(cid) || 0) >= 2) continue;
 
       const title = String(p.title || "").trim();
       const sub = String(p.substring || "").trim();
       const combinedText = `${title} ${sub}`;
 
-      // Layer 4: Strict Noise Filter (drop tutorials, sketches, schedules, polls, announcements)
       if (FANBOX_NOISE_RE.test(title)) continue;
 
-      // Collect attachments separately from p.file (p.file is almost always the SFW clothed cover!)
       const attImages = [];
       if (Array.isArray(p.attachments)) {
         for (const a of p.attachments) {
@@ -747,11 +752,8 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       }
       const coverPath = p.file?.path && isFanboxImagePath(p.file.path) ? p.file.path : null;
       const hasExplicitTitle = FANBOX_NSFW_TITLE_RE.test(combinedText);
-
-      // Drop single-image posts unless they have strong explicit R-18 title markers
       if (attImages.length === 0 && (!coverPath || !hasExplicitTitle)) continue;
 
-      // Layer 2: Smart Explicit-Slide Ordering — drop SFW teaser cover from slot 0 whenever attachments exist
       const ordered = attImages.length > 0
         ? attImages
             .map((att, idx) => ({ att, idx, score: scoreAttachmentFilename(att, idx, attImages.length) }))
@@ -761,42 +763,38 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
 
       if (!ordered.length) continue;
 
-      // Layer 3: VPS Visual NSFW Gate + Best-Slide Picker (checks up to 3 candidate slides, caches 7 days in Redis)
+      // Layer 3: HARD Neural Visual NSFW Gate (clipUsed === true REQUIRED, nsfw >= 0.72, sfw < 0.20, sketch < 0.18!)
       let bestPath = ordered[0];
       let bestNsfwScore = 0;
       let passedVisual = false;
-      const sampleSlides = ordered.slice(0, 3);
+      const sampleSlides = ordered.slice(0, 4);
 
       if (typeof scoreNsfwImage === "function") {
         for (const fp of sampleSlides) {
           const directUrl = `https://img.kemono.cr/thumbnail/data${fp}`;
           const res = await scoreNsfwImage(directUrl, redis, isSafePublicUrl);
-          if (!res.ok || res.isSketch) continue;
-          const threshold = res.clipUsed ? 0.56 : (hasExplicitTitle ? 0.34 : 0.44);
-          if (res.nsfwScore > bestNsfwScore) {
-            bestNsfwScore = res.nsfwScore;
-            bestPath = fp;
-          }
-          if (res.nsfwScore >= threshold) {
-            passedVisual = true;
+          if (!res.ok || !res.clipUsed || res.isSketch) continue;
+          if (res.nsfwScore >= 0.72 && (res.sfwScore || 0) < 0.20 && (res.sketchScore || 0) < 0.18) {
+            if (res.nsfwScore > bestNsfwScore) {
+              bestNsfwScore = res.nsfwScore;
+              bestPath = fp;
+              passedVisual = true;
+            }
           }
         }
-      } else {
-        passedVisual = hasExplicitTitle && ordered.length >= 2;
-        bestNsfwScore = 0.7;
       }
 
       if (!passedVisual) {
         const fails = (creatorFailCounts.get(cid) || 0) + 1;
         creatorFailCounts.set(cid, fails);
-        if (fails >= 3) {
+        if (fails >= 2) {
           await redis.sadd(FANBOX_BAD_CREATORS_KEY, cid).catch(() => {});
           await redis.expire(FANBOX_BAD_CREATORS_KEY, 7 * 86400).catch(() => {});
         }
         continue;
       }
 
-      // Put the highest-NSFW-score slide at index 0 & resolve real artist display name!
+      creatorPostCounts.set(cid, (creatorPostCounts.get(cid) || 0) + 1);
       const finalPaths = [bestPath, ...ordered.filter((x) => x !== bestPath)].slice(0, 18);
       const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
       const primaryMedia = toFastImg(finalPaths[0]);
@@ -822,28 +820,28 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
         isRestricted: false,
         feeRequired: 0,
         nsfwScore: bestNsfwScore,
+        clipVerified: true,
       });
 
-      if (verifiedPosts.length >= 260) break;
+      if (verifiedPosts.length >= 220) break;
     }
 
-    if (verifiedPosts.length >= 10) {
-      // Sort highest NSFW confidence first with gentle freshness mix
+    if (verifiedPosts.length >= 5) {
       verifiedPosts.sort((a, b) => (b.nsfwScore || 0) - (a.nsfwScore || 0));
-      await redis.set(FANBOX_POOL_KEY, JSON.stringify(verifiedPosts), "EX", 3600).catch(() => {});
+      await redis.set(FANBOX_POOL_KEY, JSON.stringify(verifiedPosts), "EX", 24 * 3600).catch(() => {});
     }
   } catch {} finally {
     fanboxPoolRefreshInFlight = false;
   }
 }
 
-export function startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl) {
+export function startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady = null) {
   setTimeout(() => {
-    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
-  }, 5000);
+    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady).catch(() => {});
+  }, 4000);
   setInterval(() => {
-    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
-  }, 10 * 60 * 1000);
+    refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady).catch(() => {});
+  }, 15 * 60 * 1000);
 }
 
 export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = null, isSafePublicUrl = null) {
@@ -929,54 +927,19 @@ export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = 
     const page = Math.max(1, Number(body?.page || 1));
     const pageSize = 24;
 
-    // Layer 5: <20ms instant read from pre-curated Strictly-NSFW Redis pool!
+    // Layer 5: <20ms instant read from pre-curated Neural-Verified Strictly-NSFW Redis pool!
     let poolRaw = await redis.get(FANBOX_POOL_KEY).catch(() => null);
     if (!poolRaw) {
-      // First-boot warm: trigger background build AND do a fast 1-query R-18 fallback right now
-      refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl).catch(() => {});
-      const kHeaders = { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" };
-      const fastPosts = [];
-      try {
-        const kr = await warpFetch(`https://kemono.cr/api/v1/posts?q=r18&o=${(page - 1) * 50}`, { headers: kHeaders, timeoutMs: 8000 });
-        if (kr.ok) {
-          const kj = await kr.json().catch(() => null);
-          const arr = Array.isArray(kj?.posts) ? kj.posts : [];
-          for (const p of arr) {
-            if (!p || !p.id || p.service !== "fanbox") continue;
-            if (FANBOX_NOISE_RE.test(String(p.title || ""))) continue;
-            const attImgs = (Array.isArray(p.attachments) ? p.attachments : []).filter((a) => a?.path && isFanboxImagePath(a.path)).map((a) => a.path);
-            const imgs = attImgs.length ? attImgs : (p.file?.path && isFanboxImagePath(p.file.path) ? [p.file.path] : []);
-            if (!imgs.length) continue;
-            const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
-            const cid = String(p.user || "fanbox_creator");
-            fastPosts.push({
-              id: `fanbox_${p.id}`,
-              postId: String(p.id),
-              title: String(p.title || "").trim() || "FANBOX R-18",
-              author: `creator_${cid}`,
-              creatorId: cid,
-              upvotes: 0,
-              mediaType: "image",
-              mediaUrl: toFastImg(imgs[0]),
-              posterUrl: toFastImg(imgs[0]),
-              thumbnailUrl: toFastImg(imgs[0]),
-              albumUrls: imgs.slice(0, 18).map(toFastImg),
-              sourceUrl: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
-              permalink: `https://www.fanbox.cc/@${cid}/posts/${p.id}`,
-              createdUtc: p.published || null,
-              tags: ["fanbox", "r18", "nsfw"],
-              isRestricted: false,
-              feeRequired: 0,
-            });
-          }
-        }
-      } catch {}
-      return {
-        ok: true,
-        posts: fastPosts,
-        nextCursor: fastPosts.length >= 6 ? String(page + 1) : null,
-        nextPage: fastPosts.length >= 6 ? String(page + 1) : null,
-      };
+      // Cold boot: trigger neural pool build and wait up to 8s for first verified batch (never leak unscored SFW!)
+      refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, null).catch(() => {});
+      for (let i = 0; i < 8; i++) {
+        await new Promise((r) => setTimeout(r, 1000));
+        poolRaw = await redis.get(FANBOX_POOL_KEY).catch(() => null);
+        if (poolRaw) break;
+      }
+      if (!poolRaw) {
+        return { ok: true, posts: [], nextCursor: null, nextPage: null, warming: true };
+      }
     }
 
     let pool = [];

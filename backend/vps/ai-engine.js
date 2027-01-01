@@ -333,24 +333,42 @@ export async function rankBatchWithAI(items, prefs, redis, isSafePublicUrl) {
 // ============================================================================
 
 const NSFW_VISUAL_PROMPTS = [
-  { key: "explicit_nsfw", text: "explicit hentai pornography, nude anime girl, bare breasts, exposed genitals, sexual intercourse, nsfw" },
-  { key: "ecchi_nude", text: "nude erotic anime illustration, naked body, topless, lingerie, lewd pose, hentai art" },
-  { key: "sfw_clothed", text: "fully clothed anime character portrait, normal clothes, safe for work illustration, sfw" },
-  { key: "sketch_banner", text: "black and white pencil sketch, rough lineart, text announcement banner, schedule chart, logo" },
+  { key: "explicit_nsfw", text: "explicit hentai pornography, nude anime girl, bare breasts, exposed nipples, exposed pussy, sexual intercourse, nsfw" },
+  { key: "ecchi_nude", text: "naked erotic anime girl, topless, nude body, lewd explicit hentai art" },
+  { key: "sfw_clothed", text: "fully clothed anime character portrait, wearing normal clothes, safe for work anime illustration, cute character" },
+  { key: "sketch_banner", text: "black and white pencil sketch, rough lineart, text announcement banner, goods merchandise, chibi character sheet" },
 ];
 
+export async function waitForClipReady(maxWaitMs = 45000) {
+  warmUpAI();
+  const start = Date.now();
+  while (!clipState.ready && Date.now() - start < maxWaitMs) {
+    if (clipState.failed && !clipState.loading) return false;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return clipState.ready;
+}
+
 export async function scoreNsfwImage(url, redis, isSafePublicUrl) {
-  if (!url || !isSafePublicUrl(url)) return { ok: false, nsfwScore: 0, isSketch: true, clipUsed: false };
-  const hash = crypto.createHash("sha256").update(`nsfw:${url}`).digest("hex").slice(0, 24);
-  const cacheKey = `fb:nsfw_v1:${hash}`;
+  if (!url || !isSafePublicUrl(url)) return { ok: false, nsfwScore: 0, sfwScore: 1, sketchScore: 1, isSketch: true, clipUsed: false };
+  const hash = crypto.createHash("sha256").update(`nsfw_v2:${url}`).digest("hex").slice(0, 24);
+  const cacheKey = `fb:nsfw_v2:${hash}`;
   try {
     const cached = await redis.get(cacheKey).catch(() => null);
-    if (cached) return JSON.parse(cached);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (parsed.clipUsed) return parsed;
+    }
   } catch {}
 
-  // Fetch image with Referer support (including kemono.cr)
+  // Real neural model is REQUIRED for strict NSFW verification (never fall back to skin-tone heuristic!)
+  if (!clipState.ready || !clipState.classifier || !clipState.RawImage) {
+    warmUpAI();
+    return { ok: false, nsfwScore: 0, sfwScore: 1, sketchScore: 0, isSketch: false, clipUsed: false };
+  }
+
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
+  const timer = setTimeout(() => ctrl.abort(), 6000);
   let buf = null;
   try {
     const hdrs = {
@@ -373,11 +391,10 @@ export async function scoreNsfwImage(url, redis, isSafePublicUrl) {
   } catch {} finally {
     clearTimeout(timer);
   }
-  if (!buf) return { ok: false, nsfwScore: 0, isSketch: false, clipUsed: false };
+  if (!buf) return { ok: false, nsfwScore: 0, sfwScore: 1, sketchScore: 0, isSketch: false, clipUsed: false };
 
-  // Fast <5ms sharp pixel analysis: detect white-background sketches, monochrome lineart, and skin-tone ratio
+  // Fast <5ms sharp sketch/banner check
   let isSketch = false;
-  let skinRatio = 0;
   try {
     const { data, info } = await sharp(buf)
       .resize(64, 64, { fit: "fill" })
@@ -387,60 +404,51 @@ export async function scoreNsfwImage(url, redis, isSafePublicUrl) {
     const pxCount = info.width * info.height;
     let whitePx = 0;
     let grayPx = 0;
-    let skinPx = 0;
     for (let i = 0; i < data.length; i += 3) {
       const r = data[i], g = data[i + 1], b = data[i + 2];
-      const maxC = Math.max(r, g, b);
-      const minC = Math.min(r, g, b);
-      const sat = maxC - minC;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
       if (r >= 240 && g >= 240 && b >= 240) whitePx++;
       if (sat <= 12) grayPx++;
-      // Warm anime/real skin tone band (peach/pink/tan flesh)
-      if (r >= 175 && g >= 115 && b >= 95 && r > g && g >= b - 12 && (r - b) >= 18 && (r - b) <= 105) {
-        skinPx++;
-      }
     }
-    const whiteFrac = whitePx / pxCount;
-    const grayFrac = grayPx / pxCount;
-    skinRatio = skinPx / pxCount;
-    if (whiteFrac >= 0.72 || grayFrac >= 0.84) {
+    if (whitePx / pxCount >= 0.70 || grayPx / pxCount >= 0.82) {
       isSketch = true;
     }
   } catch {}
 
-  let nsfwScore = isSketch ? 0.05 : Math.min(0.85, 0.25 + skinRatio * 1.45);
-  let clipUsed = false;
-
-  if (!isSketch && clipState.ready && clipState.classifier && clipState.RawImage) {
-    try {
-      const jpegBuf = await sharp(buf)
-        .resize(224, 224, { fit: "cover" })
-        .jpeg({ quality: 80 })
-        .toBuffer();
-      const blob = new Blob([jpegBuf], { type: "image/jpeg" });
-      const rawImg = await clipState.RawImage.fromBlob(blob);
-      const labels = NSFW_VISUAL_PROMPTS.map((p) => p.text);
-      const preds = await clipState.classifier(rawImg, labels);
-      const s = {};
-      for (const p of preds || []) {
-        const found = NSFW_VISUAL_PROMPTS.find((vp) => vp.text === p.label);
-        if (found) s[found.key] = Number(p.score || 0);
-      }
-      const nsfw = (s.explicit_nsfw || 0) + (s.ecchi_nude || 0);
-      const sfw = (s.sfw_clothed || 0) + (s.sketch_banner || 0);
-      if ((s.sketch_banner || 0) >= 0.38) isSketch = true;
-      nsfwScore = nsfw / Math.max(0.001, nsfw + sfw);
-      clipUsed = true;
-    } catch {}
+  if (isSketch) {
+    const out = { ok: true, nsfwScore: 0, sfwScore: 0.2, sketchScore: 0.95, isSketch: true, clipUsed: true };
+    await redis.set(cacheKey, JSON.stringify(out), "EX", 7 * 86400).catch(() => {});
+    return out;
   }
 
-  const out = {
-    ok: true,
-    nsfwScore: Number(nsfwScore.toFixed(3)),
-    skinRatio: Number(skinRatio.toFixed(3)),
-    isSketch,
-    clipUsed,
-  };
-  await redis.set(cacheKey, JSON.stringify(out), "EX", 7 * 86400).catch(() => {});
-  return out;
+  try {
+    const jpegBuf = await sharp(buf)
+      .resize(224, 224, { fit: "cover" })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    const blob = new Blob([jpegBuf], { type: "image/jpeg" });
+    const rawImg = await clipState.RawImage.fromBlob(blob);
+    const labels = NSFW_VISUAL_PROMPTS.map((p) => p.text);
+    const preds = await clipState.classifier(rawImg, labels);
+    const s = {};
+    for (const p of preds || []) {
+      const found = NSFW_VISUAL_PROMPTS.find((vp) => vp.text === p.label);
+      if (found) s[found.key] = Number(p.score || 0);
+    }
+    const nsfw = (s.explicit_nsfw || 0) + (s.ecchi_nude || 0);
+    const sfwScore = s.sfw_clothed || 0;
+    const sketchScore = s.sketch_banner || 0;
+    const out = {
+      ok: true,
+      nsfwScore: Number(nsfw.toFixed(3)),
+      sfwScore: Number(sfwScore.toFixed(3)),
+      sketchScore: Number(sketchScore.toFixed(3)),
+      isSketch: sketchScore >= 0.20,
+      clipUsed: true,
+    };
+    await redis.set(cacheKey, JSON.stringify(out), "EX", 7 * 86400).catch(() => {});
+    return out;
+  } catch {
+    return { ok: false, nsfwScore: 0, sfwScore: 1, sketchScore: 0, isSketch: false, clipUsed: false };
+  }
 }

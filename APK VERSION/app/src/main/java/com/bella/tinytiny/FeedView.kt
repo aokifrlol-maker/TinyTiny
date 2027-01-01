@@ -416,6 +416,93 @@ fun FeedView(
     }
 }
 
+private class ReelCellState(gif: Gif, hd: Boolean) {
+    var userPaused by mutableStateOf(false)
+    var showHeart by mutableStateOf(false)
+    var skipIndicator by mutableStateOf<Int?>(null)
+    var isHolding by mutableStateOf(false)
+    var speedLocked2x by mutableStateOf(false)
+    var isScrubbing by mutableStateOf(false)
+    var scrubStartSec by mutableDoubleStateOf(0.0)
+    var scrubTargetSec by mutableDoubleStateOf(0.0)
+    var scrubDurationSec by mutableDoubleStateOf(1.0)
+    var scrubPreview by mutableStateOf<Bitmap?>(null)
+    var showMoreSheet by mutableStateOf(false)
+
+    var albumItems by mutableStateOf(MediaMetaRegistry.albumItems(gif.id))
+    var albumIndex by mutableIntStateOf(0)
+    var resolvedUrls by mutableStateOf(gif.allVideoURLs(hd))
+    var resolvingLongVideo by mutableStateOf(false)
+    var forceRefreshResolve by mutableStateOf(false)
+    var urlIndex by mutableIntStateOf(0)
+    var useReferer by mutableStateOf(true)
+    var retryToken by mutableIntStateOf(0)
+    var triedFaststartFallback by mutableStateOf(false)
+    var slideFallbacks by mutableStateOf<List<String>>(emptyList())
+    var isBuffering by mutableStateOf(false)
+    var isFirstFrameRendered by mutableStateOf(false)
+    var playbackFailed by mutableStateOf(false)
+    var localFitOverride by mutableStateOf<Boolean?>(null)
+    var loadOriginalHd by mutableStateOf(false)
+
+    fun setAlbumSlide(nextIdx: Int) {
+        if (nextIdx == albumIndex) return
+        albumIndex = nextIdx
+        forceRefreshResolve = false
+        urlIndex = 0
+        useReferer = true
+        retryToken = 0
+        triedFaststartFallback = false
+        slideFallbacks = emptyList()
+        isBuffering = false
+        isFirstFrameRendered = false
+        playbackFailed = false
+    }
+
+    fun resetForRetry(gif: Gif) {
+        playbackFailed = false
+        if (gif.isLongVideoPost || gif.isRule34VideoPost) {
+            resolvedUrls = emptyList()
+            forceRefreshResolve = true
+        }
+        slideFallbacks = emptyList()
+        triedFaststartFallback = false
+        urlIndex = 0
+        useReferer = true
+        isFirstFrameRendered = false
+        retryToken += 1
+    }
+
+    fun advanceOrFail(gif: Gif, activeVideoUrl: String?, activeCandidates: List<String>) {
+        val isVpsUrl = activeVideoUrl != null && activeVideoUrl.startsWith(LicenseManager.DEFAULT_SERVER_URL)
+        if (useReferer && activeVideoUrl != null && !activeVideoUrl.startsWith("file://") && !isVpsUrl) {
+            useReferer = false
+        } else if (urlIndex + 1 < activeCandidates.size) {
+            urlIndex += 1
+            useReferer = true
+        } else if (!triedFaststartFallback) {
+            val fsCandidate = activeCandidates
+                .map { Gif.unwrapProxyUrl(it) }
+                .firstOrNull { isFaststartFallbackCandidate(it, gif) }
+            if (fsCandidate != null) {
+                val fsUrl = "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/faststart?url=${URLEncoder.encode(fsCandidate, "UTF-8")}"
+                triedFaststartFallback = true
+                if (!activeCandidates.contains(fsUrl)) {
+                    slideFallbacks = slideFallbacks + fsUrl
+                    urlIndex = activeCandidates.size
+                    useReferer = true
+                } else {
+                    playbackFailed = true
+                }
+            } else {
+                playbackFailed = true
+            }
+        } else {
+            playbackFailed = true
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class, UnstableApi::class)
 @Composable
 fun GoonedReelCell(
@@ -444,8 +531,7 @@ fun GoonedReelCell(
 ) {
     val ctx = LocalContext.current
     val activity = ctx as? Activity
-    val config = LocalConfiguration.current
-    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val userData by UserStore.shared.data.collectAsState()
@@ -453,74 +539,46 @@ fun GoonedReelCell(
     val downloadProgressMap by OfflineManager.downloadProgress.collectAsState()
     val collapsed = userData.settings.controlsCollapsed || isLandscape
 
-    var userPaused by remember(gif.id) { mutableStateOf(false) }
-    var showHeart by remember(gif.id) { mutableStateOf(false) }
-    var skipIndicator by remember(gif.id) { mutableStateOf<Int?>(null) }
-    var isHolding by remember(gif.id) { mutableStateOf(false) }
-    var speedLocked2x by remember(gif.id) { mutableStateOf(false) }
-    var isScrubbing by remember(gif.id) { mutableStateOf(false) }
-    var scrubStartSec by remember(gif.id) { mutableDoubleStateOf(0.0) }
-    var scrubTargetSec by remember(gif.id) { mutableDoubleStateOf(0.0) }
-    var scrubDurationSec by remember(gif.id) { mutableDoubleStateOf(1.0) }
-    var scrubPreview by remember(gif.id) { mutableStateOf<Bitmap?>(null) }
-    var showMoreSheet by remember(gif.id) { mutableStateOf(false) }
-    var showSortMenu by remember(gif.id) { mutableStateOf(false) }
-
-    var albumItems by remember(gif.id) { mutableStateOf(MediaMetaRegistry.albumItems(gif.id)) }
-    var albumIndex by remember(gif.id) { mutableIntStateOf(0) }
-    var resolvedUrls by remember(gif.id, userData.settings.hd) { mutableStateOf(gif.allVideoURLs(userData.settings.hd)) }
-    var resolvingLongVideo by remember(gif.id) { mutableStateOf(false) }
-    var forceRefreshResolve by remember(gif.id, albumIndex) { mutableStateOf(false) }
-    var urlIndex by remember(gif.id, albumIndex) { mutableIntStateOf(0) }
-    var useReferer by remember(gif.id, albumIndex, urlIndex) { mutableStateOf(true) }
-    var retryToken by remember(gif.id, albumIndex) { mutableIntStateOf(0) }
-    var triedFaststartFallback by remember(gif.id, albumIndex, retryToken) { mutableStateOf(false) }
-    var slideFallbacks by remember(gif.id, albumIndex, retryToken) { mutableStateOf<List<String>>(emptyList()) }
-    var isBuffering by remember(gif.id, albumIndex) { mutableStateOf(false) }
-    var isFirstFrameRendered by remember(gif.id, albumIndex, urlIndex, retryToken) { mutableStateOf(false) }
-    var playbackFailed by remember(gif.id, albumIndex) { mutableStateOf(false) }
-    var localFitOverride by remember(gif.id) { mutableStateOf<Boolean?>(null) }
-    var loadOriginalHd by remember(gif.id) { mutableStateOf(false) }
-
-    LaunchedEffect(userPaused, showMoreSheet) {
-        onPausedOrSheetChanged(userPaused || showMoreSheet)
+    val state = remember(gif.id) { ReelCellState(gif, userData.settings.hd) }
+    LaunchedEffect(gif.id, userData.settings.hd) {
+        val nextUrls = gif.allVideoURLs(userData.settings.hd)
+        if (nextUrls.isNotEmpty() && state.resolvedUrls != nextUrls) {
+            state.resolvedUrls = nextUrls
+        }
     }
 
-    // Smart Fill Screen: only fill portrait videos (aspect < 0.68) by default so landscape videos aren't cropped
+    LaunchedEffect(state.userPaused, state.showMoreSheet) {
+        onPausedOrSheetChanged(state.userPaused || state.showMoreSheet)
+    }
+
     val defaultFill = (userData.settings.fillScreen || !userData.settings.videoFitScreen) && (gif.knownAspect?.let { it < 0.68 } ?: true)
-    val effectiveFill = localFitOverride ?: defaultFill
+    val effectiveFill = state.localFitOverride ?: defaultFill
 
     val autoScrollState = rememberUpdatedState(userData.settings.autoScroll)
     val playToEndState = rememberUpdatedState(userData.settings.playVideosToEnd)
     val onAutoScrollNextState = rememberUpdatedState(onAutoScrollNext)
 
-    LaunchedEffect(gif.id, retryToken) {
-        if (gif.isLongVideoPost && (resolvedUrls.isEmpty() || forceRefreshResolve)) {
-            val shouldForce = forceRefreshResolve
-            forceRefreshResolve = false
-            resolvingLongVideo = true
+    LaunchedEffect(gif.id, state.retryToken) {
+        if (gif.isLongVideoPost && (state.resolvedUrls.isEmpty() || state.forceRefreshResolve)) {
+            val shouldForce = state.forceRefreshResolve
+            state.forceRefreshResolve = false
+            state.resolvingLongVideo = true
             val urls = LongVideoAPI.resolvePlayableURLs(gif, forceRefresh = shouldForce)
-            if (urls.isNotEmpty()) resolvedUrls = urls
+            if (urls.isNotEmpty()) state.resolvedUrls = urls
             val album = MediaMetaRegistry.albumItems(gif.id)
-            if (album.isNotEmpty()) albumItems = album
-            resolvingLongVideo = false
-            if (urls.isEmpty() && album.isEmpty()) playbackFailed = true
-        } else if (gif.isRule34VideoPost && (resolvedUrls.isEmpty() || forceRefreshResolve)) {
-            // R2: Lazy MP4 resolution for rule34video.com
-            val shouldForce = forceRefreshResolve
-            forceRefreshResolve = false
-            resolvingLongVideo = true
+            if (album.isNotEmpty()) state.albumItems = album
+            state.resolvingLongVideo = false
+            if (urls.isEmpty() && album.isEmpty()) state.playbackFailed = true
+        } else if (gif.isRule34VideoPost && (state.resolvedUrls.isEmpty() || state.forceRefreshResolve)) {
+            val shouldForce = state.forceRefreshResolve
+            state.forceRefreshResolve = false
+            state.resolvingLongVideo = true
             val urls = Rule34VideoAPI.resolvePlayableURLs(gif, forceRefresh = shouldForce)
-            if (urls.isNotEmpty()) {
-                resolvedUrls = urls
-            } else {
-                playbackFailed = true
-            }
-            resolvingLongVideo = false
+            if (urls.isNotEmpty()) state.resolvedUrls = urls else state.playbackFailed = true
+            state.resolvingLongVideo = false
         }
     }
 
-    // Predictive VPS RAM-disk pre-warming for the next 2 clips once current page settles
     LaunchedEffect(gif.id, isCurrentPage) {
         if (!isCurrentPage || nextItems.isEmpty()) return@LaunchedEffect
         delay(250)
@@ -548,21 +606,21 @@ fun GoonedReelCell(
         }
     }
 
-    val currentAlbumItem = albumItems.getOrNull(albumIndex)
+    val currentAlbumItem = state.albumItems.getOrNull(state.albumIndex)
     val isShowingImage = currentAlbumItem?.let { !it.isVideo } ?: gif.isImage
 
     LaunchedEffect(isActive, gif.id, isShowingImage, userData.settings.autoScroll, userData.settings.autoScrollDelay, userData.settings.playVideosToEnd) {
         if (!isActive || !userData.settings.autoScroll) return@LaunchedEffect
         if (isShowingImage || !userData.settings.playVideosToEnd) {
             delay(maxOf(3, userData.settings.autoScrollDelay) * 1000L)
-            if (isActive && !userPaused && !isScrubbing) onAutoScrollNextState.value()
+            if (isActive && !state.userPaused && !state.isScrubbing) onAutoScrollNextState.value()
         }
     }
 
-    val activeDownloadGif = remember(gif.id, albumIndex, albumItems) {
-        if (albumItems.size > 1 && currentAlbumItem != null) {
+    val activeDownloadGif = remember(gif.id, state.albumIndex, state.albumItems) {
+        if (state.albumItems.size > 1 && currentAlbumItem != null) {
             gif.copy(
-                id = "${gif.id}_slide_$albumIndex",
+                id = "${gif.id}_slide_${state.albumIndex}",
                 mediaType = if (currentAlbumItem.isVideo) "video" else "image",
                 mediaUrl = currentAlbumItem.url,
                 muxedUrl = if (currentAlbumItem.isVideo) currentAlbumItem.url else null,
@@ -571,14 +629,14 @@ fun GoonedReelCell(
         } else gif
     }
 
-    val activeCandidates = remember(gif.id, albumIndex, albumItems.size, currentAlbumItem?.url, resolvedUrls, slideFallbacks) {
-        if (albumItems.size > 1 && currentAlbumItem != null && currentAlbumItem.isVideo) {
-            (listOf(currentAlbumItem.url) + slideFallbacks).distinct()
+    val activeCandidates = remember(gif.id, state.albumIndex, state.albumItems.size, currentAlbumItem?.url, state.resolvedUrls, state.slideFallbacks) {
+        if (state.albumItems.size > 1 && currentAlbumItem != null && currentAlbumItem.isVideo) {
+            (listOf(currentAlbumItem.url) + state.slideFallbacks).distinct()
         } else {
-            (resolvedUrls.ifEmpty { listOfNotNull(currentAlbumItem?.takeIf { it.isVideo }?.url) } + slideFallbacks).distinct()
+            (state.resolvedUrls.ifEmpty { listOfNotNull(currentAlbumItem?.takeIf { it.isVideo }?.url) } + state.slideFallbacks).distinct()
         }
     }
-    val rawActiveVideoUrl = activeCandidates.getOrNull(urlIndex)
+    val rawActiveVideoUrl = activeCandidates.getOrNull(state.urlIndex)
     val activeVideoUrl = remember(
         rawActiveVideoUrl,
         userData.settings.privacyMediaProxy,
@@ -588,186 +646,38 @@ fun GoonedReelCell(
         rawActiveVideoUrl?.let { MediaRoutingPrefs.routeVideoUrl(it) }
     }
 
-    fun advanceOrFail() {
-        val currentUrl = activeVideoUrl
-        val isVpsUrl = currentUrl != null && currentUrl.startsWith(LicenseManager.DEFAULT_SERVER_URL)
-        if (useReferer && currentUrl != null && !currentUrl.startsWith("file://") && !isVpsUrl) {
-            // Pass 2: retry same URL without Referer header (fixes CDNs that reject Referer)
-            useReferer = false
-        } else if (urlIndex + 1 < activeCandidates.size) {
-            urlIndex += 1
-            useReferer = true
-        } else if (!triedFaststartFallback) {
-            val fsCandidate = activeCandidates
-                .map { Gif.unwrapProxyUrl(it) }
-                .firstOrNull { isFaststartFallbackCandidate(it, gif) }
-            if (fsCandidate != null) {
-                val fsUrl = "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/faststart?url=${URLEncoder.encode(fsCandidate, "UTF-8")}"
-                triedFaststartFallback = true
-                if (!activeCandidates.contains(fsUrl)) {
-                    slideFallbacks = slideFallbacks + fsUrl
-                    urlIndex = activeCandidates.size
-                    useReferer = true
-                } else {
-                    playbackFailed = true
-                }
-            } else {
-                playbackFailed = true
-            }
-        } else {
-            playbackFailed = true
-        }
-    }
-
-    // Build ExoPlayer keyed on isCurrentPage + albumIndex + urlIndex so Share/Settings pause instead of destroying,
-    // while album slide switches & advanceOrFail() cleanly reload the player!
-    val exoPlayer = remember(gif.id, albumIndex, urlIndex, activeVideoUrl, isCurrentPage, useReferer, retryToken) {
+    val exoPlayer = remember(gif.id, state.albumIndex, state.urlIndex, activeVideoUrl, isCurrentPage, state.useReferer, state.retryToken) {
         if (!isCurrentPage || activeVideoUrl == null || isShowingImage) null
-        else {
-            val isLocal = activeVideoUrl.startsWith("file://")
-            val rawLower = (rawActiveVideoUrl ?: activeVideoUrl).lowercase()
-            val isHls = rawLower.substringBefore('?').endsWith(".m3u8") ||
-                rawLower.contains("hlsplaylist.m3u8") ||
-                rawLower.contains("master.m3u8") ||
-                activeVideoUrl.contains(".m3u8", ignoreCase = true)
-            val dynamicClient = if (useReferer) SharedExoClients.withReferer else SharedExoClients.noReferer
-            val okFactory = OkHttpDataSource.Factory(dynamicClient)
-            val baseFactory = DefaultDataSource.Factory(ctx, okFactory)
-            val dataSourceFactory = if (isLocal || isHls) {
-                baseFactory
-            } else {
-                CacheDataSource.Factory()
-                    .setCache(FapFeedApplication.mediaSimpleCache)
-                    .setCacheKeyFactory(mediaCacheKeyFactory)
-                    .setUpstreamDataSourceFactory(baseFactory)
-                    .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            }
-
-            val uri = Uri.parse(activeVideoUrl)
-            val mediaItem = MediaItem.Builder()
-                .setUri(uri)
-                .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
-                .build()
-
-            val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(2_500, 15_000, 450, 1_000)
-                .build()
-            val audioAttrs = androidx.media3.common.AudioAttributes.Builder()
-                .setUsage(androidx.media3.common.C.USAGE_MEDIA)
-                .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build()
-
-            val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(ctx).apply {
-                parameters = buildUponParameters()
-                    .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, false)
-                    .setPreferredAudioLanguages("en", "und")
-                    .build()
-            }
-
-            ExoPlayer.Builder(ctx)
-                .setTrackSelector(trackSelector)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-                .setLoadControl(loadControl)
-                .setAudioAttributes(audioAttrs, !userData.settings.muted)
-                .setHandleAudioBecomingNoisy(true)
-                .build().apply {
-                    repeatMode = if (autoScrollState.value && playToEndState.value) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
-                    setMediaItem(mediaItem)
-                    prepare()
-                }
-        }
+        else buildReelExoPlayer(
+            ctx = ctx,
+            activeVideoUrl = activeVideoUrl,
+            rawActiveVideoUrl = rawActiveVideoUrl,
+            useReferer = state.useReferer,
+            muted = userData.settings.muted,
+            autoScroll = autoScrollState.value,
+            playToEnd = playToEndState.value
+        )
     }
 
     LaunchedEffect(exoPlayer) {
         if (exoPlayer != null) {
-            playbackFailed = false
-            isFirstFrameRendered = false
+            state.playbackFailed = false
+            state.isFirstFrameRendered = false
         }
     }
 
-    // Decoupled DisposableEffect — ONLY keyed on exoPlayer so settings toggles NEVER release active player!
-    DisposableEffect(exoPlayer) {
-        val listener = if (exoPlayer != null) {
-            object : Player.Listener {
-                override fun onRenderedFirstFrame() {
-                    isFirstFrameRendered = true
-                    isBuffering = false
-                    playbackFailed = false
-                }
-
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (videoSize.width > 0 && videoSize.height > 0) {
-                        playbackFailed = false
-                    }
-                }
-
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    isBuffering = playbackState == Player.STATE_BUFFERING
-                    if (playbackState == Player.STATE_READY) playbackFailed = false
-                    if (playbackState == Player.STATE_ENDED) {
-                        // A1: Only fire loop signal on STATE_ENDED when REPEAT_MODE_OFF (auto-scroll), never double-firing with AUTO_TRANSITION
-                        if (exoPlayer.repeatMode == Player.REPEAT_MODE_OFF && !autoScrollState.value) {
-                            UserStore.shared.recordLoopSignal(gif)
-                        }
-                        if (isActive && autoScrollState.value && playToEndState.value) {
-                            onAutoScrollNextState.value()
-                        }
-                    }
-                }
-
-                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) {
-                        UserStore.shared.recordLoopSignal(gif)
-                    }
-                }
-
-                override fun onPlayerError(error: PlaybackException) {
-                    isBuffering = false
-                    advanceOrFail()
-                }
-            }.also { exoPlayer.addListener(it) }
-        } else null
-        onDispose {
-            if (listener != null) exoPlayer?.removeListener(listener)
-            exoPlayer?.release()
-        }
-    }
-
-    // Stall watchdog: 8.5s for direct MP4s (gives non-faststart moov-at-EOF time to seek), 10s for VPS-transcoded/proxied streams
-    LaunchedEffect(exoPlayer, activeVideoUrl, isActive, isFirstFrameRendered, userPaused, playbackFailed) {
-        if (exoPlayer != null && isActive && !isFirstFrameRendered && !userPaused && !playbackFailed) {
-            val isVpsTransform = activeVideoUrl?.contains("/v1/media/", ignoreCase = true) == true ||
-                activeVideoUrl?.contains("/v1/pixiv/ugoira", ignoreCase = true) == true
-            delay(if (isVpsTransform) 10_000L else 8_500L)
-            if (isActive && !isFirstFrameRendered && !userPaused && !playbackFailed) {
-                advanceOrFail()
-            }
-        }
-    }
-
-    LaunchedEffect(exoPlayer, isActive, userPaused, isScrubbing, showMoreSheet, userData.settings.autoScroll, userData.settings.playVideosToEnd) {
-        if (exoPlayer != null) {
-            exoPlayer.repeatMode = if (userData.settings.autoScroll && userData.settings.playVideosToEnd) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
-            exoPlayer.playWhenReady = isActive && !userPaused && !isScrubbing && !showMoreSheet
-        }
-    }
-
-    LaunchedEffect(exoPlayer, userData.settings.muted) {
-        if (exoPlayer != null) {
-            val audioAttrs = androidx.media3.common.AudioAttributes.Builder()
-                .setUsage(androidx.media3.common.C.USAGE_MEDIA)
-                .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
-                .build()
-            exoPlayer.setAudioAttributes(audioAttrs, !userData.settings.muted)
-            exoPlayer.volume = if (userData.settings.muted) 0f else 1f
-        }
-    }
-
-    LaunchedEffect(exoPlayer, isHolding, speedLocked2x) {
-        if (exoPlayer != null) {
-            exoPlayer.setPlaybackSpeed(if (isHolding || speedLocked2x) 2.0f else 1.0f)
-        }
-    }
+    ReelPlayerEffects(
+        gif = gif,
+        state = state,
+        exoPlayer = exoPlayer,
+        activeVideoUrl = activeVideoUrl,
+        isActive = isActive,
+        muted = userData.settings.muted,
+        autoScroll = userData.settings.autoScroll,
+        playVideosToEnd = userData.settings.playVideosToEnd,
+        onAdvanceOrFail = { state.advanceOrFail(gif, activeVideoUrl, activeCandidates) },
+        onAutoScrollNext = { onAutoScrollNextState.value() }
+    )
 
     val durationSec = remember(gif.id, exoPlayer) { gif.duration ?: 1.0 }
 
@@ -778,10 +688,10 @@ fun GoonedReelCell(
             .pointerInput(gif.id, isShowingImage, exoPlayer) {
                 detectTapGestures(
                     onTap = {
-                        if (speedLocked2x) {
-                            speedLocked2x = false
+                        if (state.speedLocked2x) {
+                            state.speedLocked2x = false
                         } else if (!isShowingImage) {
-                            userPaused = !userPaused
+                            state.userPaused = !state.userPaused
                         }
                     },
                     onDoubleTap = { offset ->
@@ -791,8 +701,8 @@ fun GoonedReelCell(
                                 val step = if (gif.isLongVideoPost) 10 else 5
                                 exoPlayer?.let { p -> p.seekTo((p.currentPosition - step * 1000L).coerceAtLeast(0L)) }
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                skipIndicator = -step
-                                scope.launch { delay(650); skipIndicator = null }
+                                state.skipIndicator = -step
+                                scope.launch { delay(650); state.skipIndicator = null }
                             }
                             !isShowingImage && offset.x > w * 0.70f -> {
                                 val step = if (gif.isLongVideoPost) 10 else 5
@@ -801,20 +711,19 @@ fun GoonedReelCell(
                                     p.seekTo(if (p.duration > 0L) target.coerceAtMost(p.duration) else target)
                                 }
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                skipIndicator = step
-                                scope.launch { delay(650); skipIndicator = null }
+                                state.skipIndicator = step
+                                scope.launch { delay(650); state.skipIndicator = null }
                             }
                             else -> {
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 UserStore.shared.like(gif)
-                                showHeart = true
-                                scope.launch { delay(750); showHeart = false }
+                                state.showHeart = true
+                                scope.launch { delay(750); state.showHeart = false }
                             }
                         }
                     }
                 )
             }
-            // CRITICAL FIX: include exoPlayer in pointerInput keys so pre-composed pages bind gestures once active!
             .pointerInput(gif.id, isShowingImage, activeVideoUrl, exoPlayer) {
                 var totalDx = 0f
                 var totalDy = 0f
@@ -826,7 +735,7 @@ fun GoonedReelCell(
                         totalDx = 0f
                         totalDy = 0f
                         scrubbing = false
-                        isHolding = true
+                        state.isHolding = true
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     },
                     onDrag = { change, dragAmount ->
@@ -836,28 +745,28 @@ fun GoonedReelCell(
                         if (!isShowingImage && exoPlayer != null) {
                             if (!scrubbing && kotlin.math.abs(totalDx) > 14f && kotlin.math.abs(totalDx) > kotlin.math.abs(totalDy)) {
                                 scrubbing = true
-                                isHolding = false
-                                isScrubbing = true
+                                state.isHolding = false
+                                state.isScrubbing = true
                                 val dur = (exoPlayer.duration.takeIf { it > 0 }?.div(1000.0) ?: durationSec).coerceAtLeast(1.0)
                                 val cur = (exoPlayer.currentPosition / 1000.0).coerceIn(0.0, dur)
-                                scrubDurationSec = dur
-                                scrubStartSec = cur
-                                scrubTargetSec = cur
+                                state.scrubDurationSec = dur
+                                state.scrubStartSec = cur
+                                state.scrubTargetSec = cur
                             } else if (!scrubbing && totalDy > 28f) {
-                                speedLocked2x = true
+                                state.speedLocked2x = true
                             }
                             if (scrubbing) {
-                                val span = minOf(scrubDurationSec, 90.0)
+                                val span = minOf(state.scrubDurationSec, 90.0)
                                 val delta = (totalDx / size.width.toFloat().coerceAtLeast(1f)) * span
-                                val target = (scrubStartSec + delta).coerceIn(0.0, scrubDurationSec)
-                                scrubTargetSec = target
+                                val target = (state.scrubStartSec + delta).coerceIn(0.0, state.scrubDurationSec)
+                                state.scrubTargetSec = target
                                 val now = System.currentTimeMillis()
                                 if (now - lastPreviewAt > 140L && activeVideoUrl != null) {
                                     lastPreviewAt = now
                                     scrubPreviewJob?.cancel()
                                     scrubPreviewJob = scope.launch(Dispatchers.IO) {
                                         val bmp = fetchFramePreview(activeVideoUrl, target)
-                                        if (bmp != null) scrubPreview = bmp
+                                        if (bmp != null) state.scrubPreview = bmp
                                     }
                                 }
                             }
@@ -865,825 +774,1117 @@ fun GoonedReelCell(
                     },
                     onDragEnd = {
                         if (scrubbing && exoPlayer != null) {
-                            exoPlayer.seekTo((scrubTargetSec * 1000.0).toLong())
-                            isScrubbing = false
-                            scrubPreview = null
+                            exoPlayer.seekTo((state.scrubTargetSec * 1000.0).toLong())
+                            state.isScrubbing = false
+                            state.scrubPreview = null
                         }
-                        isHolding = false
+                        state.isHolding = false
                     },
                     onDragCancel = {
-                        isScrubbing = false
-                        scrubPreview = null
-                        isHolding = false
+                        state.isScrubbing = false
+                        state.scrubPreview = null
+                        state.isHolding = false
                     }
                 )
             }
     ) {
-        // Media Layer: Multi-slide Erome Album, Tall/Normal Image, or Poster + TextureView ExoPlayer
-        if (albumItems.size > 1) {
-            val hPager = rememberPagerState(pageCount = { albumItems.size })
-            LaunchedEffect(hPager.currentPage) { albumIndex = hPager.currentPage }
-            HorizontalPager(state = hPager, modifier = Modifier.fillMaxSize()) { idx ->
-                val item = albumItems[idx]
-                if (!item.isVideo) {
-                    TallOrNormalImage(urls = listOfNotNull(item.url, item.posterUrl), fill = effectiveFill)
-                } else if (exoPlayer != null && idx == albumIndex) {
-                    val albumPoster = remember(item.posterUrl, gif.posterURL, userData.settings.privacyMediaProxy) {
-                        (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
+        ReelMediaLayer(
+            gif = gif,
+            state = state,
+            currentAlbumItem = currentAlbumItem,
+            isShowingImage = isShowingImage,
+            effectiveFill = effectiveFill,
+            privacyMediaProxy = userData.settings.privacyMediaProxy,
+            exoPlayer = exoPlayer,
+            collapsed = collapsed,
+            tinted = tinted
+        )
+
+        if (state.isScrubbing && !isShowingImage) {
+            ReelScrubPreviewOverlay(
+                gif = gif,
+                state = state,
+                privacyMediaProxy = userData.settings.privacyMediaProxy,
+                tinted = tinted
+            )
+        } else if (state.isHolding) {
+            ReelHoldDetailsOverlay(
+                gif = gif,
+                activeDownloadGif = activeDownloadGif,
+                isShowingImage = isShowingImage,
+                tinted = tinted,
+                onSelectOFCreator = onSelectOFCreator,
+                onSelectXUser = onSelectXUser,
+                onSelectFanboxCreator = onSelectFanboxCreator,
+                onSelectPixivUser = onSelectPixivUser,
+                onSelectRule34Tag = onSelectRule34Tag,
+                onSelectUser = onSelectUser
+            )
+        } else if (!collapsed) {
+            ReelActiveOverlay(
+                gif = gif,
+                activeDownloadGif = activeDownloadGif,
+                isShowingImage = isShowingImage,
+                isLandscape = isLandscape,
+                isActive = isActive,
+                exoPlayer = exoPlayer,
+                muted = userData.settings.muted,
+                activeDownloads = activeDownloads,
+                downloadProgressMap = downloadProgressMap,
+                onToggleOrientation = {
+                    activity?.requestedOrientation = if (isLandscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
-                    Box(Modifier.fillMaxSize()) {
-                        AsyncImage(
-                            model = albumPoster,
-                            contentDescription = null,
-                            contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        ExoTextureSurface(
-                            player = exoPlayer,
-                            fill = effectiveFill,
-                            visible = isFirstFrameRendered
-                        )
+                },
+                onSelectOFCreator = onSelectOFCreator,
+                onSelectXUser = onSelectXUser,
+                onSelectFanboxCreator = onSelectFanboxCreator,
+                onSelectPixivUser = onSelectPixivUser,
+                onSelectRule34Tag = onSelectRule34Tag,
+                onSelectSubreddit = onSelectSubreddit,
+                onSelectUser = onSelectUser,
+                onOpenTuneFeed = onOpenTuneFeed,
+                onShare = onShare,
+                onShowMore = { state.showMoreSheet = true }
+            )
+        } else {
+            ReelCollapsedOverlay(
+                gif = gif,
+                activeDownloadGif = activeDownloadGif,
+                isShowingImage = isShowingImage,
+                isLandscape = isLandscape,
+                isActive = isActive,
+                exoPlayer = exoPlayer,
+                muted = userData.settings.muted,
+                tinted = tinted,
+                onExpandControls = {
+                    if (isLandscape) {
+                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     }
-                } else {
-                    val albumPoster = remember(item.posterUrl, gif.posterURL, userData.settings.privacyMediaProxy) {
-                        (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                    UserStore.shared.updateSettings { it.copy(controlsCollapsed = false) }
+                },
+                onToggleOrientation = {
+                    activity?.requestedOrientation = if (isLandscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     }
+                },
+                onOpenTuneFeed = onOpenTuneFeed
+            )
+        }
+    }
+
+    if (state.showMoreSheet) {
+        PostMoreSheet(
+            gif = gif,
+            activeDownloadGif = activeDownloadGif,
+            isOriginalHdLoaded = state.loadOriginalHd,
+            onLoadOriginalHd = { state.loadOriginalHd = true; state.showMoreSheet = false },
+            onSelectRule34Tag = { tag -> state.showMoreSheet = false; onSelectRule34Tag(tag) },
+            onSelectSubreddit = { s -> state.showMoreSheet = false; onSelectSubreddit(s) },
+            onSelectUser = { u -> state.showMoreSheet = false; onSelectUser(u) },
+            onSelectXUser = { u -> state.showMoreSheet = false; onSelectXUser(u) },
+            onSelectOFCreator = { id, h -> state.showMoreSheet = false; onSelectOFCreator(id, h) },
+            onSelectPixivUser = { uid, name -> state.showMoreSheet = false; onSelectPixivUser(uid, name) },
+            onSelectFanboxCreator = { cid, name -> state.showMoreSheet = false; onSelectFanboxCreator(cid, name) },
+            onMoreLikeThis = { state.showMoreSheet = false; onMoreLikeThis() },
+            onDislike = { state.showMoreSheet = false; onDislike() },
+            onShare = { state.showMoreSheet = false; onShare() },
+            onDismiss = { state.showMoreSheet = false }
+        )
+    }
+}
+
+@OptIn(UnstableApi::class)
+private fun buildReelExoPlayer(
+    ctx: android.content.Context,
+    activeVideoUrl: String,
+    rawActiveVideoUrl: String?,
+    useReferer: Boolean,
+    muted: Boolean,
+    autoScroll: Boolean,
+    playToEnd: Boolean
+): ExoPlayer {
+    val isLocal = activeVideoUrl.startsWith("file://")
+    val rawLower = (rawActiveVideoUrl ?: activeVideoUrl).lowercase()
+    val isHls = rawLower.substringBefore('?').endsWith(".m3u8") ||
+        rawLower.contains("hlsplaylist.m3u8") ||
+        rawLower.contains("master.m3u8") ||
+        activeVideoUrl.contains(".m3u8", ignoreCase = true)
+    val dynamicClient = if (useReferer) SharedExoClients.withReferer else SharedExoClients.noReferer
+    val okFactory = OkHttpDataSource.Factory(dynamicClient)
+    val baseFactory = DefaultDataSource.Factory(ctx, okFactory)
+    val dataSourceFactory = if (isLocal || isHls) {
+        baseFactory
+    } else {
+        CacheDataSource.Factory()
+            .setCache(FapFeedApplication.mediaSimpleCache)
+            .setCacheKeyFactory(mediaCacheKeyFactory)
+            .setUpstreamDataSourceFactory(baseFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
+
+    val uri = Uri.parse(activeVideoUrl)
+    val mediaItem = MediaItem.Builder()
+        .setUri(uri)
+        .apply { if (isHls) setMimeType(MimeTypes.APPLICATION_M3U8) }
+        .build()
+
+    val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+        .setBufferDurationsMs(2_500, 15_000, 450, 1_000)
+        .build()
+    val audioAttrs = androidx.media3.common.AudioAttributes.Builder()
+        .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+        .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
+        .build()
+
+    val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(ctx).apply {
+        parameters = buildUponParameters()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, false)
+            .setPreferredAudioLanguages("en", "und")
+            .build()
+    }
+
+    return ExoPlayer.Builder(ctx)
+        .setTrackSelector(trackSelector)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        .setLoadControl(loadControl)
+        .setAudioAttributes(audioAttrs, !muted)
+        .setHandleAudioBecomingNoisy(true)
+        .build().apply {
+            repeatMode = if (autoScroll && playToEnd) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
+            setMediaItem(mediaItem)
+            prepare()
+        }
+}
+
+@Composable
+private fun ReelPlayerEffects(
+    gif: Gif,
+    state: ReelCellState,
+    exoPlayer: ExoPlayer?,
+    activeVideoUrl: String?,
+    isActive: Boolean,
+    muted: Boolean,
+    autoScroll: Boolean,
+    playVideosToEnd: Boolean,
+    onAdvanceOrFail: () -> Unit,
+    onAutoScrollNext: () -> Unit
+) {
+    val latestOnAdvance = rememberUpdatedState(onAdvanceOrFail)
+    val latestOnAutoScrollNext = rememberUpdatedState(onAutoScrollNext)
+    val latestAutoScroll = rememberUpdatedState(autoScroll)
+    val latestPlayToEnd = rememberUpdatedState(playVideosToEnd)
+    val latestIsActive = rememberUpdatedState(isActive)
+
+    DisposableEffect(exoPlayer) {
+        val listener = if (exoPlayer != null) {
+            object : Player.Listener {
+                override fun onRenderedFirstFrame() {
+                    state.isFirstFrameRendered = true
+                    state.isBuffering = false
+                    state.playbackFailed = false
+                }
+                override fun onVideoSizeChanged(videoSize: VideoSize) {
+                    if (videoSize.width > 0 && videoSize.height > 0) state.playbackFailed = false
+                }
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    state.isBuffering = playbackState == Player.STATE_BUFFERING
+                    if (playbackState == Player.STATE_READY) state.playbackFailed = false
+                    if (playbackState == Player.STATE_ENDED) {
+                        if (exoPlayer.repeatMode == Player.REPEAT_MODE_OFF && !latestAutoScroll.value) {
+                            UserStore.shared.recordLoopSignal(gif)
+                        }
+                        if (latestIsActive.value && latestAutoScroll.value && latestPlayToEnd.value) {
+                            latestOnAutoScrollNext.value()
+                        }
+                    }
+                }
+                override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                    if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) {
+                        UserStore.shared.recordLoopSignal(gif)
+                    }
+                }
+                override fun onPlayerError(error: PlaybackException) {
+                    state.isBuffering = false
+                    latestOnAdvance.value()
+                }
+            }.also { exoPlayer.addListener(it) }
+        } else null
+        onDispose {
+            if (listener != null) exoPlayer?.removeListener(listener)
+            exoPlayer?.release()
+        }
+    }
+
+    LaunchedEffect(exoPlayer, activeVideoUrl, isActive, state.isFirstFrameRendered, state.userPaused, state.playbackFailed) {
+        if (exoPlayer != null && isActive && !state.isFirstFrameRendered && !state.userPaused && !state.playbackFailed) {
+            val isVpsTransform = activeVideoUrl?.contains("/v1/media/", ignoreCase = true) == true ||
+                activeVideoUrl?.contains("/v1/pixiv/ugoira", ignoreCase = true) == true
+            delay(if (isVpsTransform) 10_000L else 8_500L)
+            if (isActive && !state.isFirstFrameRendered && !state.userPaused && !state.playbackFailed) {
+                latestOnAdvance.value()
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer, isActive, state.userPaused, state.isScrubbing, state.showMoreSheet, autoScroll, playVideosToEnd) {
+        if (exoPlayer != null) {
+            exoPlayer.repeatMode = if (autoScroll && playVideosToEnd) Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_ONE
+            exoPlayer.playWhenReady = isActive && !state.userPaused && !state.isScrubbing && !state.showMoreSheet
+        }
+    }
+
+    LaunchedEffect(exoPlayer, muted) {
+        if (exoPlayer != null) {
+            val audioAttrs = androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(androidx.media3.common.C.USAGE_MEDIA)
+                .setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build()
+            exoPlayer.setAudioAttributes(audioAttrs, !muted)
+            exoPlayer.volume = if (muted) 0f else 1f
+        }
+    }
+
+    LaunchedEffect(exoPlayer, state.isHolding, state.speedLocked2x) {
+        if (exoPlayer != null) {
+            exoPlayer.setPlaybackSpeed(if (state.isHolding || state.speedLocked2x) 2.0f else 1.0f)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class, UnstableApi::class)
+@Composable
+private fun BoxScope.ReelMediaLayer(
+    gif: Gif,
+    state: ReelCellState,
+    currentAlbumItem: AlbumMediaItem?,
+    isShowingImage: Boolean,
+    effectiveFill: Boolean,
+    privacyMediaProxy: Boolean,
+    exoPlayer: ExoPlayer?,
+    collapsed: Boolean,
+    tinted: Boolean
+) {
+    val scope = rememberCoroutineScope()
+    val albumItems = state.albumItems
+    val albumIndex = state.albumIndex
+
+    // Media Layer: Multi-slide Erome Album, Tall/Normal Image, or Poster + TextureView ExoPlayer
+    if (albumItems.size > 1) {
+        val hPager = rememberPagerState(pageCount = { albumItems.size })
+        LaunchedEffect(hPager.currentPage) { state.setAlbumSlide(hPager.currentPage) }
+        HorizontalPager(state = hPager, modifier = Modifier.fillMaxSize()) { idx ->
+            val item = albumItems[idx]
+            if (!item.isVideo) {
+                TallOrNormalImage(urls = listOfNotNull(item.url, item.posterUrl), fill = effectiveFill)
+            } else if (exoPlayer != null && idx == albumIndex) {
+                val albumPoster = remember(item.posterUrl, gif.posterURL, privacyMediaProxy) {
+                    (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                }
+                Box(Modifier.fillMaxSize()) {
                     AsyncImage(
                         model = albumPoster,
                         contentDescription = null,
                         contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
-                }
-            }
-            if (!collapsed) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = 92.dp)
-                        .liquidGlassCapsule(tinted = tinted)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowLeft,
-                        contentDescription = "Prev",
-                        tint = if (albumIndex > 0) Color.White else Color.White.copy(0.3f),
-                        modifier = Modifier.size(18.dp).clickable(enabled = albumIndex > 0) {
-                            scope.launch { hPager.animateScrollToPage((albumIndex - 1).coerceAtLeast(0)) }
-                        }
-                    )
-                    Text(
-                        text = "${albumIndex + 1} / ${albumItems.size}",
-                        color = Color.White,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Icon(
-                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                        contentDescription = "Next",
-                        tint = if (albumIndex < albumItems.lastIndex) Color.White else Color.White.copy(0.3f),
-                        modifier = Modifier.size(18.dp).clickable(enabled = albumIndex < albumItems.lastIndex) {
-                            scope.launch { hPager.animateScrollToPage((albumIndex + 1).coerceAtMost(albumItems.lastIndex)) }
-                        }
+                    ExoTextureSurface(
+                        player = exoPlayer,
+                        fill = effectiveFill,
+                        visible = state.isFirstFrameRendered
                     )
                 }
-            }
-        } else if (isShowingImage) {
-            val origHd = if (loadOriginalHd) MediaMetaRegistry.originalFileUrl(gif.id) else null
-            val imageUrls = currentAlbumItem?.let { listOf(it.url) }
-                ?: if (!origHd.isNullOrEmpty()) (listOf(origHd) + gif.imageFallbackURLs).distinct() else gif.imageFallbackURLs
-            TallOrNormalImage(
-                urls = imageUrls,
-                fill = effectiveFill,
-                knownAspect = gif.knownAspect
-            )
-        } else {
-            // Keep poster visible behind TextureView until onRenderedFirstFrame (ZERO black flash!)
-            val routedPoster = remember(gif.posterURL, userData.settings.privacyMediaProxy) {
-                gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
-            }
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                // Subtle ambient blurred backdrop behind landscape/letterboxed media (PDF Section 07)
-                if (!effectiveFill && !routedPoster.isNullOrBlank()) {
-                    AsyncImage(
-                        model = routedPoster,
-                        contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .blur(42.dp)
-                            .alpha(0.30f)
-                    )
-                    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
+            } else {
+                val albumPoster = remember(item.posterUrl, gif.posterURL, privacyMediaProxy) {
+                    (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
                 }
                 AsyncImage(
-                    model = routedPoster,
+                    model = albumPoster,
                     contentDescription = null,
                     contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (exoPlayer != null) {
-                    ExoTextureSurface(
-                        player = exoPlayer,
-                        fill = effectiveFill,
-                        visible = isFirstFrameRendered
-                    )
-                }
-                if (resolvingLongVideo) {
-                    CircularProgressIndicator(color = Theme.accentBright, modifier = Modifier.size(30.dp), strokeWidth = 2.5.dp)
-                }
             }
         }
-
-        // Buffering / Pause / Error Overlays
-        if (!isShowingImage && isBuffering && !userPaused && !playbackFailed && !resolvingLongVideo) {
-            CircularProgressIndicator(
-                color = Theme.accentBright,
-                strokeWidth = 2.5.dp,
-                modifier = Modifier.align(Alignment.Center).size(34.dp)
-            )
-        } else if (!isShowingImage && userPaused && !isScrubbing) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .size(64.dp)
-                    .liquidGlassCircle(tinted = true),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Default.PlayArrow, contentDescription = "Paused", tint = Color.White, modifier = Modifier.size(36.dp))
-            }
-        } else if (!isShowingImage && playbackFailed) {
+        if (!collapsed) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .liquidGlassCapsule(tinted = true)
-                    .clickable {
-                        playbackFailed = false
-                        if (gif.isLongVideoPost || gif.isRule34VideoPost) {
-                            resolvedUrls = emptyList()
-                            forceRefreshResolve = true
-                        }
-                        slideFallbacks = emptyList()
-                        triedFaststartFallback = false
-                        urlIndex = 0
-                        useReferer = true
-                        retryToken += 1
-                    }
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Retry", tint = Theme.accentBright, modifier = Modifier.size(18.dp))
-                Text("Tap to Retry Video", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        // Double-tap Heart animation (104dp spring scale+fade matching iOS)
-        AnimatedVisibility(
-            visible = showHeart,
-            enter = scaleIn() + fadeIn(),
-            exit = scaleOut() + fadeOut(),
-            modifier = Modifier.align(Alignment.Center)
-        ) {
-            Icon(Icons.Default.Favorite, contentDescription = null, tint = Theme.accent, modifier = Modifier.size(104.dp))
-        }
-
-        // Skip indicator (±5s / ±10s with icon & animation)
-        AnimatedVisibility(
-            visible = skipIndicator != null,
-            enter = scaleIn() + fadeIn(),
-            exit = scaleOut() + fadeOut(),
-            modifier = Modifier
-                .align(if ((skipIndicator ?: 0) < 0) Alignment.CenterStart else Alignment.CenterEnd)
-                .padding(horizontal = 36.dp)
-        ) {
-            val s = skipIndicator ?: 0
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(0.60f))
-                    .padding(16.dp)
-            ) {
-                Icon(
-                    if (s < 0) Icons.Default.Replay10 else Icons.Default.Forward10,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(26.dp)
-                )
-                Text("${if (s > 0) "+" else ""}${s}s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-            }
-        }
-
-        // Top 2x Speed Pill
-        if ((isHolding || speedLocked2x) && !isShowingImage && !isScrubbing) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 64.dp)
-                    .liquidGlassCapsule(tinted = true, active = speedLocked2x)
-                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                    .padding(top = 92.dp)
+                    .liquidGlassCapsule(tinted = tinted)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Icon(
-                    if (speedLocked2x) Icons.Default.Lock else Icons.Default.FastForward,
-                    contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(14.dp)
+                    Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    contentDescription = "Prev",
+                    tint = if (albumIndex > 0) Color.White else Color.White.copy(0.3f),
+                    modifier = Modifier.size(18.dp).clickable(enabled = albumIndex > 0) {
+                        scope.launch { hPager.animateScrollToPage((albumIndex - 1).coerceAtLeast(0)) }
+                    }
                 )
                 Text(
-                    if (speedLocked2x) "2x Locked · Tap to Unlock" else "2x Speed · Pull down to lock",
+                    text = "${albumIndex + 1} / ${albumItems.size}",
                     color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Next",
+                    tint = if (albumIndex < albumItems.lastIndex) Color.White else Color.White.copy(0.3f),
+                    modifier = Modifier.size(18.dp).clickable(enabled = albumIndex < albumItems.lastIndex) {
+                        scope.launch { hPager.animateScrollToPage((albumIndex + 1).coerceAtMost(albumItems.lastIndex)) }
+                    }
                 )
             }
         }
-
-        // Scrub Preview HUD, Hold Details HUD, Expanded Controls, or Rich Collapsed Mode
-        if (isScrubbing && !isShowingImage) {
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(bottom = 96.dp, start = 22.dp, end = 22.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Column(
+    } else if (isShowingImage) {
+        val origHd = if (state.loadOriginalHd) MediaMetaRegistry.originalFileUrl(gif.id) else null
+        val imageUrls = currentAlbumItem?.let { listOf(it.url) }
+            ?: if (!origHd.isNullOrEmpty()) (listOf(origHd) + gif.imageFallbackURLs).distinct() else gif.imageFallbackURLs
+        TallOrNormalImage(
+            urls = imageUrls,
+            fill = effectiveFill,
+            knownAspect = gif.knownAspect
+        )
+    } else {
+        val routedPoster = remember(gif.posterURL, privacyMediaProxy) {
+            gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
+        }
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (!effectiveFill && !routedPoster.isNullOrBlank()) {
+                AsyncImage(
+                    model = routedPoster,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .liquidGlassCard(cornerRadius = 18.dp, tinted = tinted)
-                        .padding(10.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(width = 112.dp, height = 156.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color.Black.copy(0.65f))
-                            .border(1.dp, Color.White.copy(0.35f), RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val bmp = scrubPreview
-                        if (bmp != null) {
-                            Image(bitmap = bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                        } else {
-                            val scrubPoster = remember(gif.posterURL, userData.settings.privacyMediaProxy) {
-                                gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
-                            }
-                            AsyncImage(model = scrubPoster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                        }
-                    }
-                    val delta = (scrubTargetSec - scrubStartSec).toInt()
-                    val deltaStr = if (delta == 0) "" else if (delta > 0) "  +${delta}s" else "  ${delta}s"
-                    Text(
-                        text = "${formatTime(scrubTargetSec)} / ${formatTime(scrubDurationSec)}$deltaStr",
-                        color = Color.White,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                LinearProgressIndicator(
-                    progress = { (scrubTargetSec / scrubDurationSec.coerceAtLeast(0.1)).toFloat().coerceIn(0f, 1f) },
-                    color = Theme.accentBright,
-                    trackColor = Color.White.copy(0.28f),
-                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
+                        .fillMaxSize()
+                        .blur(42.dp)
+                        .alpha(0.30f)
                 )
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)))
             }
-        } else if (isHolding) {
-            // Exact iOS Hold Details HUD (works on videos AND images!)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 96.dp)
-                    .liquidGlassCard(20.dp, tinted)
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    gif.author?.let { author ->
-                        Text(
-                            text = "@$author",
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable {
-                                when {
-                                    gif.isOnlyFansPost -> gif.onlyFansCreatorId?.let { onSelectOFCreator(it, author) }
-                                    gif.isXPost -> onSelectXUser(author)
-                                    gif.isFanboxPost -> {
-                                        val cid = MediaMetaRegistry.creatorId(gif.id) ?: author
-                                        if (cid.isNotBlank()) onSelectFanboxCreator(cid, author)
-                                    }
-                                    gif.isPixivPost -> {
-                                        val uid = MediaMetaRegistry.creatorId(gif.id) ?: author
-                                        if (uid.isNotBlank()) onSelectPixivUser(uid, author)
-                                    }
-                                    gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
-                                    gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
-                                    !gif.isLongVideoPost -> onSelectUser(author)
-                                }
-                            }
-                        )
-                    }
-                    val srcName = gif.longVideoSiteLabel ?: when {
-                        gif.isOnlyFansPost -> "OnlyFans"
-                        gif.isXPost -> "𝕏"
-                        gif.isFanboxPost -> "FANBOX"
-                        gif.isPixivPost -> "Pixiv"
-                        gif.isRule34VideoPost -> "Rule34Video"
-                        gif.isRule34Post -> "Rule34"
-                        else -> gif.subreddit?.let { "r/$it" }
-                    }
-                    if (!srcName.isNullOrEmpty()) {
-                        Text(srcName, color = Theme.accentBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    }
-                    val rel = gif.relativeTime
-                    if (rel.isNotEmpty()) Text("· $rel", color = Theme.textSecondary, fontSize = 12.sp)
-                    if (OfflineManager.isDownloaded(activeDownloadGif)) {
-                        Text("· Offline", color = Color(0xFF4ADE80), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
-                gif.title?.takeIf { it.isNotEmpty() }?.let {
-                    Text(it, color = Color.White.copy(0.92f), fontSize = 13.sp)
-                }
-                val metaParts = listOfNotNull(
-                    gif.upvotes?.takeIf { it > 0 }?.let { "${Gif.shortCount(it)} likes" },
-                    if (!isShowingImage && (gif.duration ?: 0.0) > 1.0) formatTime(gif.duration!!) else null,
-                    if ((gif.width ?: 0) > 0 && (gif.height ?: 0) > 0) "${gif.width}×${gif.height}" else null
-                )
-                if (metaParts.isNotEmpty()) {
-                    Text(metaParts.joinToString(" · "), color = Theme.textSecondary, fontSize = 11.5.sp)
-                }
-            }
-        } else if (!collapsed) {
-            // Flagship Immersive Overlay (PDF Sections 07, 08, 10, 12):
-            // Subtle bottom contrast scrim, clean metadata left, borderless 24dp icon rail right, hairline timeline bottom.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(260.dp)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
-                        )
-                    )
+            AsyncImage(
+                model = routedPoster,
+                contentDescription = null,
+                contentScale = if (effectiveFill) ContentScale.Crop else ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
             )
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(bottom = 72.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    // Bottom-Left Clean Metadata (PDF Sections 07 & 10 — eliminates the 7 overlapping circles!)
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 12.dp, bottom = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val creatorDisplay = gif.author?.takeIf { it.isNotBlank() && !it.equals("rule34", true) && !it.equals("rule34video", true) }
-                        val sourceLabel = gif.longVideoSiteLabel ?: when {
-                            gif.isOnlyFansPost -> "OnlyFans"
-                            gif.isXPost -> "𝕏"
-                            gif.isFanboxPost -> "FANBOX"
-                            gif.isPixivPost -> "Pixiv"
-                            gif.isRule34VideoPost -> "Rule34Video"
-                            gif.isRule34Post -> "Rule34"
-                            !gif.subreddit.isNullOrBlank() -> "r/${gif.subreddit}"
-                            else -> "Feed"
-                        }
-                        val canFollow = !gif.isPixivPost && !gif.isFanboxPost &&
-                            (!gif.author.isNullOrEmpty() || !gif.subreddit.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty())
-                        val ofKey = gif.onlyFansCreatorId ?: gif.author
-                        val isFollowed = if (canFollow) when {
-                            gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.isFollowingOFCreator(it, gif.author ?: it) } == true
-                            gif.isXPost -> gif.author?.let { UserStore.shared.isFollowingXUser(it) } == true
-                            gif.isRule34Post -> {
-                                val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
-                                firstTag != null && UserStore.shared.isSavedRule34Tag(firstTag)
-                            }
-                            !gif.subreddit.isNullOrEmpty() -> UserStore.shared.isFollowingSubreddit(gif.subreddit!!)
-                            else -> gif.author?.let { UserStore.shared.isFollowingUser(it) } == true
-                        } else false
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = creatorDisplay?.let { if (gif.isXPost || gif.isOnlyFansPost) "@$it" else it } ?: sourceLabel,
-                                color = Theme.textPrimary,
-                                fontSize = 15.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .clickable {
-                                        when {
-                                            gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: gif.author)?.let { onSelectOFCreator(it, gif.author ?: it) }
-                                            gif.isXPost -> gif.author?.let { onSelectXUser(it) }
-                                            gif.isFanboxPost -> {
-                                                val cid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
-                                                if (!cid.isNullOrBlank()) onSelectFanboxCreator(cid, gif.author)
-                                            }
-                                            gif.isPixivPost -> {
-                                                val uid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
-                                                if (!uid.isNullOrBlank()) onSelectPixivUser(uid, gif.author)
-                                            }
-                                            gif.isRule34VideoPost -> showMoreSheet = true
-                                            gif.isRule34Post -> {
-                                                val u = gif.author
-                                                onSelectRule34Tag(if (!u.isNullOrEmpty() && !u.equals("rule34", true)) "user:$u" else "")
-                                            }
-                                            gif.isLongVideoPost -> showMoreSheet = true
-                                            gif.subreddit != null -> onSelectSubreddit(gif.subreddit!!)
-                                            gif.author != null -> onSelectUser(gif.author!!)
-                                        }
-                                    }
-                            )
-                            if (canFollow) {
-                                Text(
-                                    text = if (isFollowed) "Following" else "Follow",
-                                    color = if (isFollowed) Theme.textSecondary else Theme.textPrimary,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(AppRadii.small))
-                                        .background(if (isFollowed) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.16f))
-                                        .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(AppRadii.small))
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            val willFollow = !isFollowed
-                                            when {
-                                                gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, gif.author ?: it, null) }
-                                                gif.isXPost -> gif.author?.let { UserStore.shared.toggleFollowXUser(it) }
-                                                gif.isRule34Post -> {
-                                                    val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
-                                                    if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
-                                                }
-                                                !gif.subreddit.isNullOrEmpty() -> UserStore.shared.toggleFollowSubreddit(gif.subreddit!!)
-                                                else -> gif.author?.let { UserStore.shared.toggleFollowUser(it) }
-                                            }
-                                            UserStore.shared.recordFollowSignal(gif, willFollow)
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-
-                        gif.title?.takeIf { it.isNotBlank() && !it.equals(creatorDisplay, true) }?.let { title ->
-                            Text(
-                                text = title,
-                                color = Theme.textPrimary.copy(alpha = 0.84f),
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        val metaPieces = listOfNotNull(
-                            sourceLabel.takeIf { creatorDisplay != null },
-                            gif.duration?.takeIf { !isShowingImage && it > 1.0 }?.let { formatTime(it) },
-                            gif.relativeTime.takeIf { it.isNotEmpty() },
-                            if (OfflineManager.isDownloaded(activeDownloadGif)) "Saved" else null
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            if (metaPieces.isNotEmpty()) {
-                                Text(
-                                    text = metaPieces.joinToString(" · "),
-                                    color = Theme.textSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            if (gif.isLongVideoPost || (!isShowingImage && (gif.width ?: 0) > (gif.height ?: 0) && (gif.height ?: 0) > 0)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(AppRadii.small))
-                                        .background(Color.White.copy(alpha = 0.12f))
-                                        .clickable {
-                                            activity?.requestedOrientation = if (isLandscape) {
-                                                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                            } else {
-                                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                            }
-                                        }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                                ) {
-                                    Icon(Icons.Default.ScreenRotation, contentDescription = "Full Wide", tint = Theme.textPrimary, modifier = Modifier.size(12.dp))
-                                    Text(if (isLandscape) "Portrait" else "Full", color = Theme.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                                }
-                            }
-                        }
-                    }
-
-                    // Right Action Rail (PDF Section 08: ZERO giant circles, crisp 24dp floating icons, 48dp invisible touch targets, NO "Sound" label!)
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        val liked = UserStore.shared.isLiked(gif)
-                        val heartScale by animateFloatAsState(
-                            targetValue = if (liked) 1.0f else 0.96f,
-                            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-                            label = "heartScale"
-                        )
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .pointerInput(gif.id) {
-                                        awaitPointerEventScope {
-                                            while (true) {
-                                                awaitFirstDown(requireUnconsumed = false)
-                                                val result = withTimeoutOrNull(1500L) {
-                                                    val up = waitForUpOrCancellation()
-                                                    if (up != null) 1 else 0
-                                                }
-                                                when (result) {
-                                                    null -> {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                        onOpenTuneFeed()
-                                                        waitForUpOrCancellation()
-                                                    }
-                                                    1 -> {
-                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        UserStore.shared.toggleLike(gif)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                            ) {
-                                Icon(
-                                    imageVector = if (liked) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
-                                    contentDescription = "Favorite",
-                                    tint = if (liked) Theme.favorite else Theme.textPrimary,
-                                    modifier = Modifier.size(25.dp).scale(heartScale)
-                                )
-                            }
-                            val baseUp = gif.upvotes ?: 0
-                            val displayUp = baseUp + if (liked) 1 else 0
-                            if (displayUp > 0) {
-                                Text(
-                                    Gif.shortCount(displayUp),
-                                    color = Theme.textPrimary.copy(alpha = 0.90f),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.offset(y = (-6).dp)
-                                )
-                            }
-                        }
-
-                        // Compact Mute / Unmute icon (no permanent "Sound" label!)
-                        if (!isShowingImage) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clickable {
-                                        val wasMuted = userData.settings.muted
-                                        UserStore.shared.updateSettings { it.copy(muted = !it.muted) }
-                                        if (wasMuted) UserStore.shared.recordUnmuteSignal(gif)
-                                    }
-                            ) {
-                                Icon(
-                                    imageVector = if (userData.settings.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                    contentDescription = if (userData.settings.muted) "Unmute" else "Mute",
-                                    tint = if (userData.settings.muted) Theme.textSecondary else Theme.textPrimary,
-                                    modifier = Modifier.size(23.dp)
-                                )
-                            }
-                        }
-
-                        // Download / Save (integrated inline progress ring -> checkmark)
-                        val downloaded = OfflineManager.isDownloaded(activeDownloadGif)
-                        val downloading = activeDownloadGif.id in activeDownloads
-                        val dlFrac = downloadProgressMap[activeDownloadGif.id]?.toFloat()
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clickable { OfflineManager.toggleDownload(activeDownloadGif) }
-                        ) {
-                            if (downloading) {
-                                if (dlFrac != null) {
-                                    CircularProgressIndicator(
-                                        progress = { dlFrac },
-                                        color = Theme.interactiveAccent,
-                                        trackColor = Color.White.copy(0.22f),
-                                        modifier = Modifier.size(22.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    CircularProgressIndicator(color = Theme.interactiveAccent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                }
-                            } else {
-                                Icon(
-                                    imageVector = if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download,
-                                    contentDescription = if (downloaded) "Saved" else "Download",
-                                    tint = if (downloaded) Theme.success else Theme.textPrimary,
-                                    modifier = Modifier.size(23.dp)
-                                )
-                            }
-                        }
-
-                        // Share
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clickable { onShare() }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Send,
-                                contentDescription = "Share",
-                                tint = Theme.textPrimary,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        // More (`...`) — opens contextual bottom sheet with Dislike, Sort, Shuffle, Auto-Scroll, Fit/Fill, Tags, etc.
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(48.dp)
-                                .clickable { showMoreSheet = true }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.MoreHoriz,
-                                contentDescription = "More",
-                                tint = Theme.textPrimary,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-                }
-
-                // Isolated full-width iOS Hairline PlayerScrubberBar (ZERO white vertical stick!)
-                if (!isShowingImage && exoPlayer != null) {
-                    PlayerScrubberBar(player = exoPlayer, isActive = isActive)
-                }
+            if (exoPlayer != null) {
+                ExoTextureSurface(
+                    player = exoPlayer,
+                    fill = effectiveFill,
+                    visible = state.isFirstFrameRendered
+                )
             }
-        } else {
-            // Rich Collapsed / Zen Mode (exact iOS parity: ^ Controls + Full Wide + Quick Download/Like/Mute + Scrubber)
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .liquidGlassCapsule(tinted)
-                            .clickable {
-                                if (isLandscape) {
-                                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                }
-                                UserStore.shared.updateSettings { it.copy(controlsCollapsed = false) }
-                            }
-                            .padding(horizontal = 12.dp, vertical = 7.dp)
-                    ) {
-                        Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
-                        Text("Controls", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    if (gif.isLongVideoPost || isLandscape) {
-                        Spacer(Modifier.width(8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted)
-                                .clickable {
-                                    activity?.requestedOrientation = if (isLandscape) {
-                                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                                    } else {
-                                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 7.dp)
-                        ) {
-                            Icon(Icons.Default.ScreenRotation, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                            Text(if (isLandscape) "Portrait" else "Full Wide", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val downloaded = OfflineManager.isDownloaded(activeDownloadGif)
-                        IconButton(
-                            onClick = { OfflineManager.toggleDownload(activeDownloadGif) },
-                            modifier = Modifier.size(36.dp).liquidGlassCircle(tinted, active = downloaded)
-                        ) {
-                            Icon(if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(17.dp))
-                        }
-                        val liked = UserStore.shared.isLiked(gif)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(CircleShape)
-                                .liquidGlassCircle(tinted)
-                                .pointerInput(gif.id) {
-                                    awaitPointerEventScope {
-                                        while (true) {
-                                            awaitFirstDown(requireUnconsumed = false)
-                                            val result = withTimeoutOrNull(1500L) {
-                                                val up = waitForUpOrCancellation()
-                                                if (up != null) 1 else 0
-                                            }
-                                            when (result) {
-                                                null -> {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    onOpenTuneFeed()
-                                                    waitForUpOrCancellation()
-                                                }
-                                                1 -> {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    UserStore.shared.toggleLike(gif)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                        ) {
-                            Icon(Icons.Default.Favorite, contentDescription = "Like (hold to tune feed)", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(17.dp))
-                        }
-                        IconButton(
-                            onClick = { UserStore.shared.updateSettings { it.copy(muted = !it.muted) } },
-                            modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)
-                        ) {
-                            Icon(
-                                if (userData.settings.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                contentDescription = "Sound",
-                                tint = Color.White,
-                                modifier = Modifier.size(17.dp)
-                            )
-                        }
-                    }
-                }
-                if (!isShowingImage && exoPlayer != null) {
-                    PlayerScrubberBar(player = exoPlayer, isActive = isActive)
-                }
+            if (state.resolvingLongVideo) {
+                CircularProgressIndicator(color = Theme.accentBright, modifier = Modifier.size(30.dp), strokeWidth = 2.5.dp)
             }
         }
     }
 
-    if (showMoreSheet) {
-        PostMoreSheet(
-            gif = gif,
-            activeDownloadGif = activeDownloadGif,
-            isOriginalHdLoaded = loadOriginalHd,
-            onLoadOriginalHd = { loadOriginalHd = true; showMoreSheet = false },
-            onSelectRule34Tag = { tag -> showMoreSheet = false; onSelectRule34Tag(tag) },
-            onSelectSubreddit = { s -> showMoreSheet = false; onSelectSubreddit(s) },
-            onSelectUser = { u -> showMoreSheet = false; onSelectUser(u) },
-            onSelectXUser = { u -> showMoreSheet = false; onSelectXUser(u) },
-            onSelectOFCreator = { id, h -> showMoreSheet = false; onSelectOFCreator(id, h) },
-            onSelectPixivUser = { uid, name -> showMoreSheet = false; onSelectPixivUser(uid, name) },
-            onSelectFanboxCreator = { cid, name -> showMoreSheet = false; onSelectFanboxCreator(cid, name) },
-            onMoreLikeThis = { showMoreSheet = false; onMoreLikeThis() },
-            onDislike = { showMoreSheet = false; onDislike() },
-            onShare = { showMoreSheet = false; onShare() },
-            onDismiss = { showMoreSheet = false }
+    if (!isShowingImage && state.isBuffering && !state.userPaused && !state.playbackFailed && !state.resolvingLongVideo) {
+        CircularProgressIndicator(
+            color = Theme.accentBright,
+            strokeWidth = 2.5.dp,
+            modifier = Modifier.align(Alignment.Center).size(34.dp)
         )
+    } else if (!isShowingImage && state.userPaused && !state.isScrubbing) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(64.dp)
+                .liquidGlassCircle(tinted = true),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.PlayArrow, contentDescription = "Paused", tint = Color.White, modifier = Modifier.size(36.dp))
+        }
+    } else if (!isShowingImage && state.playbackFailed) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .align(Alignment.Center)
+                .liquidGlassCapsule(tinted = true)
+                .clickable { state.resetForRetry(gif) }
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            Icon(Icons.Default.Refresh, contentDescription = "Retry", tint = Theme.accentBright, modifier = Modifier.size(18.dp))
+            Text("Tap to Retry Video", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+
+    AnimatedVisibility(
+        visible = state.showHeart,
+        enter = scaleIn() + fadeIn(),
+        exit = scaleOut() + fadeOut(),
+        modifier = Modifier.align(Alignment.Center)
+    ) {
+        Icon(Icons.Default.Favorite, contentDescription = null, tint = Theme.accent, modifier = Modifier.size(104.dp))
+    }
+
+    AnimatedVisibility(
+        visible = state.skipIndicator != null,
+        enter = scaleIn() + fadeIn(),
+        exit = scaleOut() + fadeOut(),
+        modifier = Modifier
+            .align(if ((state.skipIndicator ?: 0) < 0) Alignment.CenterStart else Alignment.CenterEnd)
+            .padding(horizontal = 36.dp)
+    ) {
+        val s = state.skipIndicator ?: 0
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(Color.Black.copy(0.60f))
+                .padding(16.dp)
+        ) {
+            Icon(
+                if (s < 0) Icons.Default.Replay10 else Icons.Default.Forward10,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(26.dp)
+            )
+            Text("${if (s > 0) "+" else ""}${s}s", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
+    }
+
+    if ((state.isHolding || state.speedLocked2x) && !isShowingImage && !state.isScrubbing) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 64.dp)
+                .liquidGlassCapsule(tinted = true, active = state.speedLocked2x)
+                .padding(horizontal = 14.dp, vertical = 7.dp)
+        ) {
+            Icon(
+                if (state.speedLocked2x) Icons.Default.Lock else Icons.Default.FastForward,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                if (state.speedLocked2x) "2x Locked · Tap to Unlock" else "2x Speed · Pull down to lock",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.ReelScrubPreviewOverlay(
+    gif: Gif,
+    state: ReelCellState,
+    privacyMediaProxy: Boolean,
+    tinted: Boolean
+) {
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .navigationBarsPadding()
+            .padding(bottom = 96.dp, start = 22.dp, end = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .liquidGlassCard(cornerRadius = 18.dp, tinted = tinted)
+                .padding(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 112.dp, height = 156.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black.copy(0.65f))
+                    .border(1.dp, Color.White.copy(0.35f), RoundedCornerShape(12.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = state.scrubPreview
+                if (bmp != null) {
+                    Image(bitmap = bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                } else {
+                    val scrubPoster = remember(gif.posterURL, privacyMediaProxy) {
+                        gif.posterURL?.let { MediaRoutingPrefs.routeImageUrl(it) }
+                    }
+                    AsyncImage(model = scrubPoster, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                }
+            }
+            val delta = (state.scrubTargetSec - state.scrubStartSec).toInt()
+            val deltaStr = if (delta == 0) "" else if (delta > 0) "  +${delta}s" else "  ${delta}s"
+            Text(
+                text = "${formatTime(state.scrubTargetSec)} / ${formatTime(state.scrubDurationSec)}$deltaStr",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace
+            )
+        }
+        LinearProgressIndicator(
+            progress = { (state.scrubTargetSec / state.scrubDurationSec.coerceAtLeast(0.1)).toFloat().coerceIn(0f, 1f) },
+            color = Theme.accentBright,
+            trackColor = Color.White.copy(0.28f),
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape)
+        )
+    }
+}
+
+@Composable
+private fun BoxScope.ReelHoldDetailsOverlay(
+    gif: Gif,
+    activeDownloadGif: Gif,
+    isShowingImage: Boolean,
+    tinted: Boolean,
+    onSelectOFCreator: (String, String) -> Unit,
+    onSelectXUser: (String) -> Unit,
+    onSelectFanboxCreator: (String, String?) -> Unit,
+    onSelectPixivUser: (String, String?) -> Unit,
+    onSelectRule34Tag: (String) -> Unit,
+    onSelectUser: (String) -> Unit
+) {
+    // Exact iOS Hold Details HUD (works on videos AND images!)
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomStart)
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp, vertical = 96.dp)
+            .liquidGlassCard(20.dp, tinted)
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            gif.author?.let { author ->
+                Text(
+                    text = "@$author",
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable {
+                        when {
+                            gif.isOnlyFansPost -> gif.onlyFansCreatorId?.let { onSelectOFCreator(it, author) }
+                            gif.isXPost -> onSelectXUser(author)
+                            gif.isFanboxPost -> {
+                                val cid = MediaMetaRegistry.creatorId(gif.id) ?: author
+                                if (cid.isNotBlank()) onSelectFanboxCreator(cid, author)
+                            }
+                            gif.isPixivPost -> {
+                                val uid = MediaMetaRegistry.creatorId(gif.id) ?: author
+                                if (uid.isNotBlank()) onSelectPixivUser(uid, author)
+                            }
+                            gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
+                            gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
+                            !gif.isLongVideoPost -> onSelectUser(author)
+                        }
+                    }
+                )
+            }
+            val srcName = gif.longVideoSiteLabel ?: when {
+                gif.isOnlyFansPost -> "OnlyFans"
+                gif.isXPost -> "𝕏"
+                gif.isFanboxPost -> "FANBOX"
+                gif.isPixivPost -> "Pixiv"
+                gif.isRule34VideoPost -> "Rule34Video"
+                gif.isRule34Post -> "Rule34"
+                else -> gif.subreddit?.let { "r/$it" }
+            }
+            if (!srcName.isNullOrEmpty()) {
+                Text(srcName, color = Theme.accentBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+            val rel = gif.relativeTime
+            if (rel.isNotEmpty()) Text("· $rel", color = Theme.textSecondary, fontSize = 12.sp)
+            if (OfflineManager.isDownloaded(activeDownloadGif)) {
+                Text("· Offline", color = Color(0xFF4ADE80), fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+        gif.title?.takeIf { it.isNotEmpty() }?.let {
+            Text(it, color = Color.White.copy(0.92f), fontSize = 13.sp)
+        }
+        val metaParts = listOfNotNull(
+            gif.upvotes?.takeIf { it > 0 }?.let { "${Gif.shortCount(it)} likes" },
+            if (!isShowingImage && (gif.duration ?: 0.0) > 1.0) formatTime(gif.duration!!) else null,
+            if ((gif.width ?: 0) > 0 && (gif.height ?: 0) > 0) "${gif.width}×${gif.height}" else null
+        )
+        if (metaParts.isNotEmpty()) {
+            Text(metaParts.joinToString(" · "), color = Theme.textSecondary, fontSize = 11.5.sp)
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.ReelActiveOverlay(
+    gif: Gif,
+    activeDownloadGif: Gif,
+    isShowingImage: Boolean,
+    isLandscape: Boolean,
+    isActive: Boolean,
+    exoPlayer: ExoPlayer?,
+    muted: Boolean,
+    activeDownloads: Set<String>,
+    downloadProgressMap: Map<String, Double>,
+    onToggleOrientation: () -> Unit,
+    onSelectOFCreator: (String, String) -> Unit,
+    onSelectXUser: (String) -> Unit,
+    onSelectFanboxCreator: (String, String?) -> Unit,
+    onSelectPixivUser: (String, String?) -> Unit,
+    onSelectRule34Tag: (String) -> Unit,
+    onSelectSubreddit: (String) -> Unit,
+    onSelectUser: (String) -> Unit,
+    onOpenTuneFeed: () -> Unit,
+    onShare: () -> Unit,
+    onShowMore: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+
+    // Flagship Immersive Overlay (PDF Sections 07, 08, 10, 12):
+    // Subtle bottom contrast scrim, clean metadata left, borderless 24dp icon rail right, hairline timeline bottom.
+    Box(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(260.dp)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                )
+            )
+    )
+
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(bottom = 72.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.Bottom
+        ) {
+            // Bottom-Left Clean Metadata (PDF Sections 07 & 10 — eliminates the 7 overlapping circles!)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 12.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val creatorDisplay = gif.author?.takeIf { it.isNotBlank() && !it.equals("rule34", true) && !it.equals("rule34video", true) }
+                val sourceLabel = gif.longVideoSiteLabel ?: when {
+                    gif.isOnlyFansPost -> "OnlyFans"
+                    gif.isXPost -> "𝕏"
+                    gif.isFanboxPost -> "FANBOX"
+                    gif.isPixivPost -> "Pixiv"
+                    gif.isRule34VideoPost -> "Rule34Video"
+                    gif.isRule34Post -> "Rule34"
+                    !gif.subreddit.isNullOrBlank() -> "r/${gif.subreddit}"
+                    else -> "Feed"
+                }
+                val canFollow = !gif.isPixivPost && !gif.isFanboxPost &&
+                    (!gif.author.isNullOrEmpty() || !gif.subreddit.isNullOrEmpty() || !gif.onlyFansCreatorId.isNullOrEmpty())
+                val ofKey = gif.onlyFansCreatorId ?: gif.author
+                val isFollowed = if (canFollow) when {
+                    gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.isFollowingOFCreator(it, gif.author ?: it) } == true
+                    gif.isXPost -> gif.author?.let { UserStore.shared.isFollowingXUser(it) } == true
+                    gif.isRule34Post -> {
+                        val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
+                        firstTag != null && UserStore.shared.isSavedRule34Tag(firstTag)
+                    }
+                    !gif.subreddit.isNullOrEmpty() -> UserStore.shared.isFollowingSubreddit(gif.subreddit!!)
+                    else -> gif.author?.let { UserStore.shared.isFollowingUser(it) } == true
+                } else false
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = creatorDisplay?.let { if (gif.isXPost || gif.isOnlyFansPost) "@$it" else it } ?: sourceLabel,
+                        color = Theme.textPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .clickable {
+                                when {
+                                    gif.isOnlyFansPost -> (gif.onlyFansCreatorId ?: gif.author)?.let { onSelectOFCreator(it, gif.author ?: it) }
+                                    gif.isXPost -> gif.author?.let { onSelectXUser(it) }
+                                    gif.isFanboxPost -> {
+                                        val cid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
+                                        if (!cid.isNullOrBlank()) onSelectFanboxCreator(cid, gif.author)
+                                    }
+                                    gif.isPixivPost -> {
+                                        val uid = MediaMetaRegistry.creatorId(gif.id) ?: gif.author
+                                        if (!uid.isNullOrBlank()) onSelectPixivUser(uid, gif.author)
+                                    }
+                                    gif.isRule34VideoPost -> onShowMore()
+                                    gif.isRule34Post -> {
+                                        val u = gif.author
+                                        onSelectRule34Tag(if (!u.isNullOrEmpty() && !u.equals("rule34", true)) "user:$u" else "")
+                                    }
+                                    gif.isLongVideoPost -> onShowMore()
+                                    gif.subreddit != null -> onSelectSubreddit(gif.subreddit!!)
+                                    gif.author != null -> onSelectUser(gif.author!!)
+                                }
+                            }
+                    )
+                    if (canFollow) {
+                        Text(
+                            text = if (isFollowed) "Following" else "Follow",
+                            color = if (isFollowed) Theme.textSecondary else Theme.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AppRadii.small))
+                                .background(if (isFollowed) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.16f))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(AppRadii.small))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val willFollow = !isFollowed
+                                    when {
+                                        gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, gif.author ?: it, null) }
+                                        gif.isXPost -> gif.author?.let { UserStore.shared.toggleFollowXUser(it) }
+                                        gif.isRule34Post -> {
+                                            val firstTag = MediaMetaRegistry.fullTags(gif.id).firstOrNull { !MediaMetaRegistry.isStopTag(it) }
+                                            if (firstTag != null) UserStore.shared.toggleSavedRule34Tag(firstTag)
+                                        }
+                                        !gif.subreddit.isNullOrEmpty() -> UserStore.shared.toggleFollowSubreddit(gif.subreddit!!)
+                                        else -> gif.author?.let { UserStore.shared.toggleFollowUser(it) }
+                                    }
+                                    UserStore.shared.recordFollowSignal(gif, willFollow)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                gif.title?.takeIf { it.isNotBlank() && !it.equals(creatorDisplay, true) }?.let { title ->
+                    Text(
+                        text = title,
+                        color = Theme.textPrimary.copy(alpha = 0.84f),
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Normal,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                val metaPieces = listOfNotNull(
+                    sourceLabel.takeIf { creatorDisplay != null },
+                    gif.duration?.takeIf { !isShowingImage && it > 1.0 }?.let { formatTime(it) },
+                    gif.relativeTime.takeIf { it.isNotEmpty() },
+                    if (OfflineManager.isDownloaded(activeDownloadGif)) "Saved" else null
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (metaPieces.isNotEmpty()) {
+                        Text(
+                            text = metaPieces.joinToString(" · "),
+                            color = Theme.textSecondary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (gif.isLongVideoPost || (!isShowingImage && (gif.width ?: 0) > (gif.height ?: 0) && (gif.height ?: 0) > 0)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(AppRadii.small))
+                                .background(Color.White.copy(alpha = 0.12f))
+                                .clickable { onToggleOrientation() }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Icon(Icons.Default.ScreenRotation, contentDescription = "Full Wide", tint = Theme.textPrimary, modifier = Modifier.size(12.dp))
+                            Text(if (isLandscape) "Portrait" else "Full", color = Theme.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+
+            // Right Action Rail (PDF Section 08: ZERO giant circles, crisp 24dp floating icons, 48dp invisible touch targets, NO "Sound" label!)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val liked = UserStore.shared.isLiked(gif)
+                val heartScale by animateFloatAsState(
+                    targetValue = if (liked) 1.0f else 0.96f,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+                    label = "heartScale"
+                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .pointerInput(gif.id) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        val result = withTimeoutOrNull(1500L) {
+                                            val up = waitForUpOrCancellation()
+                                            if (up != null) 1 else 0
+                                        }
+                                        when (result) {
+                                            null -> {
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                onOpenTuneFeed()
+                                                waitForUpOrCancellation()
+                                            }
+                                            1 -> {
+                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                UserStore.shared.toggleLike(gif)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    ) {
+                        Icon(
+                            imageVector = if (liked) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                            contentDescription = "Favorite",
+                            tint = if (liked) Theme.favorite else Theme.textPrimary,
+                            modifier = Modifier.size(25.dp).scale(heartScale)
+                        )
+                    }
+                    val baseUp = gif.upvotes ?: 0
+                    val displayUp = baseUp + if (liked) 1 else 0
+                    if (displayUp > 0) {
+                        Text(
+                            Gif.shortCount(displayUp),
+                            color = Theme.textPrimary.copy(alpha = 0.90f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.offset(y = (-6).dp)
+                        )
+                    }
+                }
+
+                // Compact Mute / Unmute icon (no permanent "Sound" label!)
+                if (!isShowingImage) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clickable {
+                                val wasMuted = muted
+                                UserStore.shared.updateSettings { it.copy(muted = !it.muted) }
+                                if (wasMuted) UserStore.shared.recordUnmuteSignal(gif)
+                            }
+                    ) {
+                        Icon(
+                            imageVector = if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                            contentDescription = if (muted) "Unmute" else "Mute",
+                            tint = if (muted) Theme.textSecondary else Theme.textPrimary,
+                            modifier = Modifier.size(23.dp)
+                        )
+                    }
+                }
+
+                // Download / Save (integrated inline progress ring -> checkmark)
+                val downloaded = OfflineManager.isDownloaded(activeDownloadGif)
+                val downloading = activeDownloadGif.id in activeDownloads
+                val dlFrac = downloadProgressMap[activeDownloadGif.id]?.toFloat()
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable { OfflineManager.toggleDownload(activeDownloadGif) }
+                ) {
+                    if (downloading) {
+                        if (dlFrac != null) {
+                            CircularProgressIndicator(
+                                progress = { dlFrac },
+                                color = Theme.interactiveAccent,
+                                trackColor = Color.White.copy(0.22f),
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            CircularProgressIndicator(color = Theme.interactiveAccent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        }
+                    } else {
+                        Icon(
+                            imageVector = if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download,
+                            contentDescription = if (downloaded) "Saved" else "Download",
+                            tint = if (downloaded) Theme.success else Theme.textPrimary,
+                            modifier = Modifier.size(23.dp)
+                        )
+                    }
+                }
+
+                // Share
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable { onShare() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Send,
+                        contentDescription = "Share",
+                        tint = Theme.textPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                // More (`...`) — opens contextual bottom sheet with Dislike, Sort, Shuffle, Auto-Scroll, Fit/Fill, Tags, etc.
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clickable { onShowMore() }
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.MoreHoriz,
+                        contentDescription = "More",
+                        tint = Theme.textPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        // Isolated full-width iOS Hairline PlayerScrubberBar (ZERO white vertical stick!)
+        if (!isShowingImage && exoPlayer != null) {
+            PlayerScrubberBar(player = exoPlayer, isActive = isActive)
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.ReelCollapsedOverlay(
+    gif: Gif,
+    activeDownloadGif: Gif,
+    isShowingImage: Boolean,
+    isLandscape: Boolean,
+    isActive: Boolean,
+    exoPlayer: ExoPlayer?,
+    muted: Boolean,
+    tinted: Boolean,
+    onExpandControls: () -> Unit,
+    onToggleOrientation: () -> Unit,
+    onOpenTuneFeed: () -> Unit
+) {
+    val haptic = LocalHapticFeedback.current
+
+    // Rich Collapsed / Zen Mode (exact iOS parity: ^ Controls + Full Wide + Quick Download/Like/Mute + Scrubber)
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .liquidGlassCapsule(tinted)
+                    .clickable { onExpandControls() }
+                    .padding(horizontal = 12.dp, vertical = 7.dp)
+            ) {
+                Icon(Icons.Default.KeyboardArrowUp, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                Text("Controls", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (gif.isLongVideoPost || isLandscape) {
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .liquidGlassCapsule(tinted)
+                        .clickable { onToggleOrientation() }
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                ) {
+                    Icon(Icons.Default.ScreenRotation, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                    Text(if (isLandscape) "Portrait" else "Full Wide", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            Spacer(Modifier.weight(1f))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val downloaded = OfflineManager.isDownloaded(activeDownloadGif)
+                IconButton(
+                    onClick = { OfflineManager.toggleDownload(activeDownloadGif) },
+                    modifier = Modifier.size(36.dp).liquidGlassCircle(tinted, active = downloaded)
+                ) {
+                    Icon(if (downloaded) Icons.Default.CheckCircle else Icons.Default.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(17.dp))
+                }
+                val liked = UserStore.shared.isLiked(gif)
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .liquidGlassCircle(tinted)
+                        .pointerInput(gif.id) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    val result = withTimeoutOrNull(1500L) {
+                                        val up = waitForUpOrCancellation()
+                                        if (up != null) 1 else 0
+                                    }
+                                    when (result) {
+                                        null -> {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onOpenTuneFeed()
+                                            waitForUpOrCancellation()
+                                        }
+                                        1 -> {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            UserStore.shared.toggleLike(gif)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    Icon(Icons.Default.Favorite, contentDescription = "Like (hold to tune feed)", tint = if (liked) Theme.accent else Color.White, modifier = Modifier.size(17.dp))
+                }
+                IconButton(
+                    onClick = { UserStore.shared.updateSettings { it.copy(muted = !it.muted) } },
+                    modifier = Modifier.size(36.dp).liquidGlassCircle(tinted)
+                ) {
+                    Icon(
+                        if (muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = "Sound",
+                        tint = Color.White,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
+        if (!isShowingImage && exoPlayer != null) {
+            PlayerScrubberBar(player = exoPlayer, isActive = isActive)
+        }
     }
 }
 

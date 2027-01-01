@@ -251,147 +251,131 @@ private data class CustomBackHistoryItem(
     val creatorGridSource: FeedSource?
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun GoonedMainShell() {
-    val ctx = LocalContext.current
-    val activity = ctx as? Activity
-    val haptic = LocalHapticFeedback.current
-    val userData by UserStore.shared.data.collectAsState()
-    val tinted = userData.settings.tintedGlass
-    val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    val scope = rememberCoroutineScope()
-
-    val followingModel = remember { FeedModel(FeedSource.Following) }
-    val forYouModel = remember { FeedModel(FeedSource.ForYou) }
-    val xForYouModel = remember { FeedModel(FeedSource.XForYou) }
-    val xFollowingModel = remember { FeedModel(FeedSource.XFollowing) }
-    val xBookmarksModel = remember { FeedModel(FeedSource.XBookmarks) }
-    val xLikesModel = remember { FeedModel(FeedSource.XLikes) }
-    val xImagesModel = remember { FeedModel(FeedSource.XImages) }
-    val redditHomeModel = remember { FeedModel(FeedSource.RedditHome) }
-    val redditPopularModel = remember { FeedModel(FeedSource.RedditPopular) }
-    val redditSavedModel = remember { FeedModel(FeedSource.RedditSaved) }
-    val redditUpvotedModel = remember { FeedModel(FeedSource.RedditUpvoted) }
-    val r34Model = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ALL)) }
-    val r34VideoModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO)) }
-    val r34VideosModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.VIDEOS)) }
-    val r34AnimatedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.ANIMATED)) }
-    val r34ImagesModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.IMAGES)) }
-    val r34SavedModel = remember { FeedModel(FeedSource.Rule34("", Rule34SubTab.SAVED)) }
-    val pixivForYouModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FOR_YOU)) }
-    val pixivFollowingModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FOLLOWING)) }
-    val pixivRankingModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.RANKING)) }
-    val pixivFanboxModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.FANBOX)) }
-    val pixivBookmarksModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.BOOKMARKS)) }
-    val pixivUgoiraModel = remember { FeedModel(FeedSource.PixivSub(PixivSubTab.UGOIRA)) }
-    val ofForYouModel = remember { FeedModel(FeedSource.OFForYou) }
-    val ofTrendingModel = remember { FeedModel(FeedSource.OFTrending) }
-    val ofLatestModel = remember { FeedModel(FeedSource.OFLatest) }
-    val ofDMsModel = remember { FeedModel(FeedSource.OFDMs) }
+private class FeedModelRegistry {
+    val following = FeedModel(FeedSource.Following)
+    val forYou = FeedModel(FeedSource.ForYou)
+    val xForYou = FeedModel(FeedSource.XForYou)
+    val xFollowing = FeedModel(FeedSource.XFollowing)
+    val xBookmarks = FeedModel(FeedSource.XBookmarks)
+    val xLikes = FeedModel(FeedSource.XLikes)
+    val xImages = FeedModel(FeedSource.XImages)
+    val redditHome = FeedModel(FeedSource.RedditHome)
+    val redditPopular = FeedModel(FeedSource.RedditPopular)
+    val redditSaved = FeedModel(FeedSource.RedditSaved)
+    val redditUpvoted = FeedModel(FeedSource.RedditUpvoted)
+    val r34 = FeedModel(FeedSource.Rule34("", Rule34SubTab.ALL))
+    val r34Video = FeedModel(FeedSource.Rule34("", Rule34SubTab.R34_VIDEO))
+    val r34Videos = FeedModel(FeedSource.Rule34("", Rule34SubTab.VIDEOS))
+    val r34Animated = FeedModel(FeedSource.Rule34("", Rule34SubTab.ANIMATED))
+    val r34Images = FeedModel(FeedSource.Rule34("", Rule34SubTab.IMAGES))
+    val r34Saved = FeedModel(FeedSource.Rule34("", Rule34SubTab.SAVED))
+    val pixivForYou = FeedModel(FeedSource.PixivSub(PixivSubTab.FOR_YOU))
+    val pixivFollowing = FeedModel(FeedSource.PixivSub(PixivSubTab.FOLLOWING))
+    val pixivRanking = FeedModel(FeedSource.PixivSub(PixivSubTab.RANKING))
+    val pixivFanbox = FeedModel(FeedSource.PixivSub(PixivSubTab.FANBOX))
+    val pixivBookmarks = FeedModel(FeedSource.PixivSub(PixivSubTab.BOOKMARKS))
+    val pixivUgoira = FeedModel(FeedSource.PixivSub(PixivSubTab.UGOIRA))
+    val ofForYou = FeedModel(FeedSource.OFForYou)
+    val ofTrending = FeedModel(FeedSource.OFTrending)
+    val ofLatest = FeedModel(FeedSource.OFLatest)
+    val ofDMs = FeedModel(FeedSource.OFDMs)
     // 7 persistent LongVideo FeedModels matching iOS (preserves scroll position per site!)
-    val longAllModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.ALL)) }
-    val longEpornerModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.EPORNER)) }
-    val longXVideosModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.XVIDEOS)) }
-    val longPornhubModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.PORNHUB)) }
-    val longXHamsterModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.XHAMSTER)) }
-    val longSpankBangModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.SPANKBANG)) }
-    val longEromeModel = remember { FeedModel(FeedSource.LongVideos(LongVideoSite.EROME)) }
-    val customModel = remember { FeedModel(FeedSource.ForYou) }
+    val longAll = FeedModel(FeedSource.LongVideos(LongVideoSite.ALL))
+    val longEporner = FeedModel(FeedSource.LongVideos(LongVideoSite.EPORNER))
+    val longXVideos = FeedModel(FeedSource.LongVideos(LongVideoSite.XVIDEOS))
+    val longPornhub = FeedModel(FeedSource.LongVideos(LongVideoSite.PORNHUB))
+    val longXHamster = FeedModel(FeedSource.LongVideos(LongVideoSite.XHAMSTER))
+    val longSpankBang = FeedModel(FeedSource.LongVideos(LongVideoSite.SPANKBANG))
+    val longErome = FeedModel(FeedSource.LongVideos(LongVideoSite.EROME))
+    val custom = FeedModel(FeedSource.ForYou)
 
-    var activeChannel by remember { mutableStateOf(HomeChannel.FOR_YOU) }
-    var lastXChannel by remember { mutableStateOf(HomeChannel.X_FOR_YOU) }
-    var lastRedditChannel by remember { mutableStateOf(HomeChannel.REDDIT_HOME) }
-    var lastR34Channel by remember { mutableStateOf(HomeChannel.RULE34) }
-    var lastPixivChannel by remember { mutableStateOf(HomeChannel.PIXIV_FOR_YOU) }
-    var lastOFChannel by remember { mutableStateOf(HomeChannel.OF_FOR_YOU) }
-    var lastLongChannel by remember { mutableStateOf(HomeChannel.LONG_ALL) }
-    var showR34GridMode by remember { mutableStateOf(false) }
-    val r34GridStates = remember { mutableMapOf<HomeChannel, androidx.compose.foundation.lazy.grid.LazyGridState>() }
-    val vibeMode by SmartTasteEngine.shared.vibeMode.collectAsState()
-
-    var activeTab by remember { mutableStateOf(GoonedDockTab.HOME) }
-    val slotPostIDs = remember { mutableStateMapOf<HomeChannel, String?>() }
-    val backStack = remember { mutableStateListOf<CustomBackHistoryItem>() }
-    var creatorGridSource by remember { mutableStateOf<FeedSource?>(null) }
-    var showSettingsModal by remember { mutableStateOf(false) }
-    var showXLogin by remember { mutableStateOf(false) }
-    var showRedditLogin by remember { mutableStateOf(false) }
-    var showPixivLogin by remember { mutableStateOf(false) }
-    var showR34Key by remember { mutableStateOf(false) }
-    var pendingFeedAfterLogin by remember { mutableStateOf<FeedSource?>(null) }
-
-    val receivedPost by ShareService.pendingReceivedPost.collectAsState()
-    val receivedPosts by ShareService.pendingReceivedPosts.collectAsState()
-    val receivedTitle by ShareService.pendingReceivedTitle.collectAsState()
-    val isAppForeground by RootDeepLinkState.isAppForeground.collectAsState()
-
-    // Dynamic orientation lock: allow landscape on Home feed, force portrait on Likes/Browse/Profile
-    LaunchedEffect(activeTab) {
-        activity?.requestedOrientation = if (activeTab == GoonedDockTab.HOME) {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        }
+    fun modelFor(ch: HomeChannel): FeedModel = when (ch) {
+        HomeChannel.FOLLOWING -> following
+        HomeChannel.FOR_YOU -> forYou
+        HomeChannel.X_FOR_YOU -> xForYou
+        HomeChannel.X_FOLLOWING -> xFollowing
+        HomeChannel.X_BOOKMARKS -> xBookmarks
+        HomeChannel.X_LIKES -> xLikes
+        HomeChannel.X_IMAGES -> xImages
+        HomeChannel.REDDIT_HOME -> redditHome
+        HomeChannel.REDDIT_POPULAR -> redditPopular
+        HomeChannel.REDDIT_SAVED -> redditSaved
+        HomeChannel.REDDIT_UPVOTED -> redditUpvoted
+        HomeChannel.RULE34 -> r34
+        HomeChannel.RULE34_R34VIDEO -> r34Video
+        HomeChannel.RULE34_VIDEOS -> r34Videos
+        HomeChannel.RULE34_ANIMATED -> r34Animated
+        HomeChannel.RULE34_IMAGES -> r34Images
+        HomeChannel.RULE34_SAVED -> r34Saved
+        HomeChannel.PIXIV_FOR_YOU -> pixivForYou
+        HomeChannel.PIXIV_FOLLOWING -> pixivFollowing
+        HomeChannel.PIXIV_RANKING -> pixivRanking
+        HomeChannel.PIXIV_FANBOX -> pixivFanbox
+        HomeChannel.PIXIV_BOOKMARKS -> pixivBookmarks
+        HomeChannel.PIXIV_UGOIRA -> pixivUgoira
+        HomeChannel.OF_FOR_YOU -> ofForYou
+        HomeChannel.OF_TRENDING -> ofTrending
+        HomeChannel.OF_LATEST -> ofLatest
+        HomeChannel.OF_DMS -> ofDMs
+        HomeChannel.LONG_ALL -> longAll
+        HomeChannel.LONG_EPORNER -> longEporner
+        HomeChannel.LONG_XVIDEOS -> longXVideos
+        HomeChannel.LONG_PORNHUB -> longPornhub
+        HomeChannel.LONG_XHAMSTER -> longXHamster
+        HomeChannel.LONG_SPANKBANG -> longSpankBang
+        HomeChannel.LONG_EROME -> longErome
+        HomeChannel.CUSTOM -> custom
     }
 
-    // Live taste-change observers: immediately re-rank, purge suppressed items & fetch fresh candidates (A6)
-    LaunchedEffect(userData.algorithm.boostedTags, userData.algorithm.blockedTags) {
-        kotlinx.coroutines.delay(350)
-        for (m in listOf(forYouModel, xForYouModel, r34Model, ofForYouModel, longAllModel)) {
-            if (m.items.value.isEmpty()) continue
-            m.purgeSuppressedItems()
-            m.refreshTailForUpdatedTaste(fetchFresh = m === forYouModel && activeChannel == HomeChannel.FOR_YOU)
-        }
-    }
+    fun tasteRefreshTargets(): List<FeedModel> = listOf(forYou, xForYou, r34, ofForYou, longAll)
+}
 
-    val activeModel = when (activeChannel) {
-        HomeChannel.FOLLOWING -> followingModel
-        HomeChannel.FOR_YOU -> forYouModel
-        HomeChannel.X_FOR_YOU -> xForYouModel
-        HomeChannel.X_FOLLOWING -> xFollowingModel
-        HomeChannel.X_BOOKMARKS -> xBookmarksModel
-        HomeChannel.X_LIKES -> xLikesModel
-        HomeChannel.X_IMAGES -> xImagesModel
-        HomeChannel.REDDIT_HOME -> redditHomeModel
-        HomeChannel.REDDIT_POPULAR -> redditPopularModel
-        HomeChannel.REDDIT_SAVED -> redditSavedModel
-        HomeChannel.REDDIT_UPVOTED -> redditUpvotedModel
-        HomeChannel.RULE34 -> r34Model
-        HomeChannel.RULE34_R34VIDEO -> r34VideoModel
-        HomeChannel.RULE34_VIDEOS -> r34VideosModel
-        HomeChannel.RULE34_ANIMATED -> r34AnimatedModel
-        HomeChannel.RULE34_IMAGES -> r34ImagesModel
-        HomeChannel.RULE34_SAVED -> r34SavedModel
-        HomeChannel.PIXIV_FOR_YOU -> pixivForYouModel
-        HomeChannel.PIXIV_FOLLOWING -> pixivFollowingModel
-        HomeChannel.PIXIV_RANKING -> pixivRankingModel
-        HomeChannel.PIXIV_FANBOX -> pixivFanboxModel
-        HomeChannel.PIXIV_BOOKMARKS -> pixivBookmarksModel
-        HomeChannel.PIXIV_UGOIRA -> pixivUgoiraModel
-        HomeChannel.OF_FOR_YOU -> ofForYouModel
-        HomeChannel.OF_TRENDING -> ofTrendingModel
-        HomeChannel.OF_LATEST -> ofLatestModel
-        HomeChannel.OF_DMS -> ofDMsModel
-        HomeChannel.LONG_ALL -> longAllModel
-        HomeChannel.LONG_EPORNER -> longEpornerModel
-        HomeChannel.LONG_XVIDEOS -> longXVideosModel
-        HomeChannel.LONG_PORNHUB -> longPornhubModel
-        HomeChannel.LONG_XHAMSTER -> longXHamsterModel
-        HomeChannel.LONG_SPANKBANG -> longSpankBangModel
-        HomeChannel.LONG_EROME -> longEromeModel
-        HomeChannel.CUSTOM -> customModel
-    }
+private class MainShellState {
+    val feeds = FeedModelRegistry()
+    var activeChannel by mutableStateOf(HomeChannel.FOR_YOU)
+    var lastXChannel by mutableStateOf(HomeChannel.X_FOR_YOU)
+    var lastRedditChannel by mutableStateOf(HomeChannel.REDDIT_HOME)
+    var lastR34Channel by mutableStateOf(HomeChannel.RULE34)
+    var lastPixivChannel by mutableStateOf(HomeChannel.PIXIV_FOR_YOU)
+    var lastOFChannel by mutableStateOf(HomeChannel.OF_FOR_YOU)
+    var lastLongChannel by mutableStateOf(HomeChannel.LONG_ALL)
+    var showR34GridMode by mutableStateOf(false)
+    val r34GridStates = mutableMapOf<HomeChannel, androidx.compose.foundation.lazy.grid.LazyGridState>()
+
+    var activeTab by mutableStateOf(GoonedDockTab.HOME)
+    val slotPostIDs = mutableStateMapOf<HomeChannel, String?>()
+    val backStack = mutableStateListOf<CustomBackHistoryItem>()
+    var creatorGridSource by mutableStateOf<FeedSource?>(null)
+    var showSettingsModal by mutableStateOf(false)
+    var showXLogin by mutableStateOf(false)
+    var showRedditLogin by mutableStateOf(false)
+    var showPixivLogin by mutableStateOf(false)
+    var showR34Key by mutableStateOf(false)
+    var showSourceSheet by mutableStateOf(false)
+    var pendingFeedAfterLogin by mutableStateOf<FeedSource?>(null)
+
+    val activeModel: FeedModel get() = feeds.modelFor(activeChannel)
+
+    val isXGroup: Boolean get() = activeChannel in setOf(HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES)
+    val isRedditGroup: Boolean get() = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)
+    val isRule34Group: Boolean get() = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
+    val isPixivGroup: Boolean get() = activeChannel in setOf(HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA)
+    val isOFGroup: Boolean get() = activeChannel in setOf(HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS)
+    val isLongGroup: Boolean get() = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
+
+    val hasAnyOverlayOrBack: Boolean
+        get() = showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
+            showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     fun pushBack(returnTab: GoonedDockTab = activeTab, gridSrc: FeedSource? = null) {
         if (backStack.size >= 16) backStack.removeAt(0)
         backStack.add(
             CustomBackHistoryItem(
                 channel = activeChannel,
-                customSource = if (activeChannel == HomeChannel.CUSTOM) customModel.source.value else null,
-                customItems = if (activeChannel == HomeChannel.CUSTOM) customModel.items.value else emptyList(),
-                customCursor = if (activeChannel == HomeChannel.CUSTOM) customModel.currentCursor else null,
-                customHasMore = if (activeChannel == HomeChannel.CUSTOM) customModel.canLoadMore else true,
+                customSource = if (activeChannel == HomeChannel.CUSTOM) feeds.custom.source.value else null,
+                customItems = if (activeChannel == HomeChannel.CUSTOM) feeds.custom.items.value else emptyList(),
+                customCursor = if (activeChannel == HomeChannel.CUSTOM) feeds.custom.currentCursor else null,
+                customHasMore = if (activeChannel == HomeChannel.CUSTOM) feeds.custom.canLoadMore else true,
                 postID = slotPostIDs[activeChannel],
                 returnTab = returnTab,
                 creatorGridSource = gridSrc
@@ -403,7 +387,7 @@ fun GoonedMainShell() {
         val prev = backStack.removeLastOrNull()
         if (prev != null) {
             if (prev.channel == HomeChannel.CUSTOM) {
-                customModel.switchSource(
+                feeds.custom.switchSource(
                     prev.customSource ?: FeedSource.ForYou,
                     initialItems = prev.customItems,
                     cursor = prev.customCursor,
@@ -423,10 +407,7 @@ fun GoonedMainShell() {
         }
     }
 
-    val hasAnyOverlayOrBack = showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
-        showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
-
-    BackHandler(enabled = hasAnyOverlayOrBack) {
+    fun handleBack() {
         when {
             showXLogin -> showXLogin = false
             showRedditLogin -> showRedditLogin = false
@@ -446,7 +427,7 @@ fun GoonedMainShell() {
         else -> false
     }
 
-    fun switchToChannel(target: HomeChannel, model: FeedModel, forceReload: Boolean) {
+    fun switchToChannel(target: HomeChannel, model: FeedModel, forceReload: Boolean, scope: CoroutineScope) {
         val alreadyHere = activeChannel == target && activeTab == GoonedDockTab.HOME
         val prevChannel = activeChannel
         backStack.clear()
@@ -468,123 +449,153 @@ fun GoonedMainShell() {
         }
     }
 
-    fun selectFeed(src: FeedSource, forceReload: Boolean = false) {
+    fun selectFeed(src: FeedSource, scope: CoroutineScope, forceReload: Boolean = false) {
         if (!forceReload && isCreatorProfile(src)) {
             creatorGridSource = src
             return
         }
         when (src) {
-            FeedSource.Following -> switchToChannel(HomeChannel.FOLLOWING, followingModel, forceReload)
-            FeedSource.ForYou -> switchToChannel(HomeChannel.FOR_YOU, forYouModel, forceReload)
-            FeedSource.XForYou -> switchToChannel(HomeChannel.X_FOR_YOU, xForYouModel, forceReload)
-            FeedSource.XFollowing -> switchToChannel(HomeChannel.X_FOLLOWING, xFollowingModel, forceReload)
-            FeedSource.XBookmarks -> switchToChannel(HomeChannel.X_BOOKMARKS, xBookmarksModel, forceReload)
-            FeedSource.XLikes -> switchToChannel(HomeChannel.X_LIKES, xLikesModel, forceReload)
-            FeedSource.XImages -> switchToChannel(HomeChannel.X_IMAGES, xImagesModel, forceReload)
-            FeedSource.RedditHome -> { lastRedditChannel = HomeChannel.REDDIT_HOME; switchToChannel(HomeChannel.REDDIT_HOME, redditHomeModel, forceReload) }
-            FeedSource.RedditPopular -> { lastRedditChannel = HomeChannel.REDDIT_POPULAR; switchToChannel(HomeChannel.REDDIT_POPULAR, redditPopularModel, forceReload) }
-            FeedSource.RedditSaved -> { lastRedditChannel = HomeChannel.REDDIT_SAVED; switchToChannel(HomeChannel.REDDIT_SAVED, redditSavedModel, forceReload) }
-            FeedSource.RedditUpvoted -> { lastRedditChannel = HomeChannel.REDDIT_UPVOTED; switchToChannel(HomeChannel.REDDIT_UPVOTED, redditUpvotedModel, forceReload) }
-            FeedSource.OFForYou -> switchToChannel(HomeChannel.OF_FOR_YOU, ofForYouModel, forceReload)
-            FeedSource.OFTrending -> switchToChannel(HomeChannel.OF_TRENDING, ofTrendingModel, forceReload)
-            FeedSource.OFLatest -> switchToChannel(HomeChannel.OF_LATEST, ofLatestModel, forceReload)
-            FeedSource.OFDMs -> switchToChannel(HomeChannel.OF_DMS, ofDMsModel, forceReload)
+            FeedSource.Following -> switchToChannel(HomeChannel.FOLLOWING, feeds.following, forceReload, scope)
+            FeedSource.ForYou -> switchToChannel(HomeChannel.FOR_YOU, feeds.forYou, forceReload, scope)
+            FeedSource.XForYou -> switchToChannel(HomeChannel.X_FOR_YOU, feeds.xForYou, forceReload, scope)
+            FeedSource.XFollowing -> switchToChannel(HomeChannel.X_FOLLOWING, feeds.xFollowing, forceReload, scope)
+            FeedSource.XBookmarks -> switchToChannel(HomeChannel.X_BOOKMARKS, feeds.xBookmarks, forceReload, scope)
+            FeedSource.XLikes -> switchToChannel(HomeChannel.X_LIKES, feeds.xLikes, forceReload, scope)
+            FeedSource.XImages -> switchToChannel(HomeChannel.X_IMAGES, feeds.xImages, forceReload, scope)
+            FeedSource.RedditHome -> { lastRedditChannel = HomeChannel.REDDIT_HOME; switchToChannel(HomeChannel.REDDIT_HOME, feeds.redditHome, forceReload, scope) }
+            FeedSource.RedditPopular -> { lastRedditChannel = HomeChannel.REDDIT_POPULAR; switchToChannel(HomeChannel.REDDIT_POPULAR, feeds.redditPopular, forceReload, scope) }
+            FeedSource.RedditSaved -> { lastRedditChannel = HomeChannel.REDDIT_SAVED; switchToChannel(HomeChannel.REDDIT_SAVED, feeds.redditSaved, forceReload, scope) }
+            FeedSource.RedditUpvoted -> { lastRedditChannel = HomeChannel.REDDIT_UPVOTED; switchToChannel(HomeChannel.REDDIT_UPVOTED, feeds.redditUpvoted, forceReload, scope) }
+            FeedSource.OFForYou -> switchToChannel(HomeChannel.OF_FOR_YOU, feeds.ofForYou, forceReload, scope)
+            FeedSource.OFTrending -> switchToChannel(HomeChannel.OF_TRENDING, feeds.ofTrending, forceReload, scope)
+            FeedSource.OFLatest -> switchToChannel(HomeChannel.OF_LATEST, feeds.ofLatest, forceReload, scope)
+            FeedSource.OFDMs -> switchToChannel(HomeChannel.OF_DMS, feeds.ofDMs, forceReload, scope)
             is FeedSource.Rule34 -> if (src.tag.isEmpty()) {
                 when (src.subTab) {
-                    Rule34SubTab.ALL -> switchToChannel(HomeChannel.RULE34, r34Model, forceReload)
-                    Rule34SubTab.R34_VIDEO -> switchToChannel(HomeChannel.RULE34_R34VIDEO, r34VideoModel, forceReload)
-                    Rule34SubTab.VIDEOS -> switchToChannel(HomeChannel.RULE34_VIDEOS, r34VideosModel, forceReload)
-                    Rule34SubTab.ANIMATED -> switchToChannel(HomeChannel.RULE34_ANIMATED, r34AnimatedModel, forceReload)
-                    Rule34SubTab.IMAGES -> switchToChannel(HomeChannel.RULE34_IMAGES, r34ImagesModel, forceReload)
-                    Rule34SubTab.SAVED -> switchToChannel(HomeChannel.RULE34_SAVED, r34SavedModel, forceReload)
+                    Rule34SubTab.ALL -> switchToChannel(HomeChannel.RULE34, feeds.r34, forceReload, scope)
+                    Rule34SubTab.R34_VIDEO -> switchToChannel(HomeChannel.RULE34_R34VIDEO, feeds.r34Video, forceReload, scope)
+                    Rule34SubTab.VIDEOS -> switchToChannel(HomeChannel.RULE34_VIDEOS, feeds.r34Videos, forceReload, scope)
+                    Rule34SubTab.ANIMATED -> switchToChannel(HomeChannel.RULE34_ANIMATED, feeds.r34Animated, forceReload, scope)
+                    Rule34SubTab.IMAGES -> switchToChannel(HomeChannel.RULE34_IMAGES, feeds.r34Images, forceReload, scope)
+                    Rule34SubTab.SAVED -> switchToChannel(HomeChannel.RULE34_SAVED, feeds.r34Saved, forceReload, scope)
                 }
             } else {
                 pushBack(activeTab)
                 activeChannel = HomeChannel.CUSTOM
-                customModel.switchSource(src)
+                feeds.custom.switchSource(src)
             }
             is FeedSource.PixivSub -> when (src.subTab) {
-                PixivSubTab.FOR_YOU -> switchToChannel(HomeChannel.PIXIV_FOR_YOU, pixivForYouModel, forceReload)
-                PixivSubTab.FOLLOWING -> switchToChannel(HomeChannel.PIXIV_FOLLOWING, pixivFollowingModel, forceReload)
-                PixivSubTab.RANKING -> switchToChannel(HomeChannel.PIXIV_RANKING, pixivRankingModel, forceReload)
-                PixivSubTab.FANBOX -> switchToChannel(HomeChannel.PIXIV_FANBOX, pixivFanboxModel, forceReload)
-                PixivSubTab.BOOKMARKS -> switchToChannel(HomeChannel.PIXIV_BOOKMARKS, pixivBookmarksModel, forceReload)
-                PixivSubTab.UGOIRA -> switchToChannel(HomeChannel.PIXIV_UGOIRA, pixivUgoiraModel, forceReload)
+                PixivSubTab.FOR_YOU -> switchToChannel(HomeChannel.PIXIV_FOR_YOU, feeds.pixivForYou, forceReload, scope)
+                PixivSubTab.FOLLOWING -> switchToChannel(HomeChannel.PIXIV_FOLLOWING, feeds.pixivFollowing, forceReload, scope)
+                PixivSubTab.RANKING -> switchToChannel(HomeChannel.PIXIV_RANKING, feeds.pixivRanking, forceReload, scope)
+                PixivSubTab.FANBOX -> switchToChannel(HomeChannel.PIXIV_FANBOX, feeds.pixivFanbox, forceReload, scope)
+                PixivSubTab.BOOKMARKS -> switchToChannel(HomeChannel.PIXIV_BOOKMARKS, feeds.pixivBookmarks, forceReload, scope)
+                PixivSubTab.UGOIRA -> switchToChannel(HomeChannel.PIXIV_UGOIRA, feeds.pixivUgoira, forceReload, scope)
             }
             is FeedSource.LongVideos -> when (src.site) {
-                LongVideoSite.ALL -> switchToChannel(HomeChannel.LONG_ALL, longAllModel, forceReload)
-                LongVideoSite.EPORNER -> switchToChannel(HomeChannel.LONG_EPORNER, longEpornerModel, forceReload)
-                LongVideoSite.XVIDEOS -> switchToChannel(HomeChannel.LONG_XVIDEOS, longXVideosModel, forceReload)
-                LongVideoSite.PORNHUB -> switchToChannel(HomeChannel.LONG_PORNHUB, longPornhubModel, forceReload)
-                LongVideoSite.XHAMSTER -> switchToChannel(HomeChannel.LONG_XHAMSTER, longXHamsterModel, forceReload)
-                LongVideoSite.SPANKBANG -> switchToChannel(HomeChannel.LONG_SPANKBANG, longSpankBangModel, forceReload)
-                LongVideoSite.EROME -> switchToChannel(HomeChannel.LONG_EROME, longEromeModel, forceReload)
+                LongVideoSite.ALL -> switchToChannel(HomeChannel.LONG_ALL, feeds.longAll, forceReload, scope)
+                LongVideoSite.EPORNER -> switchToChannel(HomeChannel.LONG_EPORNER, feeds.longEporner, forceReload, scope)
+                LongVideoSite.XVIDEOS -> switchToChannel(HomeChannel.LONG_XVIDEOS, feeds.longXVideos, forceReload, scope)
+                LongVideoSite.PORNHUB -> switchToChannel(HomeChannel.LONG_PORNHUB, feeds.longPornhub, forceReload, scope)
+                LongVideoSite.XHAMSTER -> switchToChannel(HomeChannel.LONG_XHAMSTER, feeds.longXHamster, forceReload, scope)
+                LongVideoSite.SPANKBANG -> switchToChannel(HomeChannel.LONG_SPANKBANG, feeds.longSpankBang, forceReload, scope)
+                LongVideoSite.EROME -> switchToChannel(HomeChannel.LONG_EROME, feeds.longErome, forceReload, scope)
             }
             else -> {
-                if (activeChannel != HomeChannel.CUSTOM || customModel.source.value != src || activeTab != GoonedDockTab.HOME) {
+                if (activeChannel != HomeChannel.CUSTOM || feeds.custom.source.value != src || activeTab != GoonedDockTab.HOME) {
                     pushBack(activeTab)
                 }
                 activeChannel = HomeChannel.CUSTOM
-                if (customModel.source.value != src || forceReload) {
+                if (feeds.custom.source.value != src || forceReload) {
                     slotPostIDs[HomeChannel.CUSTOM] = null
-                    customModel.switchSource(src)
+                    feeds.custom.switchSource(src)
                 }
             }
         }
         activeTab = GoonedDockTab.HOME
     }
 
-    fun selectXOrLogin(src: FeedSource) {
+    fun selectXOrLogin(src: FeedSource, scope: CoroutineScope) {
         if (UserStore.shared.data.value.xSession.isConnected) {
-            selectFeed(src)
+            selectFeed(src, scope)
         } else {
-            if (!isCreatorProfile(src)) selectFeed(src)
+            if (!isCreatorProfile(src)) selectFeed(src, scope)
             pendingFeedAfterLogin = src
             showXLogin = true
         }
     }
 
-    fun selectRedditOrLogin(src: FeedSource) {
+    fun selectRedditOrLogin(src: FeedSource, scope: CoroutineScope) {
         if (UserStore.shared.data.value.redditSession.isConnected) {
-            selectFeed(src)
+            selectFeed(src, scope)
         } else {
-            if (!isCreatorProfile(src)) selectFeed(src)
+            if (!isCreatorProfile(src)) selectFeed(src, scope)
             pendingFeedAfterLogin = src
             showRedditLogin = true
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GoonedMainShell() {
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+    val haptic = LocalHapticFeedback.current
+    val userData by UserStore.shared.data.collectAsState()
+    val tinted = userData.settings.tintedGlass
+    val isLandscape = androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val scope = rememberCoroutineScope()
+
+    val shell = remember { MainShellState() }
+    val vibeMode by SmartTasteEngine.shared.vibeMode.collectAsState()
+
+    val receivedPost by ShareService.pendingReceivedPost.collectAsState()
+    val receivedPosts by ShareService.pendingReceivedPosts.collectAsState()
+    val receivedTitle by ShareService.pendingReceivedTitle.collectAsState()
+    val isAppForeground by RootDeepLinkState.isAppForeground.collectAsState()
+
+    LaunchedEffect(shell.activeTab) {
+        activity?.requestedOrientation = if (shell.activeTab == GoonedDockTab.HOME) {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    LaunchedEffect(userData.algorithm.boostedTags, userData.algorithm.blockedTags) {
+        kotlinx.coroutines.delay(350)
+        for (m in shell.feeds.tasteRefreshTargets()) {
+            if (m.items.value.isEmpty()) continue
+            m.purgeSuppressedItems()
+            m.refreshTailForUpdatedTaste(fetchFresh = m === shell.feeds.forYou && shell.activeChannel == HomeChannel.FOR_YOU)
+        }
+    }
+
+    BackHandler(enabled = shell.hasAnyOverlayOrBack) { shell.handleBack() }
 
     LaunchedEffect(receivedPost) {
         receivedPost?.let { p ->
-            pushBack(activeTab)
-            customModel.switchSource(FeedSource.CustomList("Shared Drop"), initialItems = listOf(p))
-            slotPostIDs[HomeChannel.CUSTOM] = p.id
-            activeChannel = HomeChannel.CUSTOM
-            activeTab = GoonedDockTab.HOME
+            shell.pushBack(shell.activeTab)
+            shell.feeds.custom.switchSource(FeedSource.CustomList("Shared Drop"), initialItems = listOf(p))
+            shell.slotPostIDs[HomeChannel.CUSTOM] = p.id
+            shell.activeChannel = HomeChannel.CUSTOM
+            shell.activeTab = GoonedDockTab.HOME
             ShareService.pendingReceivedPost.value = null
         }
     }
 
     LaunchedEffect(receivedPosts) {
         receivedPosts?.takeIf { it.isNotEmpty() }?.let { list ->
-            pushBack(activeTab)
-            customModel.switchSource(FeedSource.CustomList(receivedTitle ?: "Shared Collection"), initialItems = list)
-            slotPostIDs[HomeChannel.CUSTOM] = list.first().id
-            activeChannel = HomeChannel.CUSTOM
-            activeTab = GoonedDockTab.HOME
+            shell.pushBack(shell.activeTab)
+            shell.feeds.custom.switchSource(FeedSource.CustomList(receivedTitle ?: "Shared Collection"), initialItems = list)
+            shell.slotPostIDs[HomeChannel.CUSTOM] = list.first().id
+            shell.activeChannel = HomeChannel.CUSTOM
+            shell.activeTab = GoonedDockTab.HOME
             ShareService.pendingReceivedPosts.value = null
             ShareService.pendingReceivedTitle.value = null
         }
     }
-
-    // Feeds and headless WebViews load lazily on tab selection to keep cold-launch fast and jank-free.
-
-    val isXGroup = activeChannel in setOf(HomeChannel.X_FOR_YOU, HomeChannel.X_FOLLOWING, HomeChannel.X_BOOKMARKS, HomeChannel.X_LIKES, HomeChannel.X_IMAGES)
-    val isRedditGroup = activeChannel in setOf(HomeChannel.REDDIT_HOME, HomeChannel.REDDIT_POPULAR, HomeChannel.REDDIT_SAVED, HomeChannel.REDDIT_UPVOTED)
-    val isRule34Group = activeChannel in setOf(HomeChannel.RULE34, HomeChannel.RULE34_R34VIDEO, HomeChannel.RULE34_VIDEOS, HomeChannel.RULE34_ANIMATED, HomeChannel.RULE34_IMAGES, HomeChannel.RULE34_SAVED)
-    val isPixivGroup = activeChannel in setOf(HomeChannel.PIXIV_FOR_YOU, HomeChannel.PIXIV_FOLLOWING, HomeChannel.PIXIV_RANKING, HomeChannel.PIXIV_FANBOX, HomeChannel.PIXIV_BOOKMARKS, HomeChannel.PIXIV_UGOIRA)
-    val isOFGroup = activeChannel in setOf(HomeChannel.OF_FOR_YOU, HomeChannel.OF_TRENDING, HomeChannel.OF_LATEST, HomeChannel.OF_DMS)
-    val isLongGroup = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         // Attached invisible WebView host so Android Chromium runs XWebEngine unthrottled
@@ -597,357 +608,412 @@ fun GoonedMainShell() {
             modifier = Modifier.size(1.dp).alpha(0.01f)
         )
 
-        val primaryChannels = listOf(
-            HomeChannel.FOLLOWING,
-            HomeChannel.FOR_YOU,
-            HomeChannel.X_FOR_YOU,
-            HomeChannel.REDDIT_HOME,
-            HomeChannel.RULE34,
-            HomeChannel.PIXIV_FOR_YOU,
-            HomeChannel.OF_FOR_YOU,
-            HomeChannel.LONG_ALL,
-            HomeChannel.LONG_EROME
+        MainShellFeedHost(
+            shell = shell,
+            isAppForeground = isAppForeground,
+            scope = scope
         )
 
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(activeChannel, activeTab) {
-                    if (activeTab == GoonedDockTab.HOME) {
-                        var accumDx = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = { accumDx = 0f },
-                            onHorizontalDrag = { _, dragAmount -> accumDx += dragAmount },
-                            onDragEnd = {
-                                // Skip channel swipe if current post is a multi-slide Erome album!
-                                val curPostId = slotPostIDs[activeChannel]
-                                if (curPostId != null && MediaMetaRegistry.albumItems(curPostId).size > 1) {
-                                    accumDx = 0f
-                                    return@detectHorizontalDragGestures
-                                }
-                                if (activeChannel == HomeChannel.CUSTOM && accumDx > 120f) {
-                                    popBack()
-                                    accumDx = 0f
-                                    return@detectHorizontalDragGestures
-                                }
-                                val curBase = when {
-                                    isXGroup -> HomeChannel.X_FOR_YOU
-                                    isRedditGroup -> HomeChannel.REDDIT_HOME
-                                    isRule34Group -> HomeChannel.RULE34
-                                    isPixivGroup -> HomeChannel.PIXIV_FOR_YOU
-                                    isOFGroup -> HomeChannel.OF_FOR_YOU
-                                    isLongGroup -> HomeChannel.LONG_ALL
-                                    else -> activeChannel
-                                }
-                                val curIdx = primaryChannels.indexOf(curBase)
-                                if (curIdx >= 0 && kotlin.math.abs(accumDx) > 120f) {
-                                    val nextIdx = (curIdx + if (accumDx < 0) 1 else -1).coerceIn(0, primaryChannels.lastIndex)
-                                    if (nextIdx != curIdx) {
-                                        when (primaryChannels[nextIdx]) {
-                                            HomeChannel.FOLLOWING -> selectFeed(FeedSource.Following)
-                                            HomeChannel.FOR_YOU -> selectFeed(FeedSource.ForYou)
-                                            HomeChannel.X_FOR_YOU -> selectXOrLogin(FeedSource.XForYou)
-                                            HomeChannel.REDDIT_HOME -> selectRedditOrLogin(FeedSource.RedditHome)
-                                            HomeChannel.RULE34 -> selectFeed(FeedSource.Rule34(""))
-                                            HomeChannel.PIXIV_FOR_YOU -> selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU))
-                                            HomeChannel.OF_FOR_YOU -> selectFeed(FeedSource.OFForYou)
-                                            HomeChannel.LONG_ALL -> selectFeed(FeedSource.LongVideos(LongVideoSite.ALL))
-                                            HomeChannel.LONG_EROME -> selectFeed(FeedSource.LongVideos(LongVideoSite.EROME))
-                                            else -> {}
-                                        }
-                                    }
-                                }
-                                accumDx = 0f
-                            }
-                        )
-                    }
-                }
-        ) {
-            // CRITICAL FIX: key(activeChannel) so switching channels NEVER inherits a stale pagerState.currentPage!
-            key(activeChannel) {
-                FeedView(
-                    model = activeModel,
-                    isVisible = isAppForeground && activeTab == GoonedDockTab.HOME && !showSettingsModal && !showXLogin && !showRedditLogin && !showPixivLogin && !showR34Key && !showR34GridMode && creatorGridSource == null,
-                    targetPostId = slotPostIDs[activeChannel],
-                    onCurrentPostChanged = { slotPostIDs[activeChannel] = it },
-                    onOpenCategories = { activeTab = GoonedDockTab.BROWSE },
-                    onSelectSubreddit = { selectFeed(FeedSource.Subreddit(it)) },
-                    onSelectUser = { selectFeed(FeedSource.User(it)) },
-                    onSelectXUser = { selectXOrLogin(FeedSource.XUser(it)) },
-                    onSelectRule34Tag = { selectFeed(FeedSource.Rule34(it)) },
-                    onSelectOFCreator = { id, h -> selectFeed(FeedSource.OFCreator(id, h, null)) },
-                    onSelectPixivUser = { uid, name -> selectFeed(FeedSource.PixivUser(uid, name)) },
-                    onSelectFanboxCreator = { cid, name -> selectFeed(FeedSource.FanboxCreator(cid, name)) },
-                    onConnectX = { pendingFeedAfterLogin = if (activeModel.source.value.isXFeed) activeModel.source.value else FeedSource.XForYou; showXLogin = true },
-                    onConnectReddit = { pendingFeedAfterLogin = if (activeModel.source.value.isRedditPersonalFeed) activeModel.source.value else FeedSource.RedditHome; showRedditLogin = true },
-                    onConnectPixiv = { pendingFeedAfterLogin = if (activeModel.source.value.isPixivFeed) activeModel.source.value else FeedSource.PixivSub(PixivSubTab.FOR_YOU); showPixivLogin = true }
-                )
-            }
-        }
-
-        // Flagship Single-Row Top Header & Source/Filter Sheet (extracted to keep GoonedMainShell well under 256 DEX registers!)
-        var showSourceSheet by remember { mutableStateOf(false) }
-        if (activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape && !showR34GridMode && creatorGridSource == null) {
+        if (shell.activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape && !shell.showR34GridMode && shell.creatorGridSource == null) {
             TopFeedHeader(
-                activeChannel = activeChannel,
-                customTitle = customModel.source.value.displayTitle,
-                isRule34Group = isRule34Group,
+                activeChannel = shell.activeChannel,
+                customTitle = shell.feeds.custom.source.value.displayTitle,
+                isRule34Group = shell.isRule34Group,
                 r34AiFilterMode = userData.r34AiFilterMode,
-                showAnnouncement = activeChannel == HomeChannel.FOR_YOU && !hasAnyOverlayOrBack,
-                onPopBack = { popBack() },
-                onOpenSourceSheet = { showSourceSheet = true },
-                onOpenR34Grid = { showR34GridMode = true },
-                onOpenSearch = { activeTab = GoonedDockTab.BROWSE },
-                onOpenSettings = { showSettingsModal = true },
+                showAnnouncement = shell.activeChannel == HomeChannel.FOR_YOU && !shell.hasAnyOverlayOrBack,
+                onPopBack = { shell.popBack() },
+                onOpenSourceSheet = { shell.showSourceSheet = true },
+                onOpenR34Grid = { shell.showR34GridMode = true },
+                onOpenSearch = { shell.activeTab = GoonedDockTab.BROWSE },
+                onOpenSettings = { shell.showSettingsModal = true },
                 modifier = Modifier.align(Alignment.TopCenter)
             )
         }
 
-        if (showSourceSheet) {
+        if (shell.showSourceSheet) {
             SourceFilterBottomSheet(
-                activeChannel = activeChannel,
-                isXGroup = isXGroup,
-                isRedditGroup = isRedditGroup,
-                isRule34Group = isRule34Group,
-                isPixivGroup = isPixivGroup,
-                isOFGroup = isOFGroup,
-                isLongGroup = isLongGroup,
-                lastXChannel = lastXChannel,
-                lastRedditChannel = lastRedditChannel,
-                lastR34Channel = lastR34Channel,
-                lastPixivChannel = lastPixivChannel,
-                lastOFChannel = lastOFChannel,
-                lastLongChannel = lastLongChannel,
+                activeChannel = shell.activeChannel,
+                isXGroup = shell.isXGroup,
+                isRedditGroup = shell.isRedditGroup,
+                isRule34Group = shell.isRule34Group,
+                isPixivGroup = shell.isPixivGroup,
+                isOFGroup = shell.isOFGroup,
+                isLongGroup = shell.isLongGroup,
+                lastXChannel = shell.lastXChannel,
+                lastRedditChannel = shell.lastRedditChannel,
+                lastR34Channel = shell.lastR34Channel,
+                lastPixivChannel = shell.lastPixivChannel,
+                lastOFChannel = shell.lastOFChannel,
+                lastLongChannel = shell.lastLongChannel,
                 vibeMode = vibeMode,
                 userData = userData,
-                activeModel = activeModel,
-                onSelectFeed = { selectFeed(it) },
-                onSelectXOrLogin = { selectXOrLogin(it) },
-                onSelectRedditOrLogin = { selectRedditOrLogin(it) },
-                onOpenR34Grid = { showR34GridMode = true },
-                onRefreshActive = { scope.launch { activeModel.refresh() } },
-                onRefreshForYouVibe = { forYouModel.refreshTailForUpdatedTaste() },
+                activeModel = shell.activeModel,
+                onSelectFeed = { shell.selectFeed(it, scope) },
+                onSelectXOrLogin = { shell.selectXOrLogin(it, scope) },
+                onSelectRedditOrLogin = { shell.selectRedditOrLogin(it, scope) },
+                onOpenR34Grid = { shell.showR34GridMode = true },
+                onRefreshActive = { scope.launch { shell.activeModel.refresh() } },
+                onRefreshForYouVibe = { shell.feeds.forYou.refreshTailForUpdatedTaste() },
                 onConnectPixiv = {
-                    pendingFeedAfterLogin = activeModel.source.value
-                    showPixivLogin = true
+                    shell.pendingFeedAfterLogin = shell.activeModel.source.value
+                    shell.showPixivLogin = true
                 },
-                onDismiss = { showSourceSheet = false }
+                onDismiss = { shell.showSourceSheet = false }
             )
         }
 
-        when (activeTab) {
-            GoonedDockTab.LIKES -> GoonedLikesView(
-                onOpenSettings = { showSettingsModal = true },
-                onStartStash = { activeTab = GoonedDockTab.HOME },
-                onPlayLikedPost = { post ->
-                    pushBack(GoonedDockTab.LIKES)
-                    customModel.switchSource(FeedSource.CustomList("Liked"), initialItems = userData.liked)
-                    slotPostIDs[HomeChannel.CUSTOM] = post.id
-                    activeChannel = HomeChannel.CUSTOM
-                    activeTab = GoonedDockTab.HOME
-                },
-                onPlayOfflinePost = { post ->
-                    pushBack(GoonedDockTab.LIKES)
-                    customModel.switchSource(FeedSource.CustomList("Offline Vault"), initialItems = userData.downloaded)
-                    slotPostIDs[HomeChannel.CUSTOM] = post.id
-                    activeChannel = HomeChannel.CUSTOM
-                    activeTab = GoonedDockTab.HOME
-                }
-            )
-            GoonedDockTab.BROWSE -> {
-                val defaultScope = when {
-                    isOFGroup -> BrowseScope.ONLYFANS
-                    isRule34Group -> BrowseScope.RULE34
-                    isPixivGroup -> BrowseScope.PIXIV
-                    isXGroup -> BrowseScope.X
-                    isRedditGroup -> BrowseScope.REDDIT
-                    activeChannel == HomeChannel.LONG_EROME -> BrowseScope.EROME
-                    isLongGroup -> BrowseScope.LONG_VIDEOS
-                    else -> BrowseScope.ALL
-                }
-                GoonedBrowseOverlay(
-                    initialScope = defaultScope,
-                    onClose = { activeTab = GoonedDockTab.HOME },
-                    onSelectFeed = { src ->
-                        when {
-                            src.isXFeed -> selectXOrLogin(src)
-                            src.isRedditPersonalFeed -> selectRedditOrLogin(src)
-                            else -> selectFeed(src)
-                        }
-                    },
-                    onOpenPost = { post ->
-                        pushBack(GoonedDockTab.BROWSE)
-                        customModel.switchSource(FeedSource.CustomList("Shared Drop"), initialItems = listOf(post))
-                        slotPostIDs[HomeChannel.CUSTOM] = post.id
-                        activeChannel = HomeChannel.CUSTOM
-                        activeTab = GoonedDockTab.HOME
-                    },
-                    onConnectX = { pendingFeedAfterLogin = FeedSource.XForYou; showXLogin = true },
-                    onSetupR34Key = { showR34Key = true }
-                )
-            }
-            GoonedDockTab.PROFILE -> GoonedFollowsView(
-                onOpenSettings = { showSettingsModal = true },
-                onSelectFeed = { src ->
-                    when {
-                        src.isXFeed -> selectXOrLogin(src)
-                        src.isRedditPersonalFeed -> selectRedditOrLogin(src)
-                        else -> selectFeed(src)
-                    }
-                },
-                onConnectX = { pendingFeedAfterLogin = FeedSource.XForYou; showXLogin = true }
-            )
-            else -> {}
-        }
+        MainShellSecondaryTab(
+            shell = shell,
+            userData = userData,
+            scope = scope
+        )
 
-        // Compact Liquid Glass Bottom Dock (exact iOS sizing & proportions)
-        if (activeTab != GoonedDockTab.BROWSE && !(activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 28.dp, vertical = 8.dp)
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .liquidGlassCapsule(tinted)
-                    .pointerInput(activeTab) {
-                        var accumDy = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { accumDy = 0f },
-                            onVerticalDrag = { _, dy -> accumDy += dy },
-                            onDragEnd = {
-                                if (activeTab == GoonedDockTab.HOME && accumDy > 18f) {
-                                    UserStore.shared.updateSettings { it.copy(controlsCollapsed = true) }
-                                }
-                                accumDy = 0f
-                            }
-                        )
-                    }
-                    .padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                DockButton(Icons.Default.Home, Icons.Outlined.Home, activeTab == GoonedDockTab.HOME) {
+        if (shell.activeTab != GoonedDockTab.BROWSE && !(shell.activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
+            FloatingBottomDock(
+                activeTab = shell.activeTab,
+                tinted = tinted,
+                onCollapseControls = { UserStore.shared.updateSettings { it.copy(controlsCollapsed = true) } },
+                onSelectHome = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    if (activeTab == GoonedDockTab.HOME) {
-                        selectFeed(FeedSource.ForYou, forceReload = activeChannel == HomeChannel.FOR_YOU)
+                    if (shell.activeTab == GoonedDockTab.HOME) {
+                        shell.selectFeed(FeedSource.ForYou, scope, forceReload = shell.activeChannel == HomeChannel.FOR_YOU)
                     } else {
-                        activeTab = GoonedDockTab.HOME
+                        shell.activeTab = GoonedDockTab.HOME
                     }
-                }
-                DockButton(Icons.Default.Favorite, Icons.Outlined.FavoriteBorder, activeTab == GoonedDockTab.LIKES) {
+                },
+                onSelectLikes = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    activeTab = GoonedDockTab.LIKES
+                    shell.activeTab = GoonedDockTab.LIKES
                     scope.launch { LicenseManager.checkAndPullIfRemoteChanged() }
-                }
-                DockButton(Icons.Default.Explore, Icons.Outlined.Explore, activeTab == GoonedDockTab.BROWSE) {
+                },
+                onSelectBrowse = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    activeTab = GoonedDockTab.BROWSE
-                }
-                DockButton(Icons.Default.Person, Icons.Outlined.Person, activeTab == GoonedDockTab.PROFILE) {
+                    shell.activeTab = GoonedDockTab.BROWSE
+                },
+                onSelectProfile = {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                    activeTab = GoonedDockTab.PROFILE
+                    shell.activeTab = GoonedDockTab.PROFILE
                     scope.launch { LicenseManager.checkAndPullIfRemoteChanged() }
-                }
-            }
+                },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
         }
 
-        // R7: Main Rule34 Grid View preserving scroll position per sub-tab! (Full-bleed opaque black behind status bar)
-        if (showR34GridMode && isRule34Group) {
-            val subGridState = r34GridStates.getOrPut(activeChannel) {
-                androidx.compose.foundation.lazy.grid.LazyGridState()
-            }
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-                key(activeChannel) {
-                    CreatorProfileGridView(
-                        source = activeModel.source.value,
-                        gridState = subGridState,
-                        onClose = { showR34GridMode = false },
-                        onSelectPost = { post, loaded, cursor, more ->
-                            if (activeModel.items.value.any { it.id == post.id }) {
-                                slotPostIDs[activeChannel] = post.id
-                            } else {
-                                pushBack(activeTab)
-                                customModel.switchSource(activeModel.source.value, loaded, cursor, more)
-                                activeChannel = HomeChannel.CUSTOM
-                                slotPostIDs[activeChannel] = post.id
+        MainShellModalsAndOverlays(
+            shell = shell,
+            userData = userData,
+            scope = scope
+        )
+    }
+}
+
+@Composable
+private fun MainShellFeedHost(
+    shell: MainShellState,
+    isAppForeground: Boolean,
+    scope: CoroutineScope
+) {
+    val primaryChannels = listOf(
+        HomeChannel.FOLLOWING,
+        HomeChannel.FOR_YOU,
+        HomeChannel.X_FOR_YOU,
+        HomeChannel.REDDIT_HOME,
+        HomeChannel.RULE34,
+        HomeChannel.PIXIV_FOR_YOU,
+        HomeChannel.OF_FOR_YOU,
+        HomeChannel.LONG_ALL,
+        HomeChannel.LONG_EROME
+    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(shell.activeChannel, shell.activeTab) {
+                if (shell.activeTab == GoonedDockTab.HOME) {
+                    var accumDx = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { accumDx = 0f },
+                        onHorizontalDrag = { _, dragAmount -> accumDx += dragAmount },
+                        onDragEnd = {
+                            val curPostId = shell.slotPostIDs[shell.activeChannel]
+                            if (curPostId != null && MediaMetaRegistry.albumItems(curPostId).size > 1) {
+                                accumDx = 0f
+                                return@detectHorizontalDragGestures
                             }
-                            showR34GridMode = false
-                            activeTab = GoonedDockTab.HOME
+                            if (shell.activeChannel == HomeChannel.CUSTOM && accumDx > 120f) {
+                                shell.popBack()
+                                accumDx = 0f
+                                return@detectHorizontalDragGestures
+                            }
+                            val curBase = when {
+                                shell.isXGroup -> HomeChannel.X_FOR_YOU
+                                shell.isRedditGroup -> HomeChannel.REDDIT_HOME
+                                shell.isRule34Group -> HomeChannel.RULE34
+                                shell.isPixivGroup -> HomeChannel.PIXIV_FOR_YOU
+                                shell.isOFGroup -> HomeChannel.OF_FOR_YOU
+                                shell.isLongGroup -> HomeChannel.LONG_ALL
+                                else -> shell.activeChannel
+                            }
+                            val curIdx = primaryChannels.indexOf(curBase)
+                            if (curIdx >= 0 && kotlin.math.abs(accumDx) > 120f) {
+                                val nextIdx = (curIdx + if (accumDx < 0) 1 else -1).coerceIn(0, primaryChannels.lastIndex)
+                                if (nextIdx != curIdx) {
+                                    when (primaryChannels[nextIdx]) {
+                                        HomeChannel.FOLLOWING -> shell.selectFeed(FeedSource.Following, scope)
+                                        HomeChannel.FOR_YOU -> shell.selectFeed(FeedSource.ForYou, scope)
+                                        HomeChannel.X_FOR_YOU -> shell.selectXOrLogin(FeedSource.XForYou, scope)
+                                        HomeChannel.REDDIT_HOME -> shell.selectRedditOrLogin(FeedSource.RedditHome, scope)
+                                        HomeChannel.RULE34 -> shell.selectFeed(FeedSource.Rule34(""), scope)
+                                        HomeChannel.PIXIV_FOR_YOU -> shell.selectFeed(FeedSource.PixivSub(PixivSubTab.FOR_YOU), scope)
+                                        HomeChannel.OF_FOR_YOU -> shell.selectFeed(FeedSource.OFForYou, scope)
+                                        HomeChannel.LONG_ALL -> shell.selectFeed(FeedSource.LongVideos(LongVideoSite.ALL), scope)
+                                        HomeChannel.LONG_EROME -> shell.selectFeed(FeedSource.LongVideos(LongVideoSite.EROME), scope)
+                                        else -> {}
+                                    }
+                                }
+                            }
+                            accumDx = 0f
                         }
                     )
                 }
             }
+    ) {
+        key(shell.activeChannel) {
+            val activeModel = shell.activeModel
+            FeedView(
+                model = activeModel,
+                isVisible = isAppForeground && shell.activeTab == GoonedDockTab.HOME && !shell.showSettingsModal && !shell.showXLogin && !shell.showRedditLogin && !shell.showPixivLogin && !shell.showR34Key && !shell.showR34GridMode && shell.creatorGridSource == null,
+                targetPostId = shell.slotPostIDs[shell.activeChannel],
+                onCurrentPostChanged = { shell.slotPostIDs[shell.activeChannel] = it },
+                onOpenCategories = { shell.activeTab = GoonedDockTab.BROWSE },
+                onSelectSubreddit = { shell.selectFeed(FeedSource.Subreddit(it), scope) },
+                onSelectUser = { shell.selectFeed(FeedSource.User(it), scope) },
+                onSelectXUser = { shell.selectXOrLogin(FeedSource.XUser(it), scope) },
+                onSelectRule34Tag = { shell.selectFeed(FeedSource.Rule34(it), scope) },
+                onSelectOFCreator = { id, h -> shell.selectFeed(FeedSource.OFCreator(id, h, null), scope) },
+                onSelectPixivUser = { uid, name -> shell.selectFeed(FeedSource.PixivUser(uid, name), scope) },
+                onSelectFanboxCreator = { cid, name -> shell.selectFeed(FeedSource.FanboxCreator(cid, name), scope) },
+                onConnectX = { shell.pendingFeedAfterLogin = if (activeModel.source.value.isXFeed) activeModel.source.value else FeedSource.XForYou; shell.showXLogin = true },
+                onConnectReddit = { shell.pendingFeedAfterLogin = if (activeModel.source.value.isRedditPersonalFeed) activeModel.source.value else FeedSource.RedditHome; shell.showRedditLogin = true },
+                onConnectPixiv = { shell.pendingFeedAfterLogin = if (activeModel.source.value.isPixivFeed) activeModel.source.value else FeedSource.PixivSub(PixivSubTab.FOR_YOU); shell.showPixivLogin = true }
+            )
         }
+    }
+}
 
-        creatorGridSource?.let { gridSrc ->
-            Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+@Composable
+private fun MainShellSecondaryTab(
+    shell: MainShellState,
+    userData: UserData,
+    scope: CoroutineScope
+) {
+    when (shell.activeTab) {
+        GoonedDockTab.LIKES -> GoonedLikesView(
+            onOpenSettings = { shell.showSettingsModal = true },
+            onStartStash = { shell.activeTab = GoonedDockTab.HOME },
+            onPlayLikedPost = { post ->
+                shell.pushBack(GoonedDockTab.LIKES)
+                shell.feeds.custom.switchSource(FeedSource.CustomList("Liked"), initialItems = userData.liked)
+                shell.slotPostIDs[HomeChannel.CUSTOM] = post.id
+                shell.activeChannel = HomeChannel.CUSTOM
+                shell.activeTab = GoonedDockTab.HOME
+            },
+            onPlayOfflinePost = { post ->
+                shell.pushBack(GoonedDockTab.LIKES)
+                shell.feeds.custom.switchSource(FeedSource.CustomList("Offline Vault"), initialItems = userData.downloaded)
+                shell.slotPostIDs[HomeChannel.CUSTOM] = post.id
+                shell.activeChannel = HomeChannel.CUSTOM
+                shell.activeTab = GoonedDockTab.HOME
+            }
+        )
+        GoonedDockTab.BROWSE -> {
+            val defaultScope = when {
+                shell.isOFGroup -> BrowseScope.ONLYFANS
+                shell.isRule34Group -> BrowseScope.RULE34
+                shell.isPixivGroup -> BrowseScope.PIXIV
+                shell.isXGroup -> BrowseScope.X
+                shell.isRedditGroup -> BrowseScope.REDDIT
+                shell.activeChannel == HomeChannel.LONG_EROME -> BrowseScope.EROME
+                shell.isLongGroup -> BrowseScope.LONG_VIDEOS
+                else -> BrowseScope.ALL
+            }
+            GoonedBrowseOverlay(
+                initialScope = defaultScope,
+                onClose = { shell.activeTab = GoonedDockTab.HOME },
+                onSelectFeed = { src ->
+                    when {
+                        src.isXFeed -> shell.selectXOrLogin(src, scope)
+                        src.isRedditPersonalFeed -> shell.selectRedditOrLogin(src, scope)
+                        else -> shell.selectFeed(src, scope)
+                    }
+                },
+                onOpenPost = { post ->
+                    shell.pushBack(GoonedDockTab.BROWSE)
+                    shell.feeds.custom.switchSource(FeedSource.CustomList("Shared Drop"), initialItems = listOf(post))
+                    shell.slotPostIDs[HomeChannel.CUSTOM] = post.id
+                    shell.activeChannel = HomeChannel.CUSTOM
+                    shell.activeTab = GoonedDockTab.HOME
+                },
+                onConnectX = { shell.pendingFeedAfterLogin = FeedSource.XForYou; shell.showXLogin = true },
+                onSetupR34Key = { shell.showR34Key = true }
+            )
+        }
+        GoonedDockTab.PROFILE -> GoonedFollowsView(
+            onOpenSettings = { shell.showSettingsModal = true },
+            onSelectFeed = { src ->
+                when {
+                    src.isXFeed -> shell.selectXOrLogin(src, scope)
+                    src.isRedditPersonalFeed -> shell.selectRedditOrLogin(src, scope)
+                    else -> shell.selectFeed(src, scope)
+                }
+            },
+            onConnectX = { shell.pendingFeedAfterLogin = FeedSource.XForYou; shell.showXLogin = true }
+        )
+        else -> {}
+    }
+}
+
+@Composable
+private fun MainShellModalsAndOverlays(
+    shell: MainShellState,
+    userData: UserData,
+    scope: CoroutineScope
+) {
+    if (shell.showR34GridMode && shell.isRule34Group) {
+        val activeModel = shell.activeModel
+        val subGridState = shell.r34GridStates.getOrPut(shell.activeChannel) {
+            androidx.compose.foundation.lazy.grid.LazyGridState()
+        }
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            key(shell.activeChannel) {
                 CreatorProfileGridView(
-                    source = gridSrc,
-                    onClose = { creatorGridSource = null },
-                    onSelectPost = { post, loadedItems, cursor, canLoadMore ->
-                        pushBack(activeTab, gridSrc)
-                        customModel.switchSource(gridSrc, loadedItems, cursor, canLoadMore)
-                        slotPostIDs[HomeChannel.CUSTOM] = post.id
-                        activeChannel = HomeChannel.CUSTOM
-                        creatorGridSource = null
-                        activeTab = GoonedDockTab.HOME
+                    source = activeModel.source.value,
+                    gridState = subGridState,
+                    onClose = { shell.showR34GridMode = false },
+                    onSelectPost = { post, loaded, cursor, more ->
+                        if (activeModel.items.value.any { it.id == post.id }) {
+                            shell.slotPostIDs[shell.activeChannel] = post.id
+                        } else {
+                            shell.pushBack(shell.activeTab)
+                            shell.feeds.custom.switchSource(activeModel.source.value, loaded, cursor, more)
+                            shell.activeChannel = HomeChannel.CUSTOM
+                            shell.slotPostIDs[shell.activeChannel] = post.id
+                        }
+                        shell.showR34GridMode = false
+                        shell.activeTab = GoonedDockTab.HOME
                     }
                 )
             }
         }
+    }
 
-        // U5: 10-Second Cold-Start Taste Picker when totalSignals == 0 (or after Reset Taste)
-        if (activeTab == GoonedDockTab.HOME && activeChannel == HomeChannel.FOR_YOU &&
-            !hasAnyOverlayOrBack && userData.algorithm.totalSignals == 0 && !userData.coldStartDismissed
-        ) {
-            ColdStartTastePickerSheet(onDone = {
-                forYouModel.refreshTailForUpdatedTaste(fetchFresh = true)
-            })
+    shell.creatorGridSource?.let { gridSrc ->
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            CreatorProfileGridView(
+                source = gridSrc,
+                onClose = { shell.creatorGridSource = null },
+                onSelectPost = { post, loadedItems, cursor, canLoadMore ->
+                    shell.pushBack(shell.activeTab, gridSrc)
+                    shell.feeds.custom.switchSource(gridSrc, loadedItems, cursor, canLoadMore)
+                    shell.slotPostIDs[HomeChannel.CUSTOM] = post.id
+                    shell.activeChannel = HomeChannel.CUSTOM
+                    shell.creatorGridSource = null
+                    shell.activeTab = GoonedDockTab.HOME
+                }
+            )
         }
+    }
 
-        if (showSettingsModal) {
-            GoonedSettingsModal(
-                onDismiss = { showSettingsModal = false },
-                onConnectX = { showSettingsModal = false; pendingFeedAfterLogin = null; showXLogin = true },
-                onConnectReddit = { showSettingsModal = false; pendingFeedAfterLogin = null; showRedditLogin = true },
-                onConnectPixiv = { showSettingsModal = false; pendingFeedAfterLogin = null; showPixivLogin = true },
-                onSetupR34Key = { showSettingsModal = false; showR34Key = true }
-            )
-        }
-        if (showXLogin) {
-            XLoginSheet(
-                onConnected = {
-                    showXLogin = false
-                    selectFeed(pendingFeedAfterLogin ?: FeedSource.XForYou, forceReload = true)
-                    pendingFeedAfterLogin = null
-                },
-                onDismiss = { showXLogin = false }
-            )
-        }
-        if (showRedditLogin) {
-            RedditLoginSheet(
-                onSuccess = {
-                    showRedditLogin = false
-                    selectFeed(pendingFeedAfterLogin ?: FeedSource.RedditHome, forceReload = true)
-                    pendingFeedAfterLogin = null
-                },
-                onDismiss = { showRedditLogin = false }
-            )
-        }
-        if (showPixivLogin) {
-            PixivLoginSheet(
-                onConnected = {
-                    showPixivLogin = false
-                    selectFeed(pendingFeedAfterLogin ?: FeedSource.PixivSub(PixivSubTab.FOR_YOU), forceReload = true)
-                    pendingFeedAfterLogin = null
-                },
-                onDismiss = { showPixivLogin = false }
-            )
-        }
-        if (showR34Key) {
-            Rule34KeySheet(onDismiss = { showR34Key = false })
-        }
+    if (shell.activeTab == GoonedDockTab.HOME && shell.activeChannel == HomeChannel.FOR_YOU &&
+        !shell.hasAnyOverlayOrBack && userData.algorithm.totalSignals == 0 && !userData.coldStartDismissed
+    ) {
+        ColdStartTastePickerSheet(onDone = {
+            shell.feeds.forYou.refreshTailForUpdatedTaste(fetchFresh = true)
+        })
+    }
+
+    if (shell.showSettingsModal) {
+        GoonedSettingsModal(
+            onDismiss = { shell.showSettingsModal = false },
+            onConnectX = { shell.showSettingsModal = false; shell.pendingFeedAfterLogin = null; shell.showXLogin = true },
+            onConnectReddit = { shell.showSettingsModal = false; shell.pendingFeedAfterLogin = null; shell.showRedditLogin = true },
+            onConnectPixiv = { shell.showSettingsModal = false; shell.pendingFeedAfterLogin = null; shell.showPixivLogin = true },
+            onSetupR34Key = { shell.showSettingsModal = false; shell.showR34Key = true }
+        )
+    }
+    if (shell.showXLogin) {
+        XLoginSheet(
+            onConnected = {
+                shell.showXLogin = false
+                shell.selectFeed(shell.pendingFeedAfterLogin ?: FeedSource.XForYou, scope, forceReload = true)
+                shell.pendingFeedAfterLogin = null
+            },
+            onDismiss = { shell.showXLogin = false }
+        )
+    }
+    if (shell.showRedditLogin) {
+        RedditLoginSheet(
+            onSuccess = {
+                shell.showRedditLogin = false
+                shell.selectFeed(shell.pendingFeedAfterLogin ?: FeedSource.RedditHome, scope, forceReload = true)
+                shell.pendingFeedAfterLogin = null
+            },
+            onDismiss = { shell.showRedditLogin = false }
+        )
+    }
+    if (shell.showPixivLogin) {
+        PixivLoginSheet(
+            onConnected = {
+                shell.showPixivLogin = false
+                shell.selectFeed(shell.pendingFeedAfterLogin ?: FeedSource.PixivSub(PixivSubTab.FOR_YOU), scope, forceReload = true)
+                shell.pendingFeedAfterLogin = null
+            },
+            onDismiss = { shell.showPixivLogin = false }
+        )
+    }
+    if (shell.showR34Key) {
+        Rule34KeySheet(onDismiss = { shell.showR34Key = false })
+    }
+}
+
+@Composable
+private fun FloatingBottomDock(
+    activeTab: GoonedDockTab,
+    tinted: Boolean,
+    onCollapseControls: () -> Unit,
+    onSelectHome: () -> Unit,
+    onSelectLikes: () -> Unit,
+    onSelectBrowse: () -> Unit,
+    onSelectProfile: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(horizontal = 28.dp, vertical = 8.dp)
+            .fillMaxWidth()
+            .height(50.dp)
+            .liquidGlassCapsule(tinted)
+            .pointerInput(activeTab) {
+                var accumDy = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { accumDy = 0f },
+                    onVerticalDrag = { _, dy -> accumDy += dy },
+                    onDragEnd = {
+                        if (activeTab == GoonedDockTab.HOME && accumDy > 18f) {
+                            onCollapseControls()
+                        }
+                        accumDy = 0f
+                    }
+                )
+            }
+            .padding(horizontal = 12.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        DockButton(Icons.Default.Home, Icons.Outlined.Home, activeTab == GoonedDockTab.HOME, onSelectHome)
+        DockButton(Icons.Default.Favorite, Icons.Outlined.FavoriteBorder, activeTab == GoonedDockTab.LIKES, onSelectLikes)
+        DockButton(Icons.Default.Explore, Icons.Outlined.Explore, activeTab == GoonedDockTab.BROWSE, onSelectBrowse)
+        DockButton(Icons.Default.Person, Icons.Outlined.Person, activeTab == GoonedDockTab.PROFILE, onSelectProfile)
     }
 }
 
