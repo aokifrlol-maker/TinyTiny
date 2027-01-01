@@ -618,9 +618,55 @@ function extractFanboxTasteTags(text) {
   return [...new Set(out)];
 }
 
-async function resolveFanboxCreatorProfile(cid, redis, warpFetch) {
+const KEMONO_HEADERS = {
+  "User-Agent": PIXIV_UA,
+  Accept: "text/css",
+  Referer: "https://kemono.cr/",
+};
+
+const FANBOX_TOP_CREATORS_KEY = "fb:top_creators:v1";
+
+async function getTopFanboxCreators(redis, warpFetch) {
+  try {
+    const cached = await redis.get(FANBOX_TOP_CREATORS_KEY).catch(() => null);
+    if (cached) {
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {}
+  try {
+    const r = await warpFetch("https://kemono.cr/api/v1/creators", {
+      headers: KEMONO_HEADERS,
+      timeoutMs: 20000,
+    });
+    if (r.ok) {
+      const arr = await r.json().catch(() => []);
+      if (Array.isArray(arr) && arr.length > 0) {
+        const top = arr
+          .filter((c) => c && c.service === "fanbox" && c.id)
+          .sort((a, b) => (Number(b.favorited || 0) - Number(a.favorited || 0)))
+          .slice(0, 250)
+          .map((c) => ({
+            id: String(c.id),
+            name: String(c.name || "").trim() || `artist_${c.id}`,
+            favorited: Number(c.favorited || 0),
+          }));
+        if (top.length > 0) {
+          await redis.set(FANBOX_TOP_CREATORS_KEY, JSON.stringify(top), "EX", 24 * 3600).catch(() => {});
+          return top;
+        }
+      }
+    }
+  } catch {}
+  return [];
+}
+
+async function resolveFanboxCreatorProfile(cid, redis, warpFetch, knownNameMap = null) {
   const cleanCid = String(cid || "").trim();
   if (!cleanCid) return { name: "FANBOX Artist", publicId: "" };
+  if (knownNameMap && knownNameMap.has(cleanCid)) {
+    return { name: knownNameMap.get(cleanCid), publicId: "" };
+  }
   const cacheKey = `fb:cprof:v1:${cleanCid}`;
   try {
     const cached = await redis.get(cacheKey).catch(() => null);
@@ -628,7 +674,7 @@ async function resolveFanboxCreatorProfile(cid, redis, warpFetch) {
   } catch {}
   try {
     const r = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cleanCid)}/profile`, {
-      headers: { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" },
+      headers: KEMONO_HEADERS,
       timeoutMs: 6000,
     });
     if (r.ok) {
@@ -692,55 +738,72 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       const ready = await waitForClipReady(60_000);
       if (!ready) return;
     }
-    const kHeaders = {
-      "User-Agent": PIXIV_UA,
-      Accept: "text/css, application/json, */*",
-      Referer: "https://kemono.cr/",
-    };
     const badCreators = new Set(await redis.smembers(FANBOX_BAD_CREATORS_KEY).catch(() => []));
-    const rawCandidates = [];
-    const seenIds = new Set();
+    const topCreators = await getTopFanboxCreators(redis, warpFetch);
+    const knownNameMap = new Map();
+    for (const c of topCreators) knownNameMap.set(c.id, c.name);
 
-    // Layer 1: ONLY explicit R-18 queries (NO posts/popular, NO generic 差分!)
-    const urls = [
-      ...R18_KEMONO_QUERIES.slice(0, 10).map((q) => `https://kemono.cr/api/v1/posts?q=${encodeURIComponent(q)}&o=0`),
-      `https://kemono.cr/api/v1/posts?q=r18&o=50`,
-      `https://kemono.cr/api/v1/posts?q=nsfw&o=50`,
-    ];
-
-    for (const u of urls) {
-      try {
-        const kr = await warpFetch(u, { headers: kHeaders, timeoutMs: 10000 });
-        if (kr.ok) {
-          const kj = await kr.json().catch(() => null);
-          const arr = Array.isArray(kj?.posts) ? kj.posts : (Array.isArray(kj) ? kj : []);
-          for (const p of arr) {
-            if (!p || !p.id || p.service !== "fanbox") continue;
-            const pid = `fanbox_${p.id}`;
-            if (seenIds.has(pid)) continue;
-            seenIds.add(pid);
-            rawCandidates.push(p);
+    // Load any existing CLIP-verified pool so refreshes accumulate up to 320 unique posts instead of wiping!
+    const existingPool = [];
+    const processedPostIds = new Set();
+    try {
+      const oldRaw = await redis.get(FANBOX_POOL_KEY).catch(() => null);
+      if (oldRaw) {
+        const oldArr = JSON.parse(oldRaw);
+        if (Array.isArray(oldArr)) {
+          for (const item of oldArr) {
+            if (item && item.id && item.clipVerified === true && !badCreators.has(String(item.creatorId || ""))) {
+              existingPool.push(item);
+              processedPostIds.add(item.id);
+            }
           }
         }
-      } catch {}
-      await new Promise((r) => setTimeout(r, 400));
-    }
+      }
+    } catch {}
 
     const verifiedPosts = [];
+    const verifiedCreators = new Set();
     const creatorPostCounts = new Map();
     const creatorFailCounts = new Map();
 
-    for (const p of rawCandidates) {
+    const flushPoolToRedis = async () => {
+      const combined = [...verifiedPosts, ...existingPool].slice(0, 320);
+      if (combined.length < 3) return;
+      const byCreator = new Map();
+      for (const vp of combined) {
+        const k = String(vp.creatorId || "unknown");
+        if (!byCreator.has(k)) byCreator.set(k, []);
+        byCreator.get(k).push(vp);
+      }
+      for (const list of byCreator.values()) {
+        list.sort((a, b) => (b.nsfwScore || 0) - (a.nsfwScore || 0));
+      }
+      const interleaved = [];
+      let added = true;
+      while (added) {
+        added = false;
+        for (const list of byCreator.values()) {
+          if (list.length > 0) {
+            interleaved.push(list.shift());
+            added = true;
+          }
+        }
+      }
+      await redis.set(FANBOX_POOL_KEY, JSON.stringify(interleaved), "EX", 24 * 3600).catch(() => {});
+    };
+
+    const evaluateCandidate = async (p, maxPerCreator, maxSlides = 2) => {
       const cid = String(p.user || "").trim();
-      if (!cid || badCreators.has(cid)) continue;
-      // Cap max 2 posts per creator in the pool so one artist can never flood the feed!
-      if ((creatorPostCounts.get(cid) || 0) >= 2) continue;
+      if (!cid || badCreators.has(cid)) return false;
+      if ((creatorPostCounts.get(cid) || 0) >= maxPerCreator) return false;
+      const pid = `fanbox_${p.id}`;
+      if (processedPostIds.has(pid)) return false;
+      processedPostIds.add(pid);
 
       const title = String(p.title || "").trim();
       const sub = String(p.substring || "").trim();
       const combinedText = `${title} ${sub}`;
-
-      if (FANBOX_NOISE_RE.test(title)) continue;
+      if (FANBOX_NOISE_RE.test(title)) return false;
 
       const attImages = [];
       if (Array.isArray(p.attachments)) {
@@ -752,7 +815,7 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       }
       const coverPath = p.file?.path && isFanboxImagePath(p.file.path) ? p.file.path : null;
       const hasExplicitTitle = FANBOX_NSFW_TITLE_RE.test(combinedText);
-      if (attImages.length === 0 && (!coverPath || !hasExplicitTitle)) continue;
+      if (attImages.length === 0 && (!coverPath || !hasExplicitTitle)) return false;
 
       const ordered = attImages.length > 0
         ? attImages
@@ -760,21 +823,19 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
             .sort((a, b) => b.score - a.score)
             .map((x) => x.att.path)
         : (coverPath ? [coverPath] : []);
+      if (!ordered.length) return false;
 
-      if (!ordered.length) continue;
-
-      // Layer 3: HARD Neural Visual NSFW Gate (clipUsed === true REQUIRED, nsfw >= 0.72, sfw < 0.20, sketch < 0.18!)
       let bestPath = ordered[0];
       let bestNsfwScore = 0;
       let passedVisual = false;
-      const sampleSlides = ordered.slice(0, 4);
+      const sampleSlides = ordered.slice(0, maxSlides);
 
       if (typeof scoreNsfwImage === "function") {
         for (const fp of sampleSlides) {
           const directUrl = `https://img.kemono.cr/thumbnail/data${fp}`;
           const res = await scoreNsfwImage(directUrl, redis, isSafePublicUrl);
           if (!res.ok || !res.clipUsed || res.isSketch) continue;
-          if (res.nsfwScore >= 0.72 && (res.sfwScore || 0) < 0.20 && (res.sketchScore || 0) < 0.18) {
+          if (res.nsfwScore >= 0.65 && (res.sfwScore || 0) < 0.25 && (res.sketchScore || 0) < 0.22) {
             if (res.nsfwScore > bestNsfwScore) {
               bestNsfwScore = res.nsfwScore;
               bestPath = fp;
@@ -787,22 +848,23 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
       if (!passedVisual) {
         const fails = (creatorFailCounts.get(cid) || 0) + 1;
         creatorFailCounts.set(cid, fails);
-        if (fails >= 2) {
+        if (fails >= 5) {
           await redis.sadd(FANBOX_BAD_CREATORS_KEY, cid).catch(() => {});
           await redis.expire(FANBOX_BAD_CREATORS_KEY, 7 * 86400).catch(() => {});
         }
-        continue;
+        return false;
       }
 
       creatorPostCounts.set(cid, (creatorPostCounts.get(cid) || 0) + 1);
+      verifiedCreators.add(cid);
       const finalPaths = [bestPath, ...ordered.filter((x) => x !== bestPath)].slice(0, 18);
       const toFastImg = (fp) => proxyImg(`https://img.kemono.cr/thumbnail/data${fp}`);
       const primaryMedia = toFastImg(finalPaths[0]);
-      const prof = await resolveFanboxCreatorProfile(cid, redis, warpFetch);
+      const prof = await resolveFanboxCreatorProfile(cid, redis, warpFetch, knownNameMap);
       const extractedTags = extractFanboxTasteTags(combinedText);
 
       verifiedPosts.push({
-        id: `fanbox_${p.id}`,
+        id: pid,
         postId: String(p.id),
         title: title || "FANBOX R-18",
         author: prof.name,
@@ -822,14 +884,71 @@ export async function refreshStrictNsfwFanboxPool(redis, warpFetch, scoreNsfwIma
         nsfwScore: bestNsfwScore,
         clipVerified: true,
       });
+      if (verifiedPosts.length % 10 === 0) {
+        await flushPoolToRedis();
+      }
+      return true;
+    };
 
-      if (verifiedPosts.length >= 220) break;
+    // Pass 1: Shuffle 35 of the top 200 most-favorited FANBOX creators from Kemono (exact Accept: text/css!)
+    const shuffledTop = [...topCreators.slice(0, 200)]
+      .filter((c) => !badCreators.has(c.id))
+      .sort(() => Math.random() - 0.5)
+      .slice(0, 35);
+
+    const seedCreatorIds = [
+      ...shuffledTop.map((c) => c.id),
+      "113385428",
+      "89891848",
+      "3316400",
+      "49494721",
+      "6570768",
+      "11229342",
+    ];
+    const uniqueSeedCreators = [...new Set(seedCreatorIds)];
+
+    for (const cid of uniqueSeedCreators) {
+      if (verifiedPosts.length >= 160) break;
+      try {
+        const kr = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cid)}/posts?o=0`, {
+          headers: KEMONO_HEADERS,
+          timeoutMs: 10000,
+        });
+        if (kr.ok) {
+          const arr = await kr.json().catch(() => []);
+          let gotFromArtist = 0;
+          for (const p of (Array.isArray(arr) ? arr.slice(0, 14) : [])) {
+            const ok = await evaluateCandidate(p, 5, 2);
+            if (ok) gotFromArtist++;
+            if (gotFromArtist >= 5 || verifiedPosts.length >= 160) break;
+          }
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
     }
 
-    if (verifiedPosts.length >= 5) {
-      verifiedPosts.sort((a, b) => (b.nsfwScore || 0) - (a.nsfwScore || 0));
-      await redis.set(FANBOX_POOL_KEY, JSON.stringify(verifiedPosts), "EX", 24 * 3600).catch(() => {});
+    // Pass 2: Supplement with fresh R-18 keyword queries if still under 160
+    if (verifiedPosts.length < 120) {
+      const qUrls = R18_KEMONO_QUERIES.slice(0, 6).map((q) => `https://kemono.cr/api/v1/posts?q=${encodeURIComponent(q)}&o=0`);
+      for (const u of qUrls) {
+        if (verifiedPosts.length >= 160) break;
+        try {
+          const kr = await warpFetch(u, { headers: KEMONO_HEADERS, timeoutMs: 10000 });
+          if (kr.ok) {
+            const kj = await kr.json().catch(() => null);
+            const arr = Array.isArray(kj?.posts) ? kj.posts : (Array.isArray(kj) ? kj : []);
+            for (const p of arr) {
+              if (!p || !p.id || p.service !== "fanbox") continue;
+              await evaluateCandidate(p, 4, 2);
+              if (verifiedPosts.length >= 160) break;
+            }
+          }
+        } catch {}
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
+
+    await flushPoolToRedis();
   } catch {} finally {
     fanboxPoolRefreshInFlight = false;
   }
@@ -992,7 +1111,7 @@ export async function handleFanboxFeed(body, redis, warpFetch, scoreNsfwImage = 
         if (cached) return JSON.parse(cached);
         const prof = await resolveFanboxCreatorProfile(cleanNumeric, redis, warpFetch);
         const kr = await warpFetch(`https://kemono.cr/api/v1/fanbox/user/${encodeURIComponent(cleanNumeric)}/posts?o=${offset}`, {
-          headers: { "User-Agent": PIXIV_UA, Accept: "text/css, application/json, */*", Referer: "https://kemono.cr/" },
+          headers: KEMONO_HEADERS,
           timeoutMs: 12000,
         });
         if (!kr.ok) return { ok: false, status: kr.status, error: `fanbox_creator_${kr.status}` };
