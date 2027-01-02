@@ -613,6 +613,7 @@ enum MediaMetaRegistry {
     private static var creatorClusterTags: [String: [String]] = [:]
     private static var postCreatorGender: [String: String] = [:]
     private static var postCreatorIds: [String: String] = [:]
+    private static var postCreatorNames: [String: String] = [:]
     private static var creatorGenderByKey: [String: String] = [:]
     private static var viewerFollowsByKey: [String: Bool] = [:]
     private static var allRawPostTags: [String: [String]] = [:]
@@ -678,6 +679,9 @@ enum MediaMetaRegistry {
         if let creatorId, !creatorId.isEmpty {
             postCreatorIds[postId] = creatorId
         }
+        if let creatorName, !creatorName.isEmpty {
+            postCreatorNames[postId] = creatorName
+        }
         if let creatorGender, !creatorGender.isEmpty {
             let norm = creatorGender.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             postCreatorGender[postId] = norm
@@ -708,6 +712,9 @@ enum MediaMetaRegistry {
         }
         if postCreatorIds.count > 4000 {
             for k in postCreatorIds.keys.prefix(1200) { postCreatorIds.removeValue(forKey: k) }
+        }
+        if postCreatorNames.count > 4000 {
+            for k in postCreatorNames.keys.prefix(1200) { postCreatorNames.removeValue(forKey: k) }
         }
         if postCreatorGender.count > 4000 {
             for k in postCreatorGender.keys.prefix(1200) { postCreatorGender.removeValue(forKey: k) }
@@ -801,6 +808,12 @@ enum MediaMetaRegistry {
         lock.lock()
         defer { lock.unlock() }
         return postCreatorIds[postId]
+    }
+
+    static func creatorName(for postId: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return postCreatorNames[postId]
     }
 
     static func creatorGender(for postId: String, author: String? = nil) -> String? {

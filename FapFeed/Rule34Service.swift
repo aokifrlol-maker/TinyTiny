@@ -1147,6 +1147,44 @@ actor Rule34VideoAPI {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
+    func fetchRule34VideoMember(memberId: String, after: String?) async -> GoonedFeedResponse {
+        let cleanId = memberId.filter(\.isNumber)
+        guard !cleanId.isEmpty else { return GoonedFeedResponse(posts: [], after: nil) }
+        let page = max(1, Int(after ?? "1") ?? 1)
+        let aiMode = await MainActor.run { UserStore.shared.data.r34AiFilterMode }
+        let catalog = await fetchVPS(path: "member", params: [
+            URLQueryItem(name: "id", value: cleanId),
+            URLQueryItem(name: "page", value: String(page))
+        ])
+        let memberName = (catalog?["uploaderName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let items = catalog?["items"] as? [[String: Any]] {
+            let posts = items.compactMap { item -> Gif? in
+                guard let id = item["id"] as? String, let source = item["pageUrl"] as? String,
+                      let title = item["title"] as? String, let thumb = item["thumbUrl"] as? String,
+                      !thumb.isEmpty else { return nil }
+                let post = makePost(
+                    id: id,
+                    title: title,
+                    thumb: thumb,
+                    source: source,
+                    duration: parseDuration(item["durationText"] as? String),
+                    views: 0,
+                    aiMode: aiMode
+                )
+                if let post {
+                    MediaMetaRegistry.register(
+                        postId: post.id,
+                        creatorId: cleanId,
+                        creatorName: (memberName?.isEmpty == false) ? memberName : nil
+                    )
+                }
+                return post
+            }
+            return GoonedFeedResponse(posts: posts, after: posts.isEmpty ? nil : "\(page + 1)")
+        }
+        return GoonedFeedResponse(posts: [], after: nil)
+    }
+
     func invalidateCache(for postId: String) {
         resolvedCache.removeValue(forKey: postId)
     }
@@ -1168,15 +1206,20 @@ actor Rule34VideoAPI {
         if let streams = response?["streams"] as? [String],
            let best = streams.compactMap({ URL(string: $0) }).first(where: { $0.scheme == "https" }) {
             resolvedCache[post.id] = (best, Date())
+            let uploaderId: String? = (response?["uploaderId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? (response?["uploaderId"] as? Int).map(String.init)
+            let uploaderName = (response?["uploaderName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let artistSlug: String? = (response?["artist"] as? String)
                 ?? (response?["model"] as? String)
                 ?? (response?["models"] as? [String])?.first
             let cleanSlug = artistSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveId = (uploaderId?.isEmpty == false) ? uploaderId : ((cleanSlug?.isEmpty == false) ? cleanSlug : nil)
+            let effectiveName = (uploaderName?.isEmpty == false) ? uploaderName : ((cleanSlug?.isEmpty == false) ? cleanSlug : nil)
             MediaMetaRegistry.register(
                 postId: post.id,
                 extraVideoURLs: streams,
-                creatorId: (cleanSlug?.isEmpty == false) ? cleanSlug : nil,
-                creatorName: (cleanSlug?.isEmpty == false) ? cleanSlug : nil
+                creatorId: effectiveId,
+                creatorName: effectiveName
             )
             return best
         }
@@ -1225,8 +1268,17 @@ actor Rule34VideoAPI {
                 }
             }
 
-            // Extract primary artist/model slug from rule34video.com/models/<slug>/
-            if let modelSlug = firstCapture(#"https?://rule34video\.com/models/([^/"']+)/"#, in: html)
+            // Extract "Uploaded by" member ID + name, or fallback to primary artist/model slug
+            if let memberId = firstCapture(#"https?://rule34video\.com/members/(\d+)/"#, in: html)
+                ?? firstCapture(#"href="/members/(\d+)/""#, in: html) {
+                let memberName = firstCapture(#"members/\#(memberId)/"[\s\S]{0,300}?alt="([^"]+)""#, in: html)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                MediaMetaRegistry.register(
+                    postId: post.id,
+                    creatorId: memberId,
+                    creatorName: (memberName?.isEmpty == false) ? memberName : "Member \(memberId)"
+                )
+            } else if let modelSlug = firstCapture(#"https?://rule34video\.com/models/([^/"']+)/"#, in: html)
                 ?? firstCapture(#"href="/models/([^/"']+)/""#, in: html) {
                 let cleanSlug = modelSlug.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanSlug.isEmpty {

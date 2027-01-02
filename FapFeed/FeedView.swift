@@ -1170,6 +1170,7 @@ struct FeedView: View {
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onSelectEromeUser: (String) -> Void = { _ in }
     var onSelectRule34VideoArtist: (String) -> Void = { _ in }
+    var onSelectRule34VideoMember: (String, String) -> Void = { _, _ in }
     var onConnectX: () -> Void
     var onConnectReddit: () -> Void = {}
     var onConnectPixiv: () -> Void = {}
@@ -1259,6 +1260,10 @@ struct FeedView: View {
                             onSelectRule34VideoArtist: { slug in
                                 store.recordProfileVisitSignal(for: gif)
                                 onSelectRule34VideoArtist(slug)
+                            },
+                            onSelectRule34VideoMember: { mid, name in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectRule34VideoMember(mid, name)
                             },
                             onClipFinished: {
                                 if !store.data.settings.autoScroll {
@@ -1804,6 +1809,7 @@ struct GoonedReelCell: View {
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onSelectEromeUser: (String) -> Void = { _ in }
     var onSelectRule34VideoArtist: (String) -> Void = { _ in }
+    var onSelectRule34VideoMember: (String, String) -> Void = { _, _ in }
     var onClipFinished: () -> Void
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
@@ -1830,6 +1836,7 @@ struct GoonedReelCell: View {
     @State private var localFitOverride: Bool? = nil
     @State private var albumItems: [AlbumMediaItem] = []
     @State private var albumIndex: Int = 0
+    @State private var albumScrollIndex: Int? = 0
     @State private var activateTask: Task<Void, Never>? = nil
 
     private var shouldPlay: Bool { isActive && !app.isLocked && !userPaused && !showMoreSheet }
@@ -1896,6 +1903,27 @@ struct GoonedReelCell: View {
         guard let slug = MediaMetaRegistry.creatorId(for: gif.id)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !slug.isEmpty else { return nil }
         return slug
+    }
+
+    private var r34VideoDisplayName: String? {
+        guard gif.isRule34VideoPost else { return nil }
+        if let name = MediaMetaRegistry.creatorName(for: gif.id)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty, name.lowercased() != "rule34video" {
+            return name
+        }
+        return r34VideoArtistSlug
+    }
+
+    private func openRule34VideoCreator() {
+        guard let cid = r34VideoArtistSlug else {
+            showMoreSheet = true
+            return
+        }
+        if cid.allSatisfy(\.isNumber) {
+            onSelectRule34VideoMember(cid, r34VideoDisplayName ?? "Uploader")
+        } else {
+            onSelectRule34VideoArtist(cid)
+        }
     }
 
     private static var windowSafeAreaInsets: UIEdgeInsets {
@@ -2127,6 +2155,7 @@ struct GoonedReelCell: View {
                                 }
 
                                 Button {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                     store.toggleLike(gif)
                                 } label: {
                                     Image(systemName: "heart.fill")
@@ -2218,15 +2247,15 @@ struct GoonedReelCell: View {
                                         .liquidGlassCapsule(tinted: tinted)
                                     }
                                     .buttonStyle(ScalePressButtonStyle())
-                                } else if let artistSlug = r34VideoArtistSlug {
+                                } else if let displayName = r34VideoDisplayName {
                                     Button {
-                                        onSelectRule34VideoArtist(artistSlug)
+                                        openRule34VideoCreator()
                                     } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: "person.circle.fill")
                                                 .font(.system(size: 11, weight: .bold))
                                                 .foregroundStyle(Theme.accentBright)
-                                            Text("@\(artistSlug)")
+                                            Text("@\(displayName)")
                                                 .font(.system(size: 12, weight: .bold))
                                                 .lineLimit(1)
                                         }
@@ -2297,6 +2326,10 @@ struct GoonedReelCell: View {
                     showMoreSheet = false
                     onSelectRule34VideoArtist(slug)
                 },
+                onSelectRule34VideoMember: { mid, name in
+                    showMoreSheet = false
+                    onSelectRule34VideoMember(mid, name)
+                },
                 onDislike: {
                     showMoreSheet = false
                     onDislike()
@@ -2333,6 +2366,7 @@ struct GoonedReelCell: View {
             localFitOverride = nil
             albumItems = []
             albumIndex = 0
+            albumScrollIndex = 0
         }
         .onChange(of: isCurrentPage) { _, nowCurrent in
             if nowCurrent {
@@ -2544,11 +2578,7 @@ struct GoonedReelCell: View {
                         if !cid.isEmpty { onSelectPixivUser(cid, name) }
                     }
                 } else if gif.isRule34VideoPost {
-                    if let slug = r34VideoArtistSlug {
-                        onSelectRule34VideoArtist(slug)
-                    } else {
-                        showMoreSheet = true
-                    }
+                    openRule34VideoCreator()
                 } else if gif.isRule34Post {
                     if let u = gif.author, !u.isEmpty, u.lowercased() != "rule34", u.lowercased() != "rule34video" {
                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
@@ -2675,6 +2705,7 @@ struct GoonedReelCell: View {
                     .liquidGlassCircle(tinted: tinted)
                     .contentShape(Circle())
                     .onTapGesture {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         store.toggleLike(gif)
                     }
                     .onLongPressGesture(minimumDuration: 1.5) {
@@ -2798,11 +2829,7 @@ struct GoonedReelCell: View {
                                     if !cid.isEmpty { onSelectPixivUser(cid, author) }
                                 }
                             } else if gif.isRule34VideoPost {
-                                if let slug = r34VideoArtistSlug {
-                                    onSelectRule34VideoArtist(slug)
-                                } else {
-                                    showMoreSheet = true
-                                }
+                                openRule34VideoCreator()
                             } else if gif.isRule34Post {
                                 if !author.isEmpty, author.lowercased() != "rule34", author.lowercased() != "rule34video" {
                                     onSelectRule34Tag(author.hasPrefix("user:") ? author : "user:\(author)")
@@ -2817,7 +2844,7 @@ struct GoonedReelCell: View {
                         } label: {
                             let authorDisplay: String = {
                                 if gif.isRule34VideoPost {
-                                    return r34VideoArtistSlug.map { "@\($0)" } ?? "Rule34Video"
+                                    return r34VideoDisplayName.map { "@\($0)" } ?? "Rule34Video"
                                 }
                                 if let u = eromeUsername {
                                     return "@\(u)"
@@ -2995,6 +3022,7 @@ struct GoonedReelCell: View {
     }
 
     private func triggerDoubleTapLike() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         store.like(gif)
         withAnimation(.spring(response: 0.26, dampingFraction: 0.55)) { showHeart = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.70) {
@@ -3010,96 +3038,111 @@ struct GoonedReelCell: View {
     private func mediaView(_ size: CGSize, safeTop: CGFloat) -> some View {
         if albumItems.count > 1 {
             ZStack(alignment: .top) {
-                TabView(selection: $albumIndex) {
-                    ForEach(Array(albumItems.enumerated()), id: \.offset) { idx, item in
-                        let slideKey = "\(gif.id)_\(item.id)_\(idx)"
-                        Group {
-                            if item.isVideo {
-                                ZStack {
-                                    Color.black
-                                    if idx == albumIndex {
-                                        PlayerLayerView(
-                                            player: player.player,
-                                            fill: fill,
-                                            onReadyForDisplay: { ready in
-                                                player.updateLayerReadyForDisplay(ready)
-                                            }
-                                        )
-                                        .frame(width: size.width, height: size.height)
-                                        .clipped()
-                                        .opacity(player.isReady ? 1 : 0.01)
-                                    }
-                                    if (idx != albumIndex || !player.isReady),
-                                       let slidePoster = item.posterURL ?? gif.posterURL {
-                                        RemoteImageView(
-                                            url: slidePoster,
-                                            fallbackURLs: gif.posterFallbackURLs,
-                                            fill: fill,
-                                            showSpinnerOnLoad: false,
-                                            maxPixelSize: 2048
-                                        )
-                                        .id("poster_\(slideKey)")
-                                        .frame(width: size.width, height: size.height)
-                                        .clipped()
-                                    }
-                                    if idx == albumIndex {
-                                        if !player.isReady && !player.allFailed {
-                                            ProgressView()
-                                                .tint(Theme.accent.opacity(0.85))
-                                                .controlSize(.regular)
-                                        } else if player.allFailed {
-                                            VStack(spacing: 10) {
-                                                Image(systemName: "play.slash")
-                                                    .font(.system(size: 28, weight: .light))
-                                                    .foregroundStyle(.white.opacity(0.5))
-                                                Button {
-                                                    if gif.isRule34VideoPost || gif.isLongVideoPost {
-                                                        player.allFailed = false
-                                                        scheduleActivePrepare(forceRefresh: true)
-                                                    } else {
-                                                        player.updateCandidateURLs([item.url], forceReload: true)
-                                                        if shouldPlay { player.play() }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(Array(albumItems.enumerated()), id: \.offset) { idx, item in
+                            let slideKey = "\(gif.id)_\(item.id)_\(idx)"
+                            Group {
+                                if item.isVideo {
+                                    ZStack {
+                                        Color.black
+                                        if idx == albumIndex {
+                                            PlayerLayerView(
+                                                player: player.player,
+                                                fill: fill,
+                                                onReadyForDisplay: { ready in
+                                                    player.updateLayerReadyForDisplay(ready)
+                                                }
+                                            )
+                                            .frame(width: size.width, height: size.height)
+                                            .clipped()
+                                            .opacity(player.isReady ? 1 : 0.01)
+                                        }
+                                        if (idx != albumIndex || !player.isReady),
+                                           let slidePoster = item.posterURL ?? (idx == 0 ? gif.posterURL : nil) {
+                                            RemoteImageView(
+                                                url: slidePoster,
+                                                fallbackURLs: idx == 0 ? gif.posterFallbackURLs : [],
+                                                fill: fill,
+                                                showSpinnerOnLoad: false,
+                                                maxPixelSize: 2048
+                                            )
+                                            .id("poster_\(slideKey)")
+                                            .frame(width: size.width, height: size.height)
+                                            .clipped()
+                                        }
+                                        if idx == albumIndex {
+                                            if !player.isReady && !player.allFailed {
+                                                ProgressView()
+                                                    .tint(Theme.accent.opacity(0.85))
+                                                    .controlSize(.regular)
+                                            } else if player.allFailed {
+                                                VStack(spacing: 10) {
+                                                    Image(systemName: "play.slash")
+                                                        .font(.system(size: 28, weight: .light))
+                                                        .foregroundStyle(.white.opacity(0.5))
+                                                    Button {
+                                                        if gif.isRule34VideoPost || gif.isLongVideoPost {
+                                                            player.allFailed = false
+                                                            scheduleActivePrepare(forceRefresh: true)
+                                                        } else {
+                                                            player.updateCandidateURLs([item.url], forceReload: true)
+                                                            if shouldPlay { player.play() }
+                                                        }
+                                                    } label: {
+                                                        Text("Tap to retry")
+                                                            .font(.caption.bold())
+                                                            .foregroundStyle(.white.opacity(0.85))
+                                                            .padding(.horizontal, 14)
+                                                            .padding(.vertical, 7)
+                                                            .liquidGlassCapsule(tinted: tinted)
                                                     }
-                                                } label: {
-                                                    Text("Tap to retry")
-                                                        .font(.caption.bold())
-                                                        .foregroundStyle(.white.opacity(0.85))
-                                                        .padding(.horizontal, 14)
-                                                        .padding(.vertical, 7)
-                                                        .liquidGlassCapsule(tinted: tinted)
                                                 }
                                             }
                                         }
                                     }
+                                } else {
+                                    RemoteImageView(
+                                        url: item.url,
+                                        fill: fill,
+                                        showSpinnerOnLoad: true,
+                                        allowTallScroll: false,
+                                        maxPixelSize: 2048
+                                    )
+                                    .id("img_\(slideKey)")
                                 }
-                            } else {
-                                RemoteImageView(
-                                    url: item.url,
-                                    fill: fill,
-                                    showSpinnerOnLoad: true,
-                                    allowTallScroll: false,
-                                    maxPixelSize: 2048
-                                )
-                                .id("img_\(slideKey)")
                             }
+                            .frame(width: size.width, height: size.height)
+                            .containerRelativeFrame(.horizontal)
+                            .clipped()
+                            .id(idx)
                         }
-                        .id(slideKey)
-                        .frame(width: size.width, height: size.height)
-                        .clipped()
-                        .tag(idx)
                     }
+                    .scrollTargetLayout()
                 }
                 .id("album_\(gif.id)")
-                .tabViewStyle(.page(indexDisplayMode: .never))
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $albumScrollIndex)
+                .onChange(of: albumScrollIndex) { _, newScroll in
+                    if let newScroll, newScroll != albumIndex, albumItems.indices.contains(newScroll) {
+                        albumIndex = newScroll
+                    }
+                }
                 .onChange(of: albumIndex) { _, newIdx in
+                    if albumScrollIndex != newIdx {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            albumScrollIndex = newIdx
+                        }
+                    }
                     guard albumItems.indices.contains(newIdx) else { return }
+                    player.pause()
+                    player.player.replaceCurrentItem(with: nil)
+                    player.isReady = false
                     let item = albumItems[newIdx]
                     if item.isVideo {
                         player.allFailed = false
                         player.updateCandidateURLs([item.url], forceReload: true)
                         if shouldPlay { player.play() }
-                    } else {
-                        player.pause()
                     }
                 }
 
@@ -3710,6 +3753,7 @@ struct PostMoreSheet: View {
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
     var onSelectEromeUser: (String) -> Void = { _ in }
     var onSelectRule34VideoArtist: (String) -> Void = { _ in }
+    var onSelectRule34VideoMember: (String, String) -> Void = { _, _ in }
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
@@ -3843,6 +3887,7 @@ struct PostMoreSheet: View {
                         let isErome = gif.id.hasPrefix("lv_er_")
                         let eromeAuthor = (isErome && u.caseInsensitiveCompare("Erome") != .orderedSame) ? u.replacingOccurrences(of: "@", with: "") : nil
                         let r34vArtist = gif.isRule34VideoPost ? MediaMetaRegistry.creatorId(for: gif.id) : nil
+                        let r34vName = gif.isRule34VideoPost ? (MediaMetaRegistry.creatorName(for: gif.id) ?? r34vArtist) : nil
                         let canTapAuthor = !gif.isRule34VideoPost || (r34vArtist != nil && !(r34vArtist?.isEmpty ?? true))
                         HStack {
                             Button {
@@ -3858,8 +3903,12 @@ struct PostMoreSheet: View {
                                         if !cid.isEmpty { onSelectPixivUser(cid, u) }
                                     }
                                 } else if gif.isRule34VideoPost {
-                                    if let slug = r34vArtist, !slug.isEmpty {
-                                        onSelectRule34VideoArtist(slug)
+                                    if let cid = r34vArtist, !cid.isEmpty {
+                                        if cid.allSatisfy(\.isNumber) {
+                                            onSelectRule34VideoMember(cid, r34vName ?? "Uploader")
+                                        } else {
+                                            onSelectRule34VideoArtist(cid)
+                                        }
                                     }
                                 } else if gif.isRule34Post {
                                     if u.lowercased() != "rule34" && u.lowercased() != "rule34video" {
@@ -3879,7 +3928,7 @@ struct PostMoreSheet: View {
                                         if gif.isXPost { return "𝕏  @\(u)" }
                                         if gif.isPixivPost { return isFanbox ? "FANBOX · \(u)" : "Pixiv · \(u)" }
                                         if gif.isRule34VideoPost {
-                                            if let slug = r34vArtist, !slug.isEmpty { return "R34Video · @\(slug)" }
+                                            if let name = r34vName, !name.isEmpty { return "R34Video · @\(name)" }
                                             return "Rule34Video"
                                         }
                                         if let eu = eromeAuthor { return "Erome · @\(eu)" }

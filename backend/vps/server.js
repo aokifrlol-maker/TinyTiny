@@ -23,6 +23,7 @@ import {
   unifiedMultiSearch,
 } from "./media-engine.js";
 import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed, startFanboxNsfwPoolRefresher } from "./pixiv-engine.js";
+import { ART_SOURCES_CATALOG, handleArtBrowse, handleArtSearch, handleArtDetail } from "./art-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1310,6 +1311,8 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
     let streams = [];
     let title = "";
     let thumbUrl = "";
+    let uploaderId = "";
+    let uploaderName = "";
     try {
       const hr = await warpFetch(pageUrl, {
         headers: {
@@ -1343,6 +1346,12 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
         }
         title = html.match(/<title>([^<]+)<\/title>/i)?.[1]?.replace(/\s*[-|].*$/, "").trim() || "";
         thumbUrl = html.match(/preview_url\s*:\s*'([^']+)'/)?.[1] || "";
+        const upBlock = html.match(/Uploaded by[\s\S]{0,600}?href="https:\/\/rule34video\.com\/members\/(\d+)\/"[\s\S]{0,400}?alt="([^"]+)"/i)
+          || html.match(/href="https:\/\/rule34video\.com\/members\/(\d+)\/"[\s\S]{0,300}?alt="([^"]+)"/i);
+        if (upBlock) {
+          uploaderId = upBlock[1];
+          uploaderName = upBlock[2].trim();
+        }
       }
     } catch {}
 
@@ -1382,6 +1391,8 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
       title,
       duration: 0,
       thumbUrl,
+      uploaderId: uploaderId || null,
+      uploaderName: uploaderName || null,
       headers: { Referer: "https://rule34video.com/" },
       expiresAt: Math.floor(Date.now() / 1000) + 900,
     });
@@ -1394,8 +1405,173 @@ app.get("/vps/scrape/rule34video/resolve", async (req, res) => {
   }
 });
 
-// Phase 3: Redis-Cached Public Reddit JSON Proxy (eliminates Reddit IP/rate-limit stalls)
+// Rule34Video Member / Uploader Gallery ("Uploaded by")
+app.get("/vps/scrape/rule34video/member", async (req, res) => {
+  const memberId = String(req.query.id || "").replace(/[^0-9]/g, "");
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  if (!memberId) return res.status(400).json({ ok: false, error: "missing_member_id" });
+  const cacheKey = `r34v:mem:v1:${memberId}:p${page}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) {
+      res.setHeader("Content-Type", "application/json");
+      return res.send(cached);
+    }
+    const targetUrl = page <= 1
+      ? `https://rule34video.com/members/${memberId}/`
+      : `https://rule34video.com/members/${memberId}/?mode=async&function=get_block&block_id=list_videos_uploaded_videos&sort_by=post_date&from=${page}`;
+    const r = await warpFetch(targetUrl, {
+      headers: { "User-Agent": X_UA, Referer: "https://rule34video.com/" },
+      timeoutMs: 12_000,
+    });
+    if (!r.ok) return res.status(502).json({ ok: false, error: `upstream_${r.status}` });
+    const html = await r.text();
+    const items = [];
+    const seen = new Set();
+    const cardRe = /<a[^>]+href="((?:https?:\/\/rule34video\.com)?\/video\/(\d+)\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = cardRe.exec(html)) !== null) {
+      const pageUrl = new URL(m[1], "https://rule34video.com").href;
+      const vidId = m[2];
+      if (seen.has(vidId)) continue;
+      seen.add(vidId);
+      const title = (m[0].match(/(?:title|alt)="([^"]+)"/i)?.[1] || "Rule34Video")
+        .replace(/&amp;/g, "&").replace(/&#039;/g, "'").replace(/&quot;/g, '"').trim();
+      const inner = m[3];
+      const imgM = inner.match(/data-original="([^"]+)"/i) || inner.match(/src="(https?:\/\/[^"]+)"/i);
+      const durM = inner.match(/class="time"[^>]*>\s*([0-9:]+)\s*</i);
+      items.push({
+        id: `r34v_${vidId}`,
+        title,
+        pageUrl,
+        thumbUrl: imgM ? imgM[1] : "",
+        duration: durM ? durM[1] : "",
+      });
+    }
+    const payload = JSON.stringify({ ok: true, items, page, nextPage: items.length >= 12 ? page + 1 : null });
+    if (items.length > 0) await redis.set(cacheKey, payload, "EX", 180).catch(() => {});
+    res.setHeader("Content-Type", "application/json");
+    res.send(payload);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+// Erome VPS Feed & User Profile Proxy (fixes Android/iOS Erome timeouts & 403s)
+async function parseEromeHtmlToPosts(html, fallbackUser = "") {
+  const out = [];
+  const seen = new Set();
+  const blocks = String(html || "").split(/id="album-\d+"/i).slice(1);
+  for (const blk of blocks) {
+    if (out.length >= 24) break;
+    const linkM = blk.match(/href="(?:https?:\/\/(?:www\.)?erome\.com)?(\/a\/([A-Za-z0-9]+))"/i);
+    if (!linkM) continue;
+    const rel = linkM[1];
+    const code = linkM[2];
+    const id = `lv_er_${code}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const thumbM = blk.match(/(?:data-src|src)="(https?:\/\/s\d*\.erome\.com\/[^"]+)"/i);
+    const titleM = blk.match(/class="album-title"[^>]*>([^<]+)</i) || blk.match(/alt="([^"]+)"/i);
+    const userM = blk.match(/class="album-user"[^>]*>([^<]+)</i);
+    const cleanTitle = String(titleM ? titleM[1] : "").replace(/&amp;/g, "&").replace(/&#039;/g, "'").replace(/\s*#[A-Za-z0-9_]+\s*$/, "").trim();
+    const author = String(userM ? userM[1] : fallbackUser).replace(/&amp;/g, "&").trim();
+    out.push({
+      id,
+      title: cleanTitle || "Erome Album",
+      author: author || null,
+      subreddit: "Erome",
+      posterUrl: thumbM ? thumbM[1] : "",
+      sourceUrl: `https://www.erome.com${rel}`,
+    });
+  }
+  return out;
+}
+
+app.get("/vps/erome/feed", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  const sort = String(req.query.sort || "hot").toLowerCase();
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const cacheKey = `erome:f:v1:${sort}:${page}:${q.toLowerCase().slice(0, 40)}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) { res.setHeader("Content-Type", "application/json"); return res.send(cached); }
+    const url = q
+      ? `https://www.erome.com/search?q=${encodeURIComponent(q)}&page=${page}`
+      : `https://www.erome.com/${sort === "new" ? "explore/new" : "explore"}?page=${page}`;
+    let html = "";
+    try {
+      const r = await fetch(url, { headers: { "User-Agent": X_UA, Referer: "https://www.erome.com/" }, signal: AbortSignal.timeout(10000) });
+      if (r.ok) html = await r.text();
+    } catch {}
+    if (!html) {
+      const rw = await warpFetch(url, { headers: { "User-Agent": X_UA, Referer: "https://www.erome.com/" }, timeoutMs: 10000 });
+      if (rw && rw.ok) html = await rw.text();
+    }
+    const posts = await parseEromeHtmlToPosts(html);
+    const payload = JSON.stringify({ ok: true, posts, nextPage: posts.length >= 8 ? String(page + 1) : null });
+    if (posts.length > 0) await redis.set(cacheKey, payload, "EX", 120).catch(() => {});
+    res.setHeader("Content-Type", "application/json");
+    res.send(payload);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 140) });
+  }
+});
+
+app.get("/vps/erome/user", async (req, res) => {
+  const username = String(req.query.username || "").replace(/^@/, "").trim();
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  if (!username) return res.status(400).json({ ok: false, error: "missing_username" });
+  const cacheKey = `erome:u:v1:${username.toLowerCase()}:p${page}`;
+  try {
+    const cached = await redis.get(cacheKey).catch(() => null);
+    if (cached) { res.setHeader("Content-Type", "application/json"); return res.send(cached); }
+    let posts = [];
+    for (const u of [
+      `https://www.erome.com/${encodeURIComponent(username)}?page=${page}`,
+      `https://www.erome.com/search?q=${encodeURIComponent(username)}&page=${page}`,
+    ]) {
+      try {
+        const r = await fetch(u, { headers: { "User-Agent": X_UA, Referer: "https://www.erome.com/" }, signal: AbortSignal.timeout(9000) });
+        if (r.ok) {
+          const parsed = await parseEromeHtmlToPosts(await r.text(), username);
+          if (parsed.length > 0) {
+            const exact = parsed.filter((p) => (p.author || "").toLowerCase() === username.toLowerCase());
+            posts = exact.length > 0 ? exact : parsed;
+            break;
+          }
+        }
+      } catch {}
+    }
+    const payload = JSON.stringify({ ok: true, posts, nextPage: posts.length >= 6 ? String(page + 1) : null });
+    if (posts.length > 0) await redis.set(cacheKey, payload, "EX", 180).catch(() => {});
+    res.setHeader("Content-Type", "application/json");
+    res.send(payload);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: String(err?.message || err).slice(0, 140) });
+  }
+});
+
+// Multi-Source Art / Doujinshi Reader Endpoints
+app.get("/vps/art/sources", (_req, res) => {
+  res.json({ ok: true, sources: ART_SOURCES_CATALOG });
+});
+app.get("/vps/art/browse", async (req, res) => {
+  const out = await handleArtBrowse(req.query, redis, warpFetch);
+  res.json(out);
+});
+app.get("/vps/art/search", async (req, res) => {
+  const out = await handleArtSearch(req.query, redis, warpFetch);
+  res.json(out);
+});
+app.get("/vps/art/detail", async (req, res) => {
+  const out = await handleArtDetail(req.query, redis, warpFetch);
+  res.status(out.ok ? 200 : 404).json(out);
+});
+
+// Phase 3: Redis-Cached Public Reddit JSON Proxy (supports both r/sub AND u/user!)
 app.get("/vps/cache/reddit", async (req, res) => {
+  const user = String(req.query.user || "").replace(/[^a-zA-Z0-9_-]/g, "");
   const sub = String(req.query.sub || "all").replace(/[^a-zA-Z0-9_+]/g, "");
   const sort = ["hot", "new", "top", "rising"].includes(String(req.query.sort || "").toLowerCase())
     ? String(req.query.sort).toLowerCase()
@@ -1403,7 +1579,7 @@ app.get("/vps/cache/reddit", async (req, res) => {
   const after = String(req.query.after || "").replace(/[^a-zA-Z0-9_-]/g, "");
   const limit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 50);
   const t = String(req.query.t || "week").replace(/[^a-z]/g, "");
-  const cacheKey = `rd:${sub}:${sort}:${t}:${limit}:${after}`;
+  const cacheKey = user ? `rd:u:${user}:${sort}:${limit}:${after}` : `rd:${sub}:${sort}:${t}:${limit}:${after}`;
 
   try {
     const cached = await redis.get(cacheKey).catch(() => null);
@@ -1415,7 +1591,9 @@ app.get("/vps/cache/reddit", async (req, res) => {
     const qs = new URLSearchParams({ limit: String(limit), raw_json: "1", include_over_18: "on" });
     if (after) qs.set("after", after);
     if (sort === "top") qs.set("t", t || "week");
-    const target = `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}.json?${qs.toString()}`;
+    const target = user
+      ? `https://www.reddit.com/user/${encodeURIComponent(user)}/submitted.json?sort=${sort}&${qs.toString()}`
+      : `https://www.reddit.com/r/${encodeURIComponent(sub)}/${sort}.json?${qs.toString()}`;
     const r = await warpFetch(target, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",

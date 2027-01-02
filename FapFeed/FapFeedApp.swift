@@ -347,6 +347,7 @@ struct GoonedMainShell: View {
     @State private var showSettingsModal = false
     @State private var showXLoginSheet = false
     @State private var showRedditLoginSheet = false
+    @State private var showArtReader = false
     @State private var showPixivLoginSheet = false
     @State private var showR34KeySheet = false
     @State private var pendingFeedAfterLogin: FeedSource? = nil
@@ -417,7 +418,7 @@ struct GoonedMainShell: View {
             // 1. Main Full-Screen Feed Scroller (persistent per-channel models + instant horizontal swipe)
             FeedView(
                 model: activeModel,
-                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showRedditLoginSheet && !showPixivLoginSheet && !showR34KeySheet && !showColdStartPicker && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
+                isVisible: activeTab == .home && !showSettingsModal && !showXLoginSheet && !showRedditLoginSheet && !showPixivLoginSheet && !showR34KeySheet && !showColdStartPicker && !showArtReader && creatorGridSource == nil && !(activeChannel == .rule34 && r34GridMode),
                 currentID: currentPostIDBinding,
                 onOpenCategories: {
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
@@ -450,6 +451,9 @@ struct GoonedMainShell: View {
                 },
                 onSelectRule34VideoArtist: { slug in
                     selectFeed(.rule34Sub(.r34Video, slug))
+                },
+                onSelectRule34VideoMember: { memberId, name in
+                    selectFeed(.rule34VideoMember(memberId, name))
                 },
                 onConnectX: {
                     pendingFeedAfterLogin = activeModel.source.isXFeed ? activeModel.source : .xForYou
@@ -660,6 +664,9 @@ struct GoonedMainShell: View {
                     },
                     onSetupR34Key: {
                         showR34KeySheet = true
+                    },
+                    onOpenArtReader: {
+                        showArtReader = true
                     }
                 )
                 .transition(.opacity)
@@ -800,6 +807,9 @@ struct GoonedMainShell: View {
             Rule34KeySheet()
                 .environmentObject(store)
         }
+        .fullScreenCover(isPresented: $showArtReader) {
+            ArtReaderRootView()
+        }
         .sheet(isPresented: $showColdStartPicker) {
             ColdStartTastePickerSheet {
                 forYouModel.refreshTailForUpdatedTaste(currentID: slotPostIDs[.forYou])
@@ -926,7 +936,7 @@ struct GoonedMainShell: View {
 
     private func isCreatorProfileSource(_ src: FeedSource) -> Bool {
         switch src {
-        case .user, .xUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator, .eromeUser:
+        case .user, .xUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator, .eromeUser, .rule34VideoMember:
             return true
         case .rule34(let tag):
             return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

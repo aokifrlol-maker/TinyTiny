@@ -557,6 +557,72 @@ object LongVideoAPI {
         return out
     }
 
+    private fun parseVpsEromeItems(rawJson: String?, defaultAuthor: String?): List<Gif> {
+        if (rawJson.isNullOrBlank()) return emptyList()
+        return try {
+            val root = JSONObject(rawJson)
+            val arr = root.optJSONArray("items")
+                ?: root.optJSONArray("posts")
+                ?: root.optJSONArray("albums")
+                ?: return emptyList()
+            val out = mutableListOf<Gif>()
+            val seen = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val rawPage = obj.optString("pageUrl").ifEmpty { obj.optString("url") }.ifEmpty { obj.optString("permalink") }.trim()
+                val rawCode = obj.optString("code").ifEmpty {
+                    Regex("""/a/([A-Za-z0-9]+)""").find(rawPage)?.groupValues?.getOrNull(1).orEmpty()
+                }
+                val rawId = obj.optString("id").trim()
+                val id = when {
+                    rawId.startsWith("lv_er_") -> rawId
+                    rawCode.isNotEmpty() -> "lv_er_$rawCode"
+                    rawId.isNotEmpty() -> "lv_er_$rawId"
+                    else -> continue
+                }
+                if (!seen.add(id)) continue
+                val fullUrl = when {
+                    rawPage.startsWith("http://") || rawPage.startsWith("https://") -> rawPage
+                    rawPage.startsWith("/") -> "https://www.erome.com$rawPage"
+                    rawCode.isNotEmpty() -> "https://www.erome.com/a/$rawCode"
+                    else -> continue
+                }
+                val thumb = obj.optString("thumbUrl")
+                    .ifEmpty { obj.optString("posterUrl") }
+                    .ifEmpty { obj.optString("thumbnailUrl") }
+                    .ifEmpty { obj.optString("thumb") }
+                    .takeIf { it.startsWith("http") }
+                val title = decodeHtml(obj.optString("title").trim()).ifEmpty { "Erome Album" }
+                val author = obj.optString("author")
+                    .ifEmpty { obj.optString("username") }
+                    .ifEmpty { obj.optString("user") }
+                    .trim()
+                    .takeIf { it.isNotEmpty() && it != "null" }
+                    ?: defaultAuthor
+                val views = obj.optInt("views", 0).takeIf { it > 0 }
+                out.add(
+                    Gif(
+                        id = id,
+                        title = title,
+                        author = author,
+                        subreddit = "Erome",
+                        upvotes = views,
+                        width = 720,
+                        height = 1280,
+                        mediaType = "video",
+                        posterUrl = thumb,
+                        thumbnailUrl = thumb,
+                        sourceUrl = fullUrl,
+                        permalink = fullUrl
+                    )
+                )
+            }
+            out
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
     suspend fun fetchEromeUser(username: String, after: String? = null): GoonedFeedResponse = withContext(Dispatchers.IO) {
         val cleanUser = username.trim().removePrefix("@")
         if (cleanUser.isEmpty()) return@withContext GoonedFeedResponse()
@@ -564,7 +630,14 @@ object LongVideoAPI {
         val encSearch = URLEncoder.encode(cleanUser, "UTF-8")
         val encPath = encSearch.replace("+", "%20")
 
-        // 1. Search WITHOUT &o=new (Erome returns 200 OK reliably without &o=new!)
+        // 0. Primary: fast VPS Erome user endpoint
+        val vpsUrl = "${LicenseManager.DEFAULT_SERVER_URL}/v1/erome/user?username=$encSearch&page=$page"
+        val vpsPosts = parseVpsEromeItems(fetchString(vpsUrl), defaultAuthor = cleanUser)
+        if (vpsPosts.isNotEmpty()) {
+            return@withContext GoonedFeedResponse(posts = vpsPosts, after = if (vpsPosts.size >= 6) (page + 1).toString() else null)
+        }
+
+        // 1. Fallback: direct search WITHOUT &o=new
         val searchUrl = "https://www.erome.com/search?q=$encSearch&page=$page"
         val searchAlbums = parseEromeAlbums(fetchEromeHtml(searchUrl), defaultAuthor = null)
 
@@ -588,6 +661,12 @@ object LongVideoAPI {
     }
 
     private suspend fun fetchErome(query: String, sort: String, page: Int): List<Gif> {
+        // 0. Primary: fast VPS Erome feed endpoint
+        val vpsUrl = "${LicenseManager.DEFAULT_SERVER_URL}/v1/erome/feed?q=${URLEncoder.encode(query, "UTF-8")}&sort=$sort&page=$page"
+        val vpsPosts = parseVpsEromeItems(fetchString(vpsUrl), defaultAuthor = null)
+        if (vpsPosts.isNotEmpty()) return vpsPosts
+
+        // 1. Fallback: direct HTML scrape
         val url = if (query.isEmpty()) {
             val path = if (sort == "new") "explore/new" else "explore"
             "https://www.erome.com/$path?page=$page"

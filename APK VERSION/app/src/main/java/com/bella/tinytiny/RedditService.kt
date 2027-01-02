@@ -253,7 +253,7 @@ object RedditPersonalAPI {
         }
     }
 
-    private fun parseListing(rawJson: String): GoonedFeedResponse {
+    internal fun parseListing(rawJson: String): GoonedFeedResponse {
         val root = try { JSONObject(rawJson) } catch (_: Throwable) { return GoonedFeedResponse() }
         val listing = root.optJSONObject("data") ?: return GoonedFeedResponse()
         val children = listing.optJSONArray("children") ?: return GoonedFeedResponse()

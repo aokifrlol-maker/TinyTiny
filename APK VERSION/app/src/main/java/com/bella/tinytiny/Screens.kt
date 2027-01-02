@@ -8,6 +8,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -863,28 +864,122 @@ private fun BrowseDiscoveryBody(
             }
         }
 
-        // Featured Categories
+        // Featured Categories (2x2 sleek dark cards matching iOS)
         item { Text("FEATURED", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
         item {
-            val featured = categories.filter { it.name in GoonedCategory.featuredNames }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                featured.forEach { cat ->
-                    Box(
+            FeaturedCategoriesGrid(categories = categories, onSelectFeed = onSelectFeed)
+        }
+
+        // All Categories (A–Z) collapsible dropdown bar (collapsed by default!)
+        item {
+            val rest = remember(categories) {
+                categories.filterNot { it.name in setOf("Gooning", "TikTok", "OnlyFans") }.sortedBy { it.displayName }
+            }
+            AllCategoriesCollapsibleSection(rest = rest, tinted = tinted, onSelectFeed = onSelectFeed)
+        }
+    }
+}
+
+@Composable
+private fun FeaturedCategoriesGrid(
+    categories: List<GoonedCategory>,
+    onSelectFeed: (FeedSource) -> Unit
+) {
+    data class FeaturedCardSpec(val title: String, val count: String, val target: FeedSource)
+    val specs = remember(categories) {
+        fun countFor(name: String, fallback: String): String {
+            val sub = categories.firstOrNull { it.name.equals(name, ignoreCase = true) }?.subscribers ?: 0
+            return if (sub > 0) Gif.shortCount(sub) else fallback
+        }
+        listOf(
+            FeaturedCardSpec("Gooning", countFor("Gooning", "7.8M"), FeedSource.Category("Gooning")),
+            FeaturedCardSpec("TikTok", countFor("TikTok", "8.9M"), FeedSource.Category("TikTok")),
+            FeaturedCardSpec("OnlyFans", countFor("OnlyFans", "5.4M"), FeedSource.Category("OnlyFans")),
+            FeaturedCardSpec("Videos", "8.0M", FeedSource.LongVideos(LongVideoSite.ALL))
+        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        specs.chunked(2).forEach { row ->
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                row.forEach { card ->
+                    Column(
+                        verticalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
-                            .liquidGlassCapsule(tinted = true)
-                            .clickable { onSelectFeed(FeedSource.Category(cat.name)) }
-                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                            .weight(1f)
+                            .height(82.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White.copy(alpha = 0.05f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                            .clickable { onSelectFeed(card.target) }
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
                     ) {
-                        Text(cat.displayName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text(
+                            text = card.title,
+                            color = Color.White,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = card.count,
+                                color = Theme.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+}
 
-        // All Categories (A–Z) pill grid excluding featured, routing "Rule34" -> FeedSource.Rule34("")
-        item { Text("ALL CATEGORIES (A–Z)", color = Theme.textSecondary, fontSize = 11.5.sp, fontWeight = FontWeight.ExtraBold) }
-        item {
-            val rest = categories.filterNot { it.name in GoonedCategory.featuredNames }.sortedBy { it.displayName }
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AllCategoriesCollapsibleSection(
+    rest: List<GoonedCategory>,
+    tinted: Boolean,
+    onSelectFeed: (FeedSource) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(200),
+        label = "allCatChevron"
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.White.copy(alpha = 0.05f))
+                .border(0.75.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(14.dp))
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 14.dp, vertical = 13.dp)
+        ) {
+            Text(
+                text = "All Categories (A–Z · ${rest.size})",
+                color = Color.White,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            Icon(
+                imageVector = Icons.Default.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = Theme.textSecondary,
+                modifier = Modifier.size(20.dp).rotate(chevronRotation)
+            )
+        }
+        if (expanded) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 rest.forEach { cat ->
                     Box(
@@ -1862,6 +1957,7 @@ private fun FollowDropdownSection(
 fun CreatorProfileGridView(
     source: FeedSource,
     externalModel: FeedModel? = null,
+    initialPostId: String? = null,
     gridState: androidx.compose.foundation.lazy.grid.LazyGridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState(),
     onClose: () -> Unit,
     onSelectPost: (Gif, List<Gif>, String?, Boolean) -> Unit
@@ -1892,6 +1988,15 @@ fun CreatorProfileGridView(
             model.refresh()
         } else if (model.items.value.isEmpty()) {
             model.loadMore()
+        }
+    }
+
+    LaunchedEffect(initialPostId, externalModel) {
+        if (externalModel != null && !initialPostId.isNullOrEmpty()) {
+            val idx = model.items.value.indexOfFirst { it.id == initialPostId }
+            if (idx >= 0) {
+                gridState.scrollToItem(idx)
+            }
         }
     }
 

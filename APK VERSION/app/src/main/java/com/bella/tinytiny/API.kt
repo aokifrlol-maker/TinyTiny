@@ -93,10 +93,79 @@ object GoonedAPI {
 
     suspend fun user(username: String, sort: String = "hot", time: String = "all", after: String? = null, limit: Int = 25): GoonedFeedResponse {
         val clean = username.replace("u/", "", ignoreCase = true).replace("@", "").replace("/", "").trim()
-        val q = mutableMapOf("sort" to sort, "limit" to "$limit")
-        if (sort == "top") q["t"] = time
-        if (!after.isNullOrEmpty()) q["after"] = after
-        return get("/reddit/user/${encPath(clean)}", q) { CryptoBox.json.decodeFromString(it) }
+        if (clean.isEmpty()) return GoonedFeedResponse()
+
+        // 1. Primary: VPS WARP-proxied Reddit user endpoint (/v1/feed/reddit?user=...)
+        val vpsResp = withContext(Dispatchers.IO) {
+            try {
+                val ub = "${LicenseManager.DEFAULT_SERVER_URL}/v1/feed/reddit".toHttpUrlOrNull()?.newBuilder()
+                    ?.addQueryParameter("user", clean)
+                    ?.addQueryParameter("sort", sort)
+                    ?.apply { if (!after.isNullOrEmpty()) addQueryParameter("after", after) }
+                    ?.build()
+                if (ub != null) {
+                    val req = Request.Builder()
+                        .url(ub)
+                        .header("User-Agent", Config.userAgent)
+                        .header("Accept", "application/json")
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.isSuccessful) {
+                            val raw = resp.body?.string().orEmpty()
+                            if (raw.isNotBlank()) {
+                                val trimmed = raw.trimStart()
+                                if (trimmed.startsWith("{")) {
+                                    val obj = JSONObject(trimmed)
+                                    if (obj.has("posts")) {
+                                        CryptoBox.json.decodeFromString<GoonedFeedResponse>(trimmed)
+                                    } else if (obj.has("data")) {
+                                        RedditPersonalAPI.parseListing(trimmed)
+                                    } else null
+                                } else null
+                            } else null
+                        } else null
+                    }
+                } else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
+        if (vpsResp != null && (vpsResp.posts.isNotEmpty() || !vpsResp.after.isNullOrEmpty())) {
+            return vpsResp
+        }
+
+        // 2. Fallback: Gooned API
+        val goonedResp = try {
+            val q = mutableMapOf("sort" to sort, "limit" to "$limit")
+            if (sort == "top") q["t"] = time
+            if (!after.isNullOrEmpty()) q["after"] = after
+            get("/reddit/user/${encPath(clean)}", q) { CryptoBox.json.decodeFromString<GoonedFeedResponse>(it) }
+        } catch (_: Throwable) {
+            null
+        }
+        if (goonedResp != null && goonedResp.posts.isNotEmpty()) {
+            return goonedResp
+        }
+
+        // 3. Last resort: direct reddit.com submitted.json
+        return withContext(Dispatchers.IO) {
+            try {
+                val afterQ = if (!after.isNullOrEmpty()) "&after=${URLEncoder.encode(after, "UTF-8")}" else ""
+                val url = "https://www.reddit.com/user/${encPath(clean)}/submitted.json?raw_json=1&sort=$sort&limit=$limit&include_over_18=on$afterQ"
+                val req = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", Config.userAgent)
+                    .header("Accept", "application/json")
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext goonedResp ?: GoonedFeedResponse()
+                    val raw = resp.body?.string().orEmpty()
+                    if (raw.isNotBlank()) RedditPersonalAPI.parseListing(raw) else (goonedResp ?: GoonedFeedResponse())
+                }
+            } catch (_: Throwable) {
+                goonedResp ?: GoonedFeedResponse()
+            }
+        }
     }
 
     suspend fun following(subreddits: List<String>, users: List<String>, after: String? = null): GoonedFeedResponse {

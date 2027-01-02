@@ -117,6 +117,31 @@ actor GoonedAPI {
             .replacingOccurrences(of: "@", with: "")
             .replacingOccurrences(of: "/", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Fast VPS Reddit proxy first (/v1/feed/reddit?user=...)
+        if !clean.isEmpty, var comps = URLComponents(string: "\(LicenseManager.defaultServerURL)/v1/feed/reddit") {
+            var qItems: [URLQueryItem] = [
+                URLQueryItem(name: "user", value: clean),
+                URLQueryItem(name: "sort", value: sort),
+                URLQueryItem(name: "limit", value: "\(limit)")
+            ]
+            if sort == "top" { qItems.append(URLQueryItem(name: "t", value: time)) }
+            if let after, !after.isEmpty { qItems.append(URLQueryItem(name: "after", value: after)) }
+            comps.queryItems = qItems
+            if let vpsURL = comps.url {
+                var vReq = URLRequest(url: vpsURL)
+                vReq.timeoutInterval = 10
+                if let (vData, vResp) = try? await session.data(for: vReq),
+                   (vResp as? HTTPURLResponse)?.statusCode == 200 {
+                    let parsed = RedditPersonalAPI.parseListing(vData)
+                    if !parsed.posts.isEmpty {
+                        return parsed
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to gooned.app
         var q = ["sort": sort, "limit": "\(limit)"]
         if sort == "top" { q["t"] = time }
         if let after, !after.isEmpty { q["after"] = after }

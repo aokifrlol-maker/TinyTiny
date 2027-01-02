@@ -872,7 +872,8 @@ fun GoonedReelCell(
                 onSelectUser = onSelectUser,
                 onOpenTuneFeed = onOpenTuneFeed,
                 onShare = onShare,
-                onShowMore = { state.showMoreSheet = true }
+                onShowMore = { state.showMoreSheet = true },
+                onToggleFullscreen = onToggleZenMode
             )
         } else {
             ReelCollapsedOverlay(
@@ -1397,8 +1398,9 @@ private fun BoxScope.ReelHoldDetailsOverlay(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val r34vModel = if (gif.isRule34VideoPost) MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) } else null
-            val displayAuthor = r34vModel ?: gif.author
+            val r34vCreatorId = if (gif.isRule34VideoPost) MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) } else null
+            val r34vCreatorName = if (gif.isRule34VideoPost) MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) } else null
+            val displayAuthor = r34vCreatorName ?: r34vCreatorId ?: gif.author
             displayAuthor?.let { author ->
                 Text(
                     text = "@$author",
@@ -1417,7 +1419,13 @@ private fun BoxScope.ReelHoldDetailsOverlay(
                                 val uid = MediaMetaRegistry.creatorId(gif.id) ?: author
                                 if (uid.isNotBlank()) onSelectPixivUser(uid, author)
                             }
-                            gif.isRule34VideoPost -> if (r34vModel != null) onSelectRule34VideoCreator(r34vModel)
+                            gif.isRule34VideoPost -> {
+                                if (r34vCreatorId != null && r34vCreatorId.all { it.isDigit() }) {
+                                    onSelectUser("r34vmember:$r34vCreatorId|${r34vCreatorName ?: r34vCreatorId}")
+                                } else if (r34vCreatorId != null) {
+                                    onSelectRule34VideoCreator(r34vCreatorId)
+                                }
+                            }
                             gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
                             gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$author")
                             !gif.isLongVideoPost -> onSelectUser(author)
@@ -1490,7 +1498,8 @@ private fun BoxScope.ReelActiveOverlay(
     onSelectUser: (String) -> Unit,
     onOpenTuneFeed: () -> Unit,
     onShare: () -> Unit,
-    onShowMore: () -> Unit
+    onShowMore: () -> Unit,
+    onToggleFullscreen: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
     val userData by UserStore.shared.data.collectAsState()
@@ -1539,10 +1548,16 @@ private fun BoxScope.ReelActiveOverlay(
                         !it.equals("onlyfans", true) &&
                         !it.equals("erome", true)
                 }
-                val r34vModelSlug = if (gif.isRule34VideoPost) {
+                val isRedditPost = !gif.isOnlyFansPost && !gif.isXPost && !gif.isRule34Post && !gif.isRule34VideoPost &&
+                    !gif.isLongVideoPost && !gif.isPixivPost && !gif.isFanboxPost
+                val r34vCreatorId = if (gif.isRule34VideoPost) {
                     MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
                 } else null
-                val creatorDisplay = r34vModelSlug
+                val r34vCreatorName = if (gif.isRule34VideoPost) {
+                    MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
+                } else null
+                val creatorDisplay = r34vCreatorName
+                    ?: r34vCreatorId
                     ?: rawAuthor
                     ?: MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() }
                     ?: gif.subreddit?.takeIf {
@@ -1569,12 +1584,18 @@ private fun BoxScope.ReelActiveOverlay(
                         animationSpec = tween(180),
                         label = "followBg"
                     )
+                    val displayLabel = when {
+                        creatorDisplay.startsWith("@") || creatorDisplay.startsWith("r/") || creatorDisplay.startsWith("u/") -> creatorDisplay
+                        isRedditPost && !rawAuthor.isNullOrEmpty() -> "u/$rawAuthor"
+                        isRedditPost && !gif.subreddit.isNullOrEmpty() -> "r/${gif.subreddit}"
+                        else -> "@$creatorDisplay"
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = if (creatorDisplay.startsWith("@") || creatorDisplay.startsWith("r/")) creatorDisplay else "@$creatorDisplay",
+                            text = displayLabel,
                             color = Theme.textPrimary,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -1595,8 +1616,13 @@ private fun BoxScope.ReelActiveOverlay(
                                             if (!uid.isNullOrBlank()) onSelectPixivUser(uid, creatorDisplay)
                                         }
                                         gif.isRule34VideoPost -> {
-                                            if (r34vModelSlug != null) onSelectRule34VideoCreator(r34vModelSlug)
-                                            else onShowMore()
+                                            if (r34vCreatorId != null && r34vCreatorId.all { it.isDigit() }) {
+                                                onSelectUser("r34vmember:$r34vCreatorId|${r34vCreatorName ?: r34vCreatorId}")
+                                            } else if (r34vCreatorId != null) {
+                                                onSelectRule34VideoCreator(r34vCreatorId)
+                                            } else {
+                                                onShowMore()
+                                            }
                                         }
                                         gif.isRule34Post -> {
                                             onSelectRule34Tag(if (!rawAuthor.isNullOrEmpty()) "user:$rawAuthor" else "")
@@ -1608,6 +1634,21 @@ private fun BoxScope.ReelActiveOverlay(
                                     }
                                 }
                         )
+                        if (isRedditPost && !rawAuthor.isNullOrEmpty() && !gif.subreddit.isNullOrBlank()) {
+                            Text(
+                                text = "r/${gif.subreddit}",
+                                color = Theme.accentBright,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(AppRadii.small))
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .clickable { onSelectSubreddit(gif.subreddit!!) }
+                                    .padding(horizontal = 7.dp, vertical = 2.5.dp)
+                            )
+                        }
                         if (canFollow) {
                             Text(
                                 text = if (isFollowed) "Following" else "Follow",
@@ -1682,6 +1723,18 @@ private fun BoxScope.ReelActiveOverlay(
                             Icon(Icons.Default.ScreenRotation, contentDescription = "Full Wide", tint = Theme.textPrimary, modifier = Modifier.size(12.dp))
                             Text(if (isLandscape) "Portrait" else "Full", color = Theme.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                         }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(AppRadii.small))
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .clickable { onToggleFullscreen() }
+                            .padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Icon(Icons.Default.Fullscreen, contentDescription = "Hide UI", tint = Theme.textSecondary, modifier = Modifier.size(12.dp))
+                        Text("Hide UI", color = Theme.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -1856,7 +1909,7 @@ private fun BoxScope.ReelCollapsedOverlay(
 ) {
     val haptic = LocalHapticFeedback.current
 
-    // Rich Collapsed / Zen Mode (exact iOS parity: ^ Controls + Full Wide + Quick Download/Like/Mute + Scrubber)
+    // Rich Collapsed / Fullscreen overlay (exact iOS parity: ^ Controls + Full Wide + Quick Download/Like/Mute + Scrubber)
     Column(
         modifier = Modifier
             .align(Alignment.BottomCenter)
@@ -2094,7 +2147,7 @@ private object SharedExoClients {
                     rb.header(k, v)
                 }
                 val hasCookie = !req.header("Cookie").isNullOrBlank() || !mediaHeaders["Cookie"].isNullOrBlank()
-                if (!hasCookie && !uStr.contains("v.redd.it", ignoreCase = true)) {
+                if (!hasCookie && !uStr.contains("v.redd.it", ignoreCase = true) && !uStr.contains("boomio-cdn", ignoreCase = true)) {
                     try {
                         val cookies = CookieManager.getInstance().getCookie(uStr)
                         if (!cookies.isNullOrEmpty()) rb.header("Cookie", cookies)
@@ -2583,7 +2636,7 @@ fun PostMoreSheet(
                 }
             }
 
-            // Fullscreen / Zen Mode quick toggle
+            // Fullscreen / Hide UI quick toggle
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -2601,7 +2654,7 @@ fun PostMoreSheet(
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        if (zenMode) "Exit Fullscreen Zen Mode" else "Fullscreen / Zen Mode",
+                        if (zenMode) "Exit Fullscreen" else "Fullscreen / Hide UI",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp
@@ -2615,10 +2668,13 @@ fun PostMoreSheet(
             }
 
             // Author / Uploader Card + Follow Toggle (R8: Fix Uploader vs Artist — don't follow R34 uploader as Reddit user!)
-            val r34vModelSlug = if (gif.isRule34VideoPost) {
+            val r34vCreatorId = if (gif.isRule34VideoPost) {
                 MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
             } else null
-            (r34vModelSlug ?: gif.author)?.takeIf { it.isNotBlank() }?.let { u ->
+            val r34vCreatorName = if (gif.isRule34VideoPost) {
+                MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
+            } else null
+            (r34vCreatorName ?: r34vCreatorId ?: gif.author)?.takeIf { it.isNotBlank() }?.let { u ->
                 val isFollowed = when {
                     gif.isOnlyFansPost -> UserStore.shared.isFollowingOFCreator(gif.onlyFansCreatorId, u)
                     gif.isXPost -> UserStore.shared.isFollowingXUser(u)
@@ -2642,7 +2698,13 @@ fun PostMoreSheet(
                                     val uid = MediaMetaRegistry.creatorId(gif.id) ?: u
                                     if (uid.isNotBlank()) onSelectPixivUser(uid, u)
                                 }
-                                gif.isRule34VideoPost -> if (r34vModelSlug != null) onSelectRule34VideoCreator(r34vModelSlug)
+                                gif.isRule34VideoPost -> {
+                                    if (r34vCreatorId != null && r34vCreatorId.all { it.isDigit() }) {
+                                        onSelectUser("r34vmember:$r34vCreatorId|${r34vCreatorName ?: r34vCreatorId}")
+                                    } else if (r34vCreatorId != null) {
+                                        onSelectRule34VideoCreator(r34vCreatorId)
+                                    }
+                                }
                                 gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true) && !u.equals("rule34video.com", true)) "user:$u" else "")
                                 gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$u")
                                 !gif.isLongVideoPost -> onSelectUser(u)
@@ -2653,7 +2715,7 @@ fun PostMoreSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (gif.isRule34VideoPost && r34vModelSlug != null) "@$r34vModelSlug"
+                            if (gif.isRule34VideoPost && (r34vCreatorName != null || r34vCreatorId != null)) "Uploaded by ${r34vCreatorName ?: r34vCreatorId}"
                             else if (gif.isRule34VideoPost) "Source: Rule34Video"
                             else if (gif.isRule34Post) "Uploader: $u"
                             else "@$u",
@@ -2663,7 +2725,7 @@ fun PostMoreSheet(
                         )
                         Text(
                             when {
-                                gif.isRule34VideoPost && r34vModelSlug != null -> "Tap to view creator on Rule34Video"
+                                gif.isRule34VideoPost && (r34vCreatorName != null || r34vCreatorId != null) -> "Tap to view uploader on Rule34Video"
                                 gif.isRule34VideoPost -> "Rule34Video catalog"
                                 gif.isRule34Post -> "Tap to browse uploads (not artist tag)"
                                 else -> "Tap to open profile"

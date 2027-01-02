@@ -703,8 +703,13 @@ object MediaRoutingPrefs {
         if (url.startsWith("file://") || url.startsWith("/") || url.startsWith(LicenseManager.DEFAULT_SERVER_URL)) {
             return url
         }
+        val lower = url.lowercase()
+        // Rule34Video / boomio-cdn direct CDN streams must NOT be double-wrapped in /v1/media/proxy or /v1/media/faststart
+        if (lower.contains("boomio-cdn") || lower.contains("rule34video.com")) {
+            return url
+        }
         val useDataSaver = dataSaverStream || (autoDataSaverOnCellular && isOnCellular())
-        if (useDataSaver && url.lowercase().contains(".mp4")) {
+        if (useDataSaver && lower.contains(".mp4")) {
             return "${LicenseManager.DEFAULT_SERVER_URL}/v1/media/faststart?quality=720&url=${URLEncoder.encode(url, "UTF-8")}"
         }
         if (privacyMediaProxy) {

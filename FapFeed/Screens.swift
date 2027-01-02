@@ -11,6 +11,7 @@ struct GoonedBrowseOverlay: View {
     var onOpenPost: (Gif) -> Void = { _ in }
     var onConnectX: () -> Void
     var onSetupR34Key: () -> Void
+    var onOpenArtReader: () -> Void = {}
 
     enum SearchScope: String, CaseIterable {
         case all = "All"
@@ -220,8 +221,6 @@ struct GoonedBrowseOverlay: View {
                 HStack(spacing: 8) {
                     browsePill(icon: "sparkles", label: "For You") { onSelectFeed(.forYou) }
                     browsePill(icon: "person.2.fill", label: "Following") { onSelectFeed(.following) }
-                    browsePill(icon: "flame.fill", label: "𝕏 Feed") { onSelectFeed(.xForYou) }
-                    browsePill(icon: "star.fill", label: "OnlyFans") { onSelectFeed(.ofForYou) }
                     browsePill(icon: "34.circle.fill", label: "Rule34") { onSelectFeed(.rule34("")) }
                     browsePill(icon: "paintbrush.fill", label: "Pixiv") { onSelectFeed(.pixivSub(.forYou, "")) }
                     browsePill(icon: "play.rectangle.fill", label: "Erome") { onSelectFeed(.longVideos(.erome)) }
@@ -230,6 +229,97 @@ struct GoonedBrowseOverlay: View {
                 }
                 .padding(.horizontal, 16)
             }
+
+            // 1B. 3-Box Platform Row [ 𝕏 | Reddit | OnlyFans ] + Full-Width Art / Doujinshi Pill
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button { onSelectFeed(.xForYou) } label: {
+                        HStack(spacing: 6) {
+                            Text("𝕏")
+                                .font(.system(size: 16, weight: .black))
+                                .foregroundStyle(.white)
+                            Text("𝕏")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .hidden()
+                                .frame(width: 0)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+
+                    Button { onSelectFeed(.redditHome) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right.fill")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.14))
+                            Text("Reddit")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+
+                    Button { onSelectFeed(.ofForYou) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "star.fill")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 1.0))
+                            Text("OnlyFans")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
+                    }
+                    .buttonStyle(ScalePressButtonStyle())
+                }
+
+                // Full-width Art / Doujinshi Entry Pill stretching cleanly across all 3 columns
+                Button {
+                    onOpenArtReader()
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: "book.closed.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(Theme.accentBright)
+                        Text("Art / Doujinshi")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text("5 Sources")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.65))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11.5, weight: .bold))
+                            .foregroundStyle(Theme.accentBright.opacity(0.85))
+                    }
+                    .padding(.horizontal, 15)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Theme.accent.opacity(0.16))
+                    )
+                    .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Theme.accentBright.opacity(0.38), lineWidth: 0.9)
+                    )
+                }
+                .buttonStyle(ScalePressButtonStyle())
+
+                Divider()
+                    .overlay(Color.white.opacity(0.12))
+                    .padding(.top, 2)
+            }
+            .padding(.horizontal, 16)
 
             // 2. Pick Up Where You Left Off (Compact)
             let recent = store.data.recentFeeds.first

@@ -782,10 +782,8 @@ object Rule34VideoAPI {
         MediaMetaRegistry.register(id, tags = tags, creatorName = "Rule34Video")
     }
 
-    private fun fetchCatalog(query: String, sort: String, page: Int): List<Gif> {
-        val endpoint = "${LicenseManager.DEFAULT_SERVER_URL}/v1/r34video/feed"
-        val url = "$endpoint?q=${URLEncoder.encode(query, "UTF-8")}&sort=$sort&page=$page"
-        val items = fetchJSON(url)?.optJSONArray("items") ?: return emptyList()
+    private fun parseCatalogItems(items: JSONArray?): List<Gif> {
+        if (items == null) return emptyList()
         return (0 until items.length()).mapNotNull { index ->
             val item = items.optJSONObject(index) ?: return@mapNotNull null
             val id = item.optString("id")
@@ -794,11 +792,48 @@ object Rule34VideoAPI {
             if (id.isBlank() || source.isBlank() || thumb.isBlank()) return@mapNotNull null
             val title = item.optString("title")
             registerVideoTags(id, title)
-            Gif(id = id, title = title, author = "Rule34Video", subreddit = "rule34video.com",
-                duration = parseColonDuration(item.optString("durationText")), mediaType = "video",
-                posterUrl = normalizeR34VUrl(thumb), thumbnailUrl = normalizeR34VUrl(thumb),
-                sourceUrl = source, permalink = source)
+            val uploaderId = item.optString("uploaderId", "").takeIf { it.isNotBlank() && it != "null" }
+            val uploaderName = item.optString("uploaderName", "").takeIf { it.isNotBlank() && it != "null" }
+            if (uploaderId != null || uploaderName != null) {
+                MediaMetaRegistry.register(id, creatorId = uploaderId, creatorName = uploaderName)
+            }
+            Gif(
+                id = id,
+                title = title,
+                author = uploaderName ?: "Rule34Video",
+                subreddit = "rule34video.com",
+                duration = parseColonDuration(item.optString("durationText")),
+                mediaType = "video",
+                posterUrl = normalizeR34VUrl(thumb),
+                thumbnailUrl = normalizeR34VUrl(thumb),
+                sourceUrl = source,
+                permalink = source
+            )
         }
+    }
+
+    private fun fetchCatalog(query: String, sort: String, page: Int): List<Gif> {
+        val endpoint = "${LicenseManager.DEFAULT_SERVER_URL}/v1/r34video/feed"
+        val url = "$endpoint?q=${URLEncoder.encode(query, "UTF-8")}&sort=$sort&page=$page"
+        return parseCatalogItems(fetchJSON(url)?.optJSONArray("items"))
+    }
+
+    suspend fun fetchMemberFeed(memberId: String, page: Int = 1): GoonedFeedResponse = withContext(Dispatchers.IO) {
+        val cleanId = memberId.trim()
+        if (cleanId.isEmpty()) return@withContext GoonedFeedResponse()
+        val p = maxOf(1, page)
+        val endpoint = "${LicenseManager.DEFAULT_SERVER_URL}/v1/r34video/member"
+        val url = "$endpoint?id=${URLEncoder.encode(cleanId, "UTF-8")}&page=$p"
+        val parsed = parseCatalogItems(fetchJSON(url)?.optJSONArray("items"))
+        if (parsed.isNotEmpty()) {
+            val toPre = parsed.take(2)
+            bgScope.launch {
+                for (item in toPre) {
+                    try { resolvePlayableURLs(item) } catch (_: Throwable) {}
+                }
+            }
+        }
+        GoonedFeedResponse(posts = parsed, after = if (parsed.isEmpty()) null else "${p + 1}")
     }
 
     private fun fetchJSON(url: String): JSONObject? = runCatching {
@@ -921,11 +956,22 @@ object Rule34VideoAPI {
         val vpsJson = fetchJSON("$endpoint?url=$encoded&force=${if (forceRefresh) 1 else 0}")
         val streams = vpsJson?.optJSONArray("streams")
         if (streams != null) {
-            val urls = (0 until streams.length()).map { streams.optString(it) }.filter { it.startsWith("https://") }
+            val urls = (0 until streams.length())
+                .map { Gif.unwrapProxyUrl(streams.optString(it).trim()) }
+                .filter { it.startsWith("https://") || it.startsWith("http://") }
+                .distinct()
+            val uploaderId = vpsJson.optString("uploaderId", "").takeIf { it.isNotBlank() && it != "null" }
+            val uploaderName = vpsJson.optString("uploaderName", "").takeIf { it.isNotBlank() && it != "null" }
             val vpsModel = vpsJson.optString("model", "").takeIf { it.isNotBlank() && it != "null" }
                 ?: vpsJson.optString("artist", "").takeIf { it.isNotBlank() && it != "null" }
-            if (vpsModel != null) {
-                MediaMetaRegistry.register(post.id, creatorId = vpsModel, creatorName = vpsModel)
+            if (uploaderId != null || uploaderName != null) {
+                MediaMetaRegistry.register(
+                    postId = post.id,
+                    creatorId = uploaderId ?: vpsModel,
+                    creatorName = uploaderName ?: vpsModel
+                )
+            } else if (vpsModel != null) {
+                MediaMetaRegistry.register(postId = post.id, creatorId = vpsModel, creatorName = vpsModel)
             } else if (MediaMetaRegistry.creatorId(post.id).isNullOrBlank()) {
                 bgScope.launch {
                     fetchHtml(pageUrl)?.let { registerModelFromHtml(post.id, it) }

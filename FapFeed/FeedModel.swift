@@ -76,6 +76,7 @@ enum FeedSource: Hashable {
     case redditUpvoted
     case rule34(String) // "" for general Rule34.xxx feed, or tag name
     case rule34Sub(Rule34SubChannel, String) // R3: Rule34 sub-channel (All / R34Video / Videos / Animated / Images / Saved) + optional tag query
+    case rule34VideoMember(String, String) // memberId, uploaderName
     case pixivSub(PixivSubChannel, String)
     case pixivSearch(String)
     case pixivUser(String, String) // userId, name
@@ -124,6 +125,9 @@ enum FeedSource: Hashable {
             let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed.replacingOccurrences(of: "_", with: " ") }
             return sub == .all ? "Rule34" : sub.title
+        case .rule34VideoMember(_, let name):
+            let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+            return "@\(clean.isEmpty ? "Uploader" : clean)"
         case .pixivSub(let sub, let query):
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return "Pixiv \(sub.title): \(trimmed)" }
@@ -167,7 +171,7 @@ enum FeedSource: Hashable {
 
     var isRule34Feed: Bool {
         switch self {
-        case .rule34, .rule34Sub:
+        case .rule34, .rule34Sub, .rule34VideoMember:
             return true
         default:
             return false
@@ -235,6 +239,7 @@ enum FeedSource: Hashable {
         case .redditUpvoted: return ("redditupvoted", "redditupvoted")
         case .rule34(let tag): return ("rule34", tag.isEmpty ? "all" : tag)
         case .rule34Sub(let sub, let tag): return ("rule34_\(sub.rawValue)", tag.isEmpty ? sub.rawValue : tag)
+        case .rule34VideoMember(let memberId, let name): return ("r34vmember", "\(memberId)|\(name)")
         case .pixivSub(let sub, let query): return ("pixiv_\(sub.rawValue)", query.isEmpty ? sub.rawValue : query)
         case .pixivSearch(let q): return ("pixivsearch", q)
         case .pixivUser(let uid, let name): return ("pixivuser", "\(uid)|\(name)")
@@ -357,7 +362,7 @@ final class FeedModel: ObservableObject {
             let key = "\(source.swipeKey.kind):\(source.swipeKey.name.lowercased()):\(FeedSort.hot.rawValue)"
             let keepSeen: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser, .rule34VideoMember:
                     return true
                 default:
                     return false
@@ -432,7 +437,7 @@ final class FeedModel: ObservableObject {
     /// and ALWAYS show all posts (even ones you already watched while scrolling feeds).
     private var isProfileOrSavedSource: Bool {
         switch source {
-        case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
+        case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser, .rule34VideoMember:
             return true
         default:
             return false
@@ -738,7 +743,7 @@ final class FeedModel: ObservableObject {
             // Searches (xSearch, ofSearch, longSearch, multiSearch, rule34, subreddit) MUST skip watched videos!
             let isProfileOrSaved: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser, .rule34VideoMember:
                     return true
                 default:
                     return false
@@ -1096,6 +1101,8 @@ final class FeedModel: ObservableObject {
                 after: cursor,
                 credentials: store.data.r34Credentials
             )
+        case .rule34VideoMember(let memberId, _):
+            return await Rule34VideoAPI.shared.fetchRule34VideoMember(memberId: memberId, after: cursor)
         case .pixivSub(let sub, let query):
             return await PixivAPI.fetchSubChannel(sub, query: query, after: cursor)
         case .pixivSearch(let query):

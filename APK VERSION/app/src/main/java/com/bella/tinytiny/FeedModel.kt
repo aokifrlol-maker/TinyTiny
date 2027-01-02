@@ -126,6 +126,7 @@ sealed class FeedSource {
         val soundOnly: Boolean = false,
         val minScore: Int = 0
     ) : FeedSource()
+    data class Rule34VideoMember(val memberId: String, val displayName: String) : FeedSource()
     data object OFForYou : FeedSource()
     data object OFTrending : FeedSource()
     data object OFLatest : FeedSource()
@@ -199,6 +200,7 @@ sealed class FeedSource {
                     }
                 }
             }
+            is Rule34VideoMember -> displayName.ifBlank { "Member #$memberId" }
             is OFForYou -> "OF For You"
             is OFTrending -> "OF Trending"
             is OFLatest -> "OF Latest"
@@ -239,6 +241,7 @@ sealed class FeedSource {
             is RedditSaved -> "redditsaved" to "redditsaved"
             is RedditUpvoted -> "redditupvoted" to "redditupvoted"
             is Rule34 -> "rule34" to "${subTab.rawValue}:${tag.ifEmpty { "all" }}"
+            is Rule34VideoMember -> "r34vmember" to memberId
             is OFForYou -> "offoryou" to "offoryou"
             is OFTrending -> "oftrending" to "oftrending"
             is OFLatest -> "oflatest" to "oflatest"
@@ -375,7 +378,7 @@ class FeedModel(
         is FeedSource.RedditSaved, is FeedSource.RedditUpvoted,
         is FeedSource.OFCreator, is FeedSource.OFSearch,
         is FeedSource.PixivSearch, is FeedSource.PixivUser, is FeedSource.FanboxCreator,
-        is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch, is FeedSource.EromeUser -> true
+        is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch, is FeedSource.EromeUser, is FeedSource.Rule34VideoMember -> true
         is FeedSource.PixivSub -> src.subTab == PixivSubTab.BOOKMARKS
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
@@ -884,6 +887,7 @@ class FeedModel(
             soundOnly = src.soundOnly,
             minScore = src.minScore
         )
+        is FeedSource.Rule34VideoMember -> Rule34VideoAPI.fetchMemberFeed(src.memberId, cursor?.toIntOrNull()?.coerceAtLeast(1) ?: 1)
         is FeedSource.OFForYou -> {
             val algo = UserStore.shared.data.value.algorithm
             val seeds = SmartTasteEngine.shared.topOnlyFansSeedHandles(8)

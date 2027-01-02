@@ -358,6 +358,7 @@ private class MainShellState {
     var showPixivLogin by mutableStateOf(false)
     var showR34Key by mutableStateOf(false)
     var showSourceSheet by mutableStateOf(false)
+    var showArtReader by mutableStateOf(false)
     var zenMode by mutableStateOf(false)
     var pendingFeedAfterLogin by mutableStateOf<FeedSource?>(null)
 
@@ -371,7 +372,7 @@ private class MainShellState {
     val isLongGroup: Boolean get() = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
 
     val hasAnyOverlayOrBack: Boolean
-        get() = zenMode || showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
+        get() = showArtReader || zenMode || showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
             showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     fun pushBack(returnTab: GoonedDockTab = activeTab, gridSrc: FeedSource? = null) {
@@ -416,6 +417,7 @@ private class MainShellState {
 
     fun handleBack() {
         when {
+            showArtReader -> showArtReader = false
             zenMode -> zenMode = false
             showXLogin -> showXLogin = false
             showRedditLogin -> showRedditLogin = false
@@ -430,7 +432,7 @@ private class MainShellState {
     }
 
     fun isCreatorProfile(src: FeedSource): Boolean = when (src) {
-        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit, is FeedSource.PixivUser, is FeedSource.FanboxCreator, is FeedSource.EromeUser -> true
+        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit, is FeedSource.PixivUser, is FeedSource.FanboxCreator, is FeedSource.EromeUser, is FeedSource.Rule34VideoMember -> true
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
     }
@@ -672,6 +674,7 @@ fun GoonedMainShell() {
                     shell.pendingFeedAfterLogin = shell.activeModel.source.value
                     shell.showPixivLogin = true
                 },
+                onOpenArtReader = { shell.showArtReader = true },
                 onDismiss = { shell.showSourceSheet = false }
             )
         }
@@ -791,7 +794,7 @@ private fun MainShellFeedHost(
             val activeModel = shell.activeModel
             FeedView(
                 model = activeModel,
-                isVisible = isAppForeground && shell.activeTab == GoonedDockTab.HOME && !shell.showSettingsModal && !shell.showXLogin && !shell.showRedditLogin && !shell.showPixivLogin && !shell.showR34Key && !shell.showR34GridMode && shell.creatorGridSource == null,
+                isVisible = isAppForeground && shell.activeTab == GoonedDockTab.HOME && !shell.showArtReader && !shell.showSettingsModal && !shell.showXLogin && !shell.showRedditLogin && !shell.showPixivLogin && !shell.showR34Key && !shell.showR34GridMode && shell.creatorGridSource == null,
                 zenMode = shell.zenMode,
                 onToggleZenMode = { shell.zenMode = !shell.zenMode },
                 targetPostId = shell.slotPostIDs[shell.activeChannel],
@@ -799,8 +802,16 @@ private fun MainShellFeedHost(
                 onOpenCategories = { shell.activeTab = GoonedDockTab.BROWSE },
                 onSelectSubreddit = { shell.selectFeed(FeedSource.Subreddit(it), scope) },
                 onSelectUser = { u ->
-                    if (u.startsWith("erome:")) shell.selectFeed(FeedSource.EromeUser(u.removePrefix("erome:")), scope)
-                    else shell.selectFeed(FeedSource.User(u), scope)
+                    when {
+                        u.startsWith("erome:") -> shell.selectFeed(FeedSource.EromeUser(u.removePrefix("erome:")), scope)
+                        u.startsWith("r34vmember:") -> {
+                            val payload = u.removePrefix("r34vmember:")
+                            val mid = payload.substringBefore("|")
+                            val mname = payload.substringAfter("|", mid)
+                            shell.selectFeed(FeedSource.Rule34VideoMember(mid, mname), scope)
+                        }
+                        else -> shell.selectFeed(FeedSource.User(u), scope)
+                    }
                 },
                 onSelectXUser = { shell.selectXOrLogin(FeedSource.XUser(it), scope) },
                 onSelectRule34Tag = { shell.selectFeed(FeedSource.Rule34(it), scope) },
@@ -894,7 +905,7 @@ private fun MainShellModalsAndOverlays(
     userData: UserData,
     scope: CoroutineScope
 ) {
-    if (shell.showR34GridMode && shell.isRule34Group) {
+    if (shell.showR34GridMode) {
         val activeModel = shell.activeModel
         val subGridState = shell.r34GridStates.getOrPut(shell.activeChannel) {
             androidx.compose.foundation.lazy.grid.LazyGridState()
@@ -903,6 +914,8 @@ private fun MainShellModalsAndOverlays(
             key(shell.activeChannel) {
                 CreatorProfileGridView(
                     source = activeModel.source.value,
+                    externalModel = activeModel,
+                    initialPostId = shell.slotPostIDs[shell.activeChannel],
                     gridState = subGridState,
                     onClose = { shell.showR34GridMode = false },
                     onSelectPost = { post, loaded, cursor, more ->
@@ -920,6 +933,10 @@ private fun MainShellModalsAndOverlays(
                 )
             }
         }
+    }
+
+    if (shell.showArtReader) {
+        ArtReaderApp(onExit = { shell.showArtReader = false })
     }
 
     shell.creatorGridSource?.let { gridSrc ->
@@ -1287,15 +1304,13 @@ private fun TopFeedHeader(
 
                 Spacer(Modifier.weight(1f))
 
-                if (isRule34Group) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clickable { onOpenR34Grid() }
-                    ) {
-                        Icon(Icons.Default.GridView, contentDescription = "Grid & Tags", tint = Theme.textPrimary, modifier = Modifier.size(21.dp))
-                    }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clickable { onOpenR34Grid() }
+                ) {
+                    Icon(Icons.Default.GridView, contentDescription = "Multi-View Grid", tint = Theme.textPrimary, modifier = Modifier.size(21.dp))
                 }
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1303,7 +1318,7 @@ private fun TopFeedHeader(
                         .size(40.dp)
                         .clickable { onToggleZenMode() }
                 ) {
-                    Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen Zen Mode", tint = Theme.textPrimary, modifier = Modifier.size(22.dp))
+                    Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen", tint = Theme.textPrimary, modifier = Modifier.size(22.dp))
                 }
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1376,6 +1391,7 @@ private fun SourceFilterBottomSheet(
     onRefreshActive: () -> Unit,
     onRefreshForYouVibe: () -> Unit,
     onConnectPixiv: () -> Unit,
+    onOpenArtReader: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val subChannels: List<Triple<String, Boolean, () -> Unit>> = when {
@@ -1532,6 +1548,36 @@ private fun SourceFilterBottomSheet(
                         }
                     }
                 }
+            }
+
+            // Full-width Art / Doujinshi Reader Entry Pill stretching across all 3 columns
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(AppRadii.control))
+                    .background(Theme.interactiveAccent.copy(alpha = 0.14f))
+                    .border(0.75.dp, Theme.interactiveAccent.copy(alpha = 0.42f), RoundedCornerShape(AppRadii.control))
+                    .clickable {
+                        onDismiss()
+                        onOpenArtReader()
+                    }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.MenuBook,
+                    contentDescription = null,
+                    tint = Theme.accentBright,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Art / Doujinshi",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
 
             if (subChannels.isNotEmpty()) {

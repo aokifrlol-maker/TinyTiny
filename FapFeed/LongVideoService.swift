@@ -873,12 +873,72 @@ actor LongVideoAPI {
         return nil
     }
 
+    private func parseEromeVPSPosts(_ data: Data, fallbackAuthor: String? = nil) -> (posts: [Gif], nextPage: String?) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = json["posts"] as? [[String: Any]] else {
+            return ([], nil)
+        }
+        let nextPage = json["nextPage"] as? String
+        var posts: [Gif] = []
+        var seen = Set<String>()
+        for obj in arr {
+            guard let id = obj["id"] as? String, !id.isEmpty,
+                  let sourceUrl = obj["sourceUrl"] as? String, !sourceUrl.isEmpty,
+                  seen.insert(id).inserted else { continue }
+            let title = (obj["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawAuthor = (obj["author"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let author = (rawAuthor?.isEmpty == false) ? rawAuthor : (fallbackAuthor ?? "Erome")
+            let thumb = (obj["posterUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            posts.append(Gif(
+                id: id,
+                title: (title?.isEmpty == false) ? title! : "Erome Album",
+                author: author,
+                subreddit: "Erome",
+                upvotes: nil, duration: nil, width: 720, height: 1280, mediaType: "video",
+                mediaUrl: nil, muxedUrl: nil, muxedUrlHd: nil, hlsUrl: nil,
+                posterUrl: (thumb?.isEmpty == false) ? thumb : nil,
+                thumbnailUrl: (thumb?.isEmpty == false) ? thumb : nil,
+                sourceUrl: sourceUrl,
+                permalink: sourceUrl,
+                createdUtc: nil
+            ))
+        }
+        return (posts, nextPage)
+    }
+
     func fetchEromeUser(username: String, after: String?) async -> GoonedFeedResponse {
         let cleanUser = username
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "@", with: "")
         guard !cleanUser.isEmpty else { return GoonedFeedResponse(posts: [], after: nil) }
         let page = max(1, Int(after ?? "1") ?? 1)
+
+        // 1. Fast VPS endpoint first (/v1/erome/user)
+        if var comps = URLComponents(string: "\(LicenseManager.defaultServerURL)/v1/erome/user") {
+            comps.queryItems = [
+                URLQueryItem(name: "username", value: cleanUser),
+                URLQueryItem(name: "page", value: "\(page)")
+            ]
+            if let vpsURL = comps.url {
+                var vReq = URLRequest(url: vpsURL)
+                vReq.timeoutInterval = 8
+                if let (vData, vResp) = try? await desktopSession.data(for: vReq),
+                   (vResp as? HTTPURLResponse)?.statusCode == 200 {
+                    let parsed = parseEromeVPSPosts(vData, fallbackAuthor: cleanUser)
+                    if !parsed.posts.isEmpty {
+                        let head = Array(parsed.posts.prefix(3))
+                        Task.detached(priority: .utility) {
+                            for post in head {
+                                _ = await LongVideoAPI.shared.resolvePlayableURLs(for: post)
+                            }
+                        }
+                        return GoonedFeedResponse(posts: parsed.posts, after: parsed.nextPage ?? "\(page + 1)")
+                    }
+                }
+            }
+        }
+
+        // 2. Direct fallback
         let pathEnc = cleanUser.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanUser
         let queryEnc = cleanUser.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanUser
 
@@ -920,8 +980,33 @@ actor LongVideoAPI {
     }
 
     private func fetchErome(query: String, sort: String, page: Int) async -> [Gif] {
-        let targetURLString: String
         let cleanQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 1. Fast VPS endpoint first (/v1/erome/feed)
+        if var comps = URLComponents(string: "\(LicenseManager.defaultServerURL)/v1/erome/feed") {
+            var qItems: [URLQueryItem] = [
+                URLQueryItem(name: "sort", value: sort),
+                URLQueryItem(name: "page", value: "\(page)")
+            ]
+            if !cleanQ.isEmpty {
+                qItems.append(URLQueryItem(name: "q", value: cleanQ))
+            }
+            comps.queryItems = qItems
+            if let vpsURL = comps.url {
+                var vReq = URLRequest(url: vpsURL)
+                vReq.timeoutInterval = 8
+                if let (vData, vResp) = try? await desktopSession.data(for: vReq),
+                   (vResp as? HTTPURLResponse)?.statusCode == 200 {
+                    let parsed = parseEromeVPSPosts(vData)
+                    if !parsed.posts.isEmpty {
+                        return parsed.posts
+                    }
+                }
+            }
+        }
+
+        // 2. Direct fallback
+        let targetURLString: String
         if cleanQ.isEmpty {
             let path = (sort == "new") ? "explore/new" : "explore"
             targetURLString = "https://www.erome.com/\(path)?page=\(page)"

@@ -4513,6 +4513,32 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
     }
 
+    if (request.method === "GET" && path === "/v1/r34video/member") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const upstream = await vpsFetch(env, `/vps/scrape/rule34video/member${url.search}`, { timeoutMs: 20000 });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && (path === "/v1/erome/feed" || path === "/v1/erome/user")) {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const vpsPath = path.replace("/v1/", "/vps/");
+      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`, { timeoutMs: 18000 });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "GET" && path.startsWith("/v1/art/")) {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return json({ ok: false, error: "vps_not_configured" }, 503);
+      const vpsPath = path.replace("/v1/", "/vps/");
+      const upstream = await vpsFetch(env, `${vpsPath}${url.search}`, { timeoutMs: 25000 });
+      const outHeaders = new Headers(upstream.headers);
+      outHeaders.set("Access-Control-Allow-Origin", "*");
+      return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
     // Public Friend Hub (passcode-protected video search + Watchit link creator)
     if (request.method === "GET" && (path === "/hub" || path === "/hub/")) {
       return new Response(renderFriendHubHTML(), {
