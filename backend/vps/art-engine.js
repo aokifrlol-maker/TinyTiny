@@ -354,23 +354,48 @@ function parseEHentaiCards(html) {
   return out;
 }
 
-async function browseEHentai(page = 1, sort = "latest", lang = "all", query = "", warpFetch = null) {
+async function browseEHentai(page = 1, sort = "latest", lang = "all", query = "", warpFetch = null, redis = null) {
   let q = String(query || "").trim();
   if (lang === "en" && !/language:english/i.test(q)) q = q ? `${q} language:english` : "language:english";
   else if (lang === "ja" && !/language:japanese/i.test(q)) q = q ? `${q} language:japanese` : "language:japanese";
   else if (lang === "zh" && !/language:chinese/i.test(q)) q = q ? `${q} language:chinese` : "language:chinese";
+
+  const cursorKeyPrefix = `art:eh:next:v1:${sort}:${lang}:${q.toLowerCase().slice(0, 40)}`;
   let url = "";
-  if (sort === "popular" && !q) {
+  if (sort === "popular" && !q && page <= 1) {
     url = "https://e-hentai.org/popular";
   } else {
     const qs = new URLSearchParams();
     if (q) qs.set("f_search", q);
-    if (page > 1) qs.set("next", String(Math.max(1, page - 1)));
-    url = `https://e-hentai.org/?${qs.toString()}`;
+    if (page > 1) {
+      let nextGid = redis ? await redis.get(`${cursorKeyPrefix}:${page}`).catch(() => null) : null;
+      if (!nextGid) {
+        // Walk from previous page if cursor wasn't cached yet
+        const prevItems = await browseEHentai(page - 1, sort, lang, query, warpFetch, redis);
+        nextGid = redis ? await redis.get(`${cursorKeyPrefix}:${page}`).catch(() => null) : null;
+        if (!nextGid && prevItems.length > 0) {
+          nextGid = String(prevItems[prevItems.length - 1].id || "").split("_")[0] || null;
+        }
+      }
+      if (nextGid && /^\d+$/.test(nextGid)) {
+        qs.set("next", nextGid);
+      } else {
+        return [];
+      }
+    }
+    const qsStr = qs.toString();
+    url = qsStr ? `https://e-hentai.org/?${qsStr}` : "https://e-hentai.org/";
   }
   const html = await fastFetchText(url, { Referer: "https://e-hentai.org/", Cookie: "nw=1" }, warpFetch);
   if (!html) return [];
-  return parseEHentaiCards(html);
+  const items = parseEHentaiCards(html);
+  // Save exact next-page cursor from E-Hentai's dnext link (or last item's numeric GID) for infinite scroll
+  const nextM = html.match(/id="dnext"[^>]*href="[^"]*[?&]next=(\d+)/i) || html.match(/href="https:\/\/e-hentai\.org\/\?[^"]*next=(\d+)/i);
+  const nextCursor = nextM ? nextM[1] : (items.length > 0 ? String(items[items.length - 1].id || "").split("_")[0] : "");
+  if (redis && nextCursor && /^\d+$/.test(nextCursor)) {
+    await redis.set(`${cursorKeyPrefix}:${page + 1}`, nextCursor, "EX", 1800).catch(() => {});
+  }
+  return items;
 }
 
 async function detailEHentai(gidToken, warpFetch = null) {
@@ -552,11 +577,14 @@ function parseHentaiFoxCards(html) {
 
 async function browseHentaiFox(page = 1, sort = "latest", lang = "all", query = "", warpFetch = null) {
   const q = String(query || "").trim();
-  const url = q
-    ? `https://hentaifox.com/search/?q=${encodeURIComponent(q)}&page=${page}`
-    : sort === "popular"
-      ? `https://hentaifox.com/pag/${page}/?sort=popular`
-      : page <= 1 ? "https://hentaifox.com/" : `https://hentaifox.com/pag/${page}/`;
+  let url = "";
+  if (q) {
+    url = `https://hentaifox.com/search/?q=${encodeURIComponent(q)}&page=${page}`;
+  } else if (sort === "popular") {
+    url = page <= 1 ? "https://hentaifox.com/?sort=popular" : `https://hentaifox.com/page/${page}/?sort=popular`;
+  } else {
+    url = page <= 1 ? "https://hentaifox.com/" : `https://hentaifox.com/page/${page}/`;
+  }
   const html = await fastFetchText(url, { Referer: "https://hentaifox.com/" }, warpFetch);
   if (!html) return [];
   return parseHentaiFoxCards(html);
@@ -655,7 +683,7 @@ async function browseAsmHentai(page = 1, sort = "latest", lang = "all", query = 
   const q = String(query || "").trim();
   const url = q
     ? `https://asmhentai.com/search/?q=${encodeURIComponent(q)}&page=${page}`
-    : page <= 1 ? "https://asmhentai.com/" : `https://asmhentai.com/pag/${page}/`;
+    : page <= 1 ? "https://asmhentai.com/" : `https://asmhentai.com/?page=${page}`;
   const html = await fastFetchText(url, { Referer: "https://asmhentai.com/" }, warpFetch);
   if (!html) return [];
   return parseAsmHentaiCards(html);
@@ -1258,14 +1286,14 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
   const lang = String(queryObj?.lang || "all").toLowerCase().trim();
   const q = String(queryObj?.q || "").trim();
 
-  const cacheKey = `art:b:v3:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
+  const cacheKey = `art:b:v4:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 
   let items = [];
   try {
     if (source === "nhentai") items = await browseNhentai(page, sort, lang, q, warpFetch);
-    else if (source === "ehentai") items = await browseEHentai(page, sort, lang, q, warpFetch);
+    else if (source === "ehentai") items = await browseEHentai(page, sort, lang, q, warpFetch, redis);
     else if (source === "hitomi") items = await browseHitomi(page, sort, lang, q);
     else if (source === "hentaifox") items = await browseHentaiFox(page, sort, lang, q, warpFetch);
     else if (source === "asmhentai") items = await browseAsmHentai(page, sort, lang, q, warpFetch);

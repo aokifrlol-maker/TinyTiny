@@ -234,7 +234,6 @@ object Rule34API {
 
         // Dedicated R34Video sub-channel: pure rule34video.com HD MP4 catalog + pre-resolve first 3 clips
         if (subTab == Rule34SubTab.R34_VIDEO) {
-            if (soundOnly || minScore > 0) return@coroutineScope GoonedFeedResponse()
             val vQuery = userTags
                 .filterNot { it.startsWith("-") || it.startsWith("score:") || it.startsWith("sort:") || it.startsWith("user:") }
                 .joinToString(" ")
@@ -837,7 +836,11 @@ object Rule34VideoAPI {
     }
 
     private fun fetchJSON(url: String): JSONObject? = runCatching {
-        val req = Request.Builder().url(url).build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", Config.userAgent)
+            .header("Accept", "application/json")
+            .build()
         client.newCall(req).execute().use { response ->
             if (response.isSuccessful) JSONObject(response.body?.string().orEmpty()) else null
         }
