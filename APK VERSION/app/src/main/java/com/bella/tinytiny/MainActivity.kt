@@ -561,6 +561,11 @@ fun GoonedMainShell() {
     val receivedTitle by ShareService.pendingReceivedTitle.collectAsState()
     val isAppForeground by RootDeepLinkState.isAppForeground.collectAsState()
 
+    LaunchedEffect(shell.activeChannel) {
+        // Strip videos already seen on other tabs (e.g. For You -> X) immediately upon switching channels (skips Pixiv/FANBOX)
+        shell.feeds.modelFor(shell.activeChannel).purgeSeenUpcoming(keepThroughIndex = -1)
+    }
+
     LaunchedEffect(shell.activeTab) {
         activity?.requestedOrientation = if (shell.activeTab == GoonedDockTab.HOME) {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED

@@ -1506,7 +1506,8 @@ private fun BoxScope.ReelActiveOverlay(
                         !it.equals("rule34video", true) &&
                         !it.equals("rule34video.com", true) &&
                         !it.equals("fanbox", true) &&
-                        !it.equals("onlyfans", true)
+                        !it.equals("onlyfans", true) &&
+                        !it.equals("erome", true)
                 }
                 val creatorDisplay = rawAuthor
                     ?: MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() }

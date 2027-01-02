@@ -560,10 +560,19 @@ class XWebLane(private val laneName: String) {
 
     private fun matchesRoute(route: String, pageUrl: String): Boolean {
         if (!route.startsWith("x_search_") && !route.startsWith("x_user_")) return true
+        if (route.startsWith("x_user_")) {
+            val handle = route.removePrefix("x_user_").lowercase()
+            val actualPath = (android.net.Uri.parse(pageUrl).path ?: "").lowercase()
+            val actualQ = (android.net.Uri.parse(pageUrl).getQueryParameter("q") ?: "").lowercase()
+            return actualPath == "/$handle" ||
+                actualPath.startsWith("/$handle/") ||
+                actualQ.contains("from:$handle")
+        }
         val expected = android.net.Uri.parse(activeTargetUrl)
         val actual = android.net.Uri.parse(pageUrl)
-        return actual.path == expected.path && actual.getQueryParameter("q") == expected.getQueryParameter("q") &&
-            actual.getQueryParameter("f") == expected.getQueryParameter("f")
+        return actual.path.equals(expected.path, ignoreCase = true) &&
+            (actual.getQueryParameter("q") ?: "").equals(expected.getQueryParameter("q") ?: "", ignoreCase = true) &&
+            (actual.getQueryParameter("f") ?: "").equals(expected.getQueryParameter("f") ?: "", ignoreCase = true)
     }
 
     inner class Bridge {
@@ -812,15 +821,17 @@ class XWebLane(private val laneName: String) {
     }
 
     suspend fun fetchRoute(routeKey: String, targetUrl: String, after: String? = null, directOpName: String? = null): GoonedFeedResponse {
-        if (isRouteRateLimited(routeKey)) return GoonedFeedResponse()
-
         if (after == null) {
+            // Explicit fresh load / Retry clears any stale route rate-limit & buffers
+            routeRateLimits.remove(routeKey)
             seenIdsByRoute.remove(routeKey)
             routeCursors.remove(routeKey)
             routeBuffers.remove(routeKey)
             dryPayloadCount.remove(routeKey)
             directDisabledOps.remove(opStorageKey("UserMedia", routeKey))
             if (directOpName != null) directDisabledOps.remove(opStorageKey(directOpName, routeKey))
+        } else if (isRouteRateLimited(routeKey)) {
+            return GoonedFeedResponse()
         }
 
         // 1. Try direct GraphQL cursor replay first when paginating!
@@ -888,6 +899,25 @@ class XWebLane(private val laneName: String) {
                 withContext(Dispatchers.Main) { wv.evaluateJavascript(scrollAdvanceJS, null) }
                 awaitBuffer(routeKey, timeoutMs = 3500L)
                 items = drainBuffer(routeKey, maxCount = 30)
+            }
+
+            // Fallback for X user profiles: if /media returned nothing, try main profile timeline, then from:handle search!
+            if (items.isEmpty() && routeKey.startsWith("x_user_") && after == null) {
+                val handle = routeKey.removePrefix("x_user_")
+                val fallbackUrls = listOf(
+                    "https://x.com/$handle",
+                    "https://x.com/search?q=${URLEncoder.encode("from:$handle filter:media", "UTF-8")}&src=typed_query&f=live"
+                )
+                for (fbUrl in fallbackUrls) {
+                    activeTargetUrl = fbUrl
+                    withContext(Dispatchers.Main) {
+                        wv.evaluateJavascript(hookJs, null)
+                        wv.loadUrl(fbUrl)
+                    }
+                    awaitBuffer(routeKey, timeoutMs = 5000L)
+                    items = drainBuffer(routeKey, maxCount = 30)
+                    if (items.isNotEmpty()) break
+                }
             }
 
             // Dry-payload adult supplement fallback for Home For You

@@ -516,9 +516,46 @@ class FeedModel(
         if (next.size != cur.size) items.value = next
     }
 
+    /**
+     * Strips any already-seen or duplicate-media videos from the upcoming queue (indices > keepThroughIndex).
+     * Prevents cross-feed repeats (e.g. For You -> X) and in-feed repeats 4 videos later, while leaving Pixiv/FANBOX untouched.
+     */
+    fun purgeSeenUpcoming(keepThroughIndex: Int = lastAppearedIndex) {
+        val src = source.value
+        if (isProfileOrSearch(src) || src.isPixivFeed || src.isList) return
+        val cur = items.value
+        if (cur.isEmpty()) return
+        val split = (keepThroughIndex + 1).coerceIn(0, cur.size)
+        val head = if (split > 0) cur.subList(0, split) else emptyList()
+        val seenIdsInHead = head.mapTo(HashSet(head.size)) { it.id }
+        val seenKeysInHead = head.mapTo(HashSet(head.size)) { it.canonicalDedupeKey }
+        val keptTail = mutableListOf<Gif>()
+        for (i in split until cur.size) {
+            val g = cur[i]
+            val dk = g.canonicalDedupeKey
+            if (g.id in seenIdsInHead || dk in seenKeysInHead) continue
+            if (UserStore.shared.isSeen(g)) continue
+            seenIdsInHead.add(g.id)
+            seenKeysInHead.add(dk)
+            keptTail.add(g)
+        }
+        val next = head + keptTail
+        if (next.size != cur.size) {
+            items.value = next
+            if (next.size < 6 && hasMore && !isLoading.value) {
+                scope.launch { loadMore() }
+            }
+        }
+    }
+
     fun onItemAppear(gif: Gif) {
         var list = items.value
         var idx = list.indexOfFirst { it.id == gif.id }
+        if (idx >= 0) {
+            purgeSeenUpcoming(idx)
+            list = items.value
+            idx = list.indexOfFirst { it.id == gif.id }
+        }
         if (list.size > 600 && idx > 400 && source.value.isDiscoverySource) {
             val removed = idx - 150
             list = list.drop(removed)
@@ -768,7 +805,7 @@ class FeedModel(
             }
 
             if (gen != loadGen) return
-            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && !src.isXFeed) {
+            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && (profileOrSearch || src is FeedSource.Following) && !src.isXFeed) {
                 items.value = fallbackSeen.shuffled()
             }
 

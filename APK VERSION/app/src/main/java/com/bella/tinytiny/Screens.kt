@@ -1161,26 +1161,38 @@ private fun CreatorProfileR34FilterSection(
     onCycleAiMode: (String) -> Unit,
     onSelectSort: (FeedSort) -> Unit
 ) {
+    // Sleek compact search bar
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
     ) {
         OutlinedTextField(
             value = r34Input,
             onValueChange = onR34InputChange,
-            placeholder = { Text("Add tags (e.g. solo, animated, -ai)...", fontSize = 12.5.sp, color = Theme.textMuted) },
+            placeholder = { Text("Search tags...", fontSize = 13.sp, color = Theme.textMuted) },
             singleLine = true,
-            shape = RoundedCornerShape(999.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Theme.accentBright.copy(alpha = 0.7f),
+                unfocusedBorderColor = Theme.borderSubtle,
+                focusedContainerColor = Color.White.copy(alpha = 0.05f),
+                unfocusedContainerColor = Color.White.copy(alpha = 0.04f),
+                focusedTextColor = Theme.textPrimary,
+                unfocusedTextColor = Theme.textPrimary
+            ),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { onSubmitSearch(r34Chips, r34Src.soundOnly, r34Src.minScore) }),
             modifier = Modifier.weight(1f)
         )
         IconButton(
             onClick = { onSubmitSearch(r34Chips, r34Src.soundOnly, r34Src.minScore) },
-            modifier = Modifier.size(40.dp).liquidGlassCircle(tinted, active = true)
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Theme.accent)
         ) {
-            Icon(Icons.Default.Search, contentDescription = "Search R34", tint = Color.White, modifier = Modifier.size(18.dp))
+            Icon(Icons.Default.Search, contentDescription = "Search", tint = Color.White, modifier = Modifier.size(19.dp))
         }
     }
 
@@ -1189,14 +1201,15 @@ private fun CreatorProfileR34FilterSection(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             r34Suggestions.forEach { sug ->
-                val isExcl = sug.value.startsWith("-")
                 Box(
                     modifier = Modifier
-                        .liquidGlassCapsule(tinted)
+                        .clip(RoundedCornerShape(AppRadii.small))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(0.5.dp, Theme.borderSubtle, RoundedCornerShape(AppRadii.small))
                         .clickable {
                             val next = (r34Chips + sug.value).distinct()
                             onClearInput()
@@ -1204,44 +1217,38 @@ private fun CreatorProfileR34FilterSection(
                         }
                         .padding(horizontal = 10.dp, vertical = 5.dp)
                 ) {
-                    Text(
-                        if (isExcl) sug.value else "+${sug.value}",
-                        color = if (isExcl) Color(0xFFFF6B6B) else Color(0xFF9EE493),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text(sug.value, color = Theme.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                 }
             }
         }
     }
 
-    if (r34Chips.isNotEmpty()) {
+    // Only show extra user-added filter chips (hide redundant +user:... chip since username is already the page title!)
+    val extraChips = r34Chips.filterNot { it.startsWith("user:", ignoreCase = true) }
+    if (extraChips.isNotEmpty()) {
         FlowRow(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            r34Chips.forEach { chip ->
+            extraChips.forEach { chip ->
                 val isExcl = chip.startsWith("-")
                 val base = chip.removePrefix("-")
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
-                        .clip(CircleShape)
-                        .background(if (isExcl) Color(0xFFB91C1C).copy(0.75f) else Color(0xFF2E7D32).copy(0.75f))
-                        .clickable {
-                            val toggled = if (isExcl) base else "-$base"
-                            onSubmitSearch(r34Chips.map { if (it == chip) toggled else it }, r34Src.soundOnly, r34Src.minScore)
-                        }
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(AppRadii.small))
+                        .background(if (isExcl) Color(0xFFB91C1C).copy(0.35f) else Color.White.copy(alpha = 0.10f))
+                        .border(0.5.dp, if (isExcl) Color(0xFFFF6B6B).copy(0.5f) else Theme.borderSubtle, RoundedCornerShape(AppRadii.small))
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
                 ) {
-                    Text(if (isExcl) "-$base" else "+$base", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    Text(if (isExcl) "-$base" else base, color = Theme.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                     Text(
                         "×",
-                        color = Color.White.copy(0.85f),
+                        color = Theme.textSecondary,
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        fontWeight = FontWeight.Bold,
                         modifier = Modifier.clickable {
                             onSubmitSearch(r34Chips.filterNot { it == chip }, r34Src.soundOnly, r34Src.minScore)
                         }
@@ -1251,12 +1258,12 @@ private fun CreatorProfileR34FilterSection(
         }
     }
 
+    // Clean single filter row: No AI toggle + Hot / New / Top
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val aiLabel = when (aiMode) {
@@ -1264,63 +1271,46 @@ private fun CreatorProfileR34FilterSection(
             "only" -> "AI Only"
             else -> "All AI"
         }
+        val aiActive = aiMode != "all"
         Box(
             modifier = Modifier
-                .liquidGlassCapsule(tinted, active = aiMode == "hide")
+                .clip(RoundedCornerShape(AppRadii.small))
+                .background(if (aiActive) Theme.accent else Color.White.copy(alpha = 0.07f))
+                .border(0.5.dp, if (aiActive) Theme.accentBright.copy(0.6f) else Theme.borderSubtle, RoundedCornerShape(AppRadii.small))
                 .clickable {
                     val next = when (aiMode) { "hide" -> "all"; "all" -> "only"; else -> "hide" }
                     onCycleAiMode(next)
                 }
-                .padding(horizontal = 10.dp, vertical = 5.dp)
-        ) { Text(aiLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) { Text(aiLabel, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
 
-        Box(
+        Spacer(Modifier.weight(1f))
+
+        Row(
             modifier = Modifier
-                .liquidGlassCapsule(tinted, active = r34Src.soundOnly)
-                .clickable { onSubmitSearch(r34Chips, !r34Src.soundOnly, r34Src.minScore) }
-                .padding(horizontal = 10.dp, vertical = 5.dp)
-        ) { Text("🔊 Sound", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-
-        Box(
-            modifier = Modifier
-                .liquidGlassCapsule(tinted, active = r34Src.minScore >= 50)
-                .clickable { onSubmitSearch(r34Chips, r34Src.soundOnly, if (r34Src.minScore >= 50) 0 else 50) }
-                .padding(horizontal = 10.dp, vertical = 5.dp)
-        ) { Text("★ 50+", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-
-        FeedSort.entries.forEach { sOpt ->
-            Box(
-                modifier = Modifier
-                    .liquidGlassCapsule(tinted, active = activeSort == sOpt)
-                    .clickable { onSelectSort(sOpt) }
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            ) { Text(sOpt.label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-        }
-    }
-
-    val blockedSet = blockedTags.map { it.lowercase() }.toSet()
-    val quickTags = remember(blockedSet) {
-        Rule34API.curatedDiscoveryTags.filter { it !in blockedSet }
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        quickTags.forEach { qt ->
-            val active = qt in r34Chips
-            Box(
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(if (active) Color(0xFF478042) else Color.White.copy(0.08f))
-                    .clickable {
-                        val next = if (active) r34Chips.filterNot { it == qt } else (r34Chips + qt).distinct()
-                        onSubmitSearch(next, r34Src.soundOnly, r34Src.minScore)
-                    }
-                    .padding(horizontal = 9.dp, vertical = 4.dp)
-            ) { Text("#$qt", color = if (active) Color.White else Theme.textSecondary, fontSize = 11.sp) }
+                .clip(RoundedCornerShape(AppRadii.small))
+                .background(Color.White.copy(alpha = 0.06f))
+                .border(0.5.dp, Theme.borderSubtle, RoundedCornerShape(AppRadii.small))
+                .padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            FeedSort.entries.forEach { sOpt ->
+                val selected = activeSort == sOpt
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) Theme.accent else Color.Transparent)
+                        .clickable { onSelectSort(sOpt) }
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        sOpt.label,
+                        color = if (selected) Color.White else Theme.textSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
         }
     }
 }
@@ -1977,15 +1967,6 @@ fun CreatorProfileGridView(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(activeSrc.displayTitle, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text("${items.size} posts", color = Theme.textSecondary, fontSize = 11.5.sp)
-                }
-                if (isR34) {
-                    IconButton(
-                        onClick = { gridCols = if (gridCols == 2) 3 else 2 },
-                        modifier = Modifier.size(34.dp).liquidGlassCircle(tinted)
-                    ) {
-                        Text("${gridCols}c", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Spacer(Modifier.width(6.dp))
                 }
                 val showFollowBtn = !isR34 || (r34Src?.tag?.isNotBlank() == true)
                 if (showFollowBtn) {
