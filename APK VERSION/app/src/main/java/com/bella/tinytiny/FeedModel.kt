@@ -977,7 +977,7 @@ class FeedModel(
             }
 
             if (gen != loadGen) return
-            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && (profileOrSearch || src is FeedSource.Following) && !src.isXFeed) {
+            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && (profileOrSearch || src is FeedSource.Following || src is FeedSource.Rule34) && !src.isXFeed) {
                 items.value = fallbackSeen.shuffled()
             }
 

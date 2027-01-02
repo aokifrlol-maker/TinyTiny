@@ -335,7 +335,9 @@ class SmartTasteEngine private constructor() {
         private const val HIDDEN_GENDERS_PREF = "tinytiny.of.hidden_genders.v1"
 
         private val genericAuthors = setOf(
-            "x_user", "rule34", "eporner", "pornhub", "xhamster", "spankbang", "xvideos", "erome"
+            "x_user", "rule34", "rule34video", "rule34video.com", "r34video",
+            "gelbooru", "danbooru", "redgifs", "pixiv", "fanbox",
+            "eporner", "pornhub", "xhamster", "spankbang", "xvideos", "erome"
         )
 
         val protectedBroadTags = setOf(
@@ -343,7 +345,7 @@ class SmartTasteEngine private constructor() {
             "blowjob", "anal", "creampie", "cumshot", "squirt", "hardcore", "pov", "solo",
             "masturbation", "toys", "lingerie", "stockings", "petite", "curvy", "thick", "pawg",
             "milf", "asian", "latina", "ebony", "redhead", "blonde", "brunette", "goth", "cosplay",
-            "hentai", "animated", "3d", "sound", "public", "lesbian", "threesome", "bdsm"
+            "hentai", "animated", "video", "rule34", "rule34video", "3d", "sound", "public", "lesbian", "threesome", "bdsm"
         )
 
         val immediateArchetypeTags = setOf(
@@ -672,8 +674,17 @@ class SmartTasteEngine private constructor() {
         val fixedPenalties = raw.tagPenalties
             .filterKeys { !MediaMetaRegistry.isStopTag(it) }
             .mapValues { (_, v) -> if (v > 0.0) -v else v }
-        val fixedSuppressed = raw.suppressedTags.filter { !MediaMetaRegistry.isStopTag(it) }.distinct()
-        return raw.copy(tagPenalties = fixedPenalties, suppressedTags = fixedSuppressed)
+        val fixedSuppressed = raw.suppressedTags
+            .filter { !MediaMetaRegistry.isStopTag(it) && it.lowercase() !in protectedBroadTags }
+            .distinct()
+        val fixedCreators = raw.suppressedCreators
+            .filter { it.trim().lowercase().replace("@", "") !in genericAuthors }
+            .distinct()
+        return raw.copy(
+            tagPenalties = fixedPenalties,
+            suppressedTags = fixedSuppressed,
+            suppressedCreators = fixedCreators
+        )
     }
 
     private fun rebuildSets() {
