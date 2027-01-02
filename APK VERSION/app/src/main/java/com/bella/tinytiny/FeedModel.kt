@@ -301,6 +301,7 @@ class FeedModel(
             _canLoadMore.value = source.value !is FeedSource.CustomList && value
         }
     private var emptyPageStreak = 0
+    private var usingSeenFallback = false
     private var lastAppearedIndex = 0
     private var followingRoundRobin = 0
     private val followingCursors = mutableMapOf<String, String>()
@@ -552,6 +553,7 @@ class FeedModel(
         mediaKeys.clear()
         seenSimKeys.clear()
         emptyPageStreak = 0
+        usingSeenFallback = false
         followingCursors.clear()
         followingRoundRobin = 0
         mixOfCursor = null
@@ -692,7 +694,7 @@ class FeedModel(
             val g = cur[i]
             val dk = g.canonicalDedupeKey
             if (g.id in seenIdsInHead || dk in seenKeysInHead) continue
-            if (UserStore.shared.isSeen(g)) continue
+            if (!usingSeenFallback && UserStore.shared.isSeen(g)) continue
             seenIdsInHead.add(g.id)
             seenKeysInHead.add(dk)
             keptTail.add(g)
@@ -773,6 +775,7 @@ class FeedModel(
         mediaKeys.clear()
         seenSimKeys.clear()
         emptyPageStreak = 0
+        usingSeenFallback = false
         mixOfCursor = null
         mixR34Cursor = null
         mixXCursor = null
@@ -786,6 +789,8 @@ class FeedModel(
         hasMore = true
         afterCursor = when {
             rotateCursor && source.value is FeedSource.ForYou -> GoonedAPI.randomForYouCursor(Random.nextInt(0, 7) * 25)
+            rotateCursor && source.value is FeedSource.Rule34 && (source.value as FeedSource.Rule34).subTab == Rule34SubTab.R34_VIDEO && (source.value as FeedSource.Rule34).tag.isBlank() ->
+                "${Random.nextInt(2, 65)}"
             keepSavedCursor -> UserStore.shared.savedCursor(cursorKey(source.value, sort.value))
             else -> null
         }
@@ -948,7 +953,8 @@ class FeedModel(
                     if (src.isXFeed && (!profileOrSearch || added >= 8)) break
                 } else {
                     emptyPageStreak++
-                    if (emptyPageStreak >= 5) {
+                    val isInfiniteR34V = src is FeedSource.Rule34 && src.subTab == Rule34SubTab.R34_VIDEO && src.tag.isBlank()
+                    if (emptyPageStreak >= 5 && !isInfiniteR34V) {
                         hasMore = false
                         break
                     }
@@ -956,16 +962,27 @@ class FeedModel(
                     if (src is FeedSource.ForYou) {
                         afterCursor = GoonedAPI.randomForYouCursor(Random.nextInt(0, 13) * 25)
                     } else if (src is FeedSource.Rule34) {
-                        if (emptyPageStreak >= 4) {
-                            hasMore = false
-                            break
-                        }
-                        if (resp.after.isNullOrEmpty()) {
-                            if (src.isInfiniteSource) {
-                                afterCursor = "${requestedPage + 1}"
-                            } else {
+                        if (isInfiniteR34V) {
+                            // Rule34Video has 1000+ pages: if current page was all already-seen, jump forward to a fresh page instead of dying!
+                            if (lastRawCount > 0) {
+                                val jump = ((requestedPage + Random.nextInt(4, 22)) % 180) + 1
+                                afterCursor = "$jump"
+                            } else if (emptyPageStreak >= 4) {
                                 hasMore = false
                                 break
+                            }
+                        } else {
+                            if (emptyPageStreak >= 4) {
+                                hasMore = false
+                                break
+                            }
+                            if (resp.after.isNullOrEmpty()) {
+                                if (src.isInfiniteSource) {
+                                    afterCursor = "${requestedPage + 1}"
+                                } else {
+                                    hasMore = false
+                                    break
+                                }
                             }
                         }
                     } else if (src is FeedSource.LongVideos) {
@@ -994,14 +1011,25 @@ class FeedModel(
                 val existingIds = items.value.mapTo(HashSet()) { it.id }
                 val extras = fallbackSeen.filter { it.id !in existingIds }.shuffled().take(20)
                 if (extras.isNotEmpty()) {
+                    usingSeenFallback = true
                     items.value = items.value + extras
                     recordDedupKeys(extras)
+                    if (src.isInfiniteSource) {
+                        hasMore = true
+                        emptyPageStreak = 0
+                        if (src is FeedSource.Rule34 && src.subTab == Rule34SubTab.R34_VIDEO && src.tag.isBlank()) {
+                            val nextJump = (((afterCursor?.toIntOrNull() ?: 1) + Random.nextInt(5, 25)) % 180) + 1
+                            afterCursor = "$nextJump"
+                        }
+                    }
                 }
             }
 
             if (items.value.isEmpty()) {
                 val pixivNeedsLogin = src is FeedSource.PixivSub &&
                     (src.subTab == PixivSubTab.FOLLOWING || src.subTab == PixivSubTab.BOOKMARKS)
+                val isEmptySavedR34 = src is FeedSource.Rule34 && src.subTab == Rule34SubTab.SAVED &&
+                    UserStore.shared.data.value.savedRule34Tags.isEmpty()
                 errorText.value = when {
                     src.isXFeed && !UserStore.shared.data.value.xSession.isConnected -> "Connect your personal 𝕏 account to load 𝕏 videos."
                     src.isXFeed && XWebEngine.isRateLimitedNow -> "𝕏 temporarily rate-limited. Wait ~45 seconds and tap Retry."
@@ -1009,6 +1037,7 @@ class FeedModel(
                     pixivNeedsLogin && !UserStore.shared.data.value.pixivSession.isConnected -> "Connect your Pixiv account to unlock Following & Bookmarks."
                     src.isPixivFeed -> "Couldn't load Pixiv — tap Retry."
                     src is FeedSource.Following -> "Follow creators, subreddits, or connect 𝕏 to build your Following feed."
+                    isEmptySavedR34 -> "Save Rule34 tags to build your Saved feed."
                     else -> {
                         LicenseManager.reportError(
                             src.displayTitle,
