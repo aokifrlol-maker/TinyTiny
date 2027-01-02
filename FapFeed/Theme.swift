@@ -1,13 +1,96 @@
 import SwiftUI
 
+struct AccentPreset: Identifiable, Hashable, Sendable {
+    let name: String
+    let hex: String
+    var id: String { hex }
+}
+
+@MainActor
+final class ThemeState: ObservableObject {
+    static let shared = ThemeState()
+    @Published var accentHex: String = "#E11D48"
+}
+
 enum Theme {
-    // gooned.app signature #E53164 Crimson-Rose Liquid Glass palette
+    static let defaultAccentHex = "#E11D48"
+
+    static let accentPresets: [AccentPreset] = [
+        AccentPreset(name: "Crimson", hex: "#E11D48"),
+        AccentPreset(name: "Violet", hex: "#8B5CF6"),
+        AccentPreset(name: "Electric Blue", hex: "#2563EB"),
+        AccentPreset(name: "Emerald", hex: "#10B981"),
+        AccentPreset(name: "Amber Gold", hex: "#F59E0B"),
+        AccentPreset(name: "Rose Pink", hex: "#EC4899"),
+        AccentPreset(name: "Ice", hex: "#E4E4E7")
+    ]
+
+    private static let accentLock = NSLock()
+    private nonisolated(unsafe) static var _accentHex: String = defaultAccentHex
+
+    static var activeAccentHex: String {
+        accentLock.lock()
+        defer { accentLock.unlock() }
+        return _accentHex
+    }
+
+    static var activeAccentName: String {
+        let current = activeAccentHex.uppercased()
+        return accentPresets.first { $0.hex.uppercased() == current }?.name ?? "Crimson"
+    }
+
+    @MainActor
+    static func setAccentHex(_ hex: String) {
+        let normalized = normalizeHex(hex)
+        accentLock.lock()
+        _accentHex = normalized
+        accentLock.unlock()
+        if ThemeState.shared.accentHex != normalized {
+            ThemeState.shared.accentHex = normalized
+        }
+    }
+
+    static func normalizeHex(_ raw: String) -> String {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !cleaned.hasPrefix("#") { cleaned = "#\(cleaned)" }
+        let hexPart = String(cleaned.dropFirst())
+        guard hexPart.count == 6, UInt64(hexPart, radix: 16) != nil else {
+            return defaultAccentHex
+        }
+        return "#\(hexPart)"
+    }
+
+    static func rgbComponents(forHex raw: String) -> (r: Double, g: Double, b: Double) {
+        let hex = normalizeHex(raw).dropFirst()
+        var value: UInt64 = 0
+        Scanner(string: String(hex)).scanHexInt64(&value)
+        let r = Double((value >> 16) & 0xFF) / 255.0
+        let g = Double((value >> 8) & 0xFF) / 255.0
+        let b = Double(value & 0xFF) / 255.0
+        return (r, g, b)
+    }
+
+    static func color(forHex hex: String) -> Color {
+        let c = rgbComponents(forHex: hex)
+        return Color(red: c.r, green: c.g, blue: c.b)
+    }
+
+    static func brightColor(forHex hex: String) -> Color {
+        let c = rgbComponents(forHex: hex)
+        return Color(
+            red: min(1.0, c.r + (1.0 - c.r) * 0.24),
+            green: min(1.0, c.g + (1.0 - c.g) * 0.24),
+            blue: min(1.0, c.b + (1.0 - c.b) * 0.24)
+        )
+    }
+
+    // gooned.app signature Liquid Glass palette with dynamic accent color
     static let bg = Color(red: 0.05, green: 0.02, blue: 0.04)
     static let crimsonBg = Color(red: 0.56, green: 0.14, blue: 0.28)
     static let crimsonModal = Color(red: 0.44, green: 0.12, blue: 0.23)
     static let crimsonCard = Color(red: 0.62, green: 0.20, blue: 0.34)
-    static let accent = Color(red: 0.90, green: 0.19, blue: 0.39) // #E53164
-    static let accentBright = Color(red: 1.0, green: 0.24, blue: 0.46)
+    static var accent: Color { color(forHex: activeAccentHex) }
+    static var accentBright: Color { brightColor(forHex: activeAccentHex) }
 
     static let surface = Color.white.opacity(0.11)
     static let surfaceElevated = Color.white.opacity(0.17)
@@ -18,17 +101,21 @@ enum Theme {
     static let textSecondary = Color.white.opacity(0.68)
     static let textMuted = Color.white.opacity(0.42)
 
-    static let ringGradient = LinearGradient(
-        colors: [accentBright, accent, Color(red: 0.68, green: 0.14, blue: 0.36)],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
+    static var ringGradient: LinearGradient {
+        LinearGradient(
+            colors: [accentBright, accent, accent.opacity(0.75)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
-    static let brandGradient = LinearGradient(
-        colors: [accentBright, accent],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
+    static var brandGradient: LinearGradient {
+        LinearGradient(
+            colors: [accentBright, accent],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
 
     static let modalGradient = LinearGradient(
         colors: [
@@ -46,14 +133,16 @@ enum Theme {
 struct LiquidGlassCapsule: ViewModifier {
     var tinted: Bool = false
     var active: Bool = false
+    @ObservedObject private var themeState = ThemeState.shared
 
     func body(content: Content) -> some View {
+        let activeColor = Theme.color(forHex: themeState.accentHex)
         content
             .background(
                 ZStack {
                     Capsule().fill(.ultraThinMaterial)
                     if active {
-                        Capsule().fill(Theme.accent.opacity(0.85))
+                        Capsule().fill(activeColor.opacity(0.85))
                     } else if tinted {
                         Capsule().fill(Color(red: 0.22, green: 0.06, blue: 0.12).opacity(0.55))
                     } else {
@@ -71,14 +160,16 @@ struct LiquidGlassCapsule: ViewModifier {
 struct LiquidGlassCircle: ViewModifier {
     var tinted: Bool = false
     var active: Bool = false
+    @ObservedObject private var themeState = ThemeState.shared
 
     func body(content: Content) -> some View {
+        let activeColor = Theme.color(forHex: themeState.accentHex)
         content
             .background(
                 ZStack {
                     Circle().fill(.ultraThinMaterial)
                     if active {
-                        Circle().fill(Theme.accent.opacity(0.85))
+                        Circle().fill(activeColor.opacity(0.85))
                     } else if tinted {
                         Circle().fill(Color(red: 0.22, green: 0.06, blue: 0.12).opacity(0.55))
                     } else {

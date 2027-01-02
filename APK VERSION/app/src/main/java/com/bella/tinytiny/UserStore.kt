@@ -65,7 +65,8 @@ data class AppSettings(
     val privacyMediaProxy: Boolean = false,
     val dataSaverStream: Boolean = false,
     val autoDataSaverOnCellular: Boolean = false,
-    val visualAIStrictness: Int = 1 // 0=Off, 1=Balanced, 2=Strict
+    val visualAIStrictness: Int = 1, // 0=Off, 1=Balanced, 2=Strict
+    val accentColorHex: String = "#E11D48"
 )
 
 @Serializable
@@ -171,6 +172,7 @@ class UserStore private constructor() {
         data.value = sanitizeLoadedData(loadedClean)
         if (purgedPoisonedSeen) scheduleSave()
         MediaRoutingPrefs.syncFrom(data.value.settings)
+        Theme.syncAccentFromHex(data.value.settings.accentColorHex)
         scope.launch {
             sanitizeLearnedProfile()
             try {
@@ -524,6 +526,7 @@ class UserStore private constructor() {
         data.update { cur ->
             val nextSettings = transform(cur.settings)
             MediaRoutingPrefs.syncFrom(nextSettings)
+            Theme.syncAccentFromHex(nextSettings.accentColorHex)
             cur.copy(settings = nextSettings)
         }
         scheduleSave()
@@ -1140,6 +1143,7 @@ class UserStore private constructor() {
         )
         data.value = sanitizeLoadedData(deduped)
         MediaRoutingPrefs.syncFrom(data.value.settings)
+        Theme.syncAccentFromHex(data.value.settings.accentColorHex)
         saveNow()
     }
 
@@ -1196,6 +1200,7 @@ class UserStore private constructor() {
         if (!options.keepAlgorithm) SmartTasteEngine.shared.reset()
         data.value = fresh
         MediaRoutingPrefs.syncFrom(fresh.settings)
+        Theme.syncAccentFromHex(fresh.settings.accentColorHex)
         if (!options.keepOfflineVault) OfflineManager.clearAllDownloads()
         if (!options.keepPasscode) AppState.removePasscodeKeepingData()
 

@@ -17,10 +17,11 @@ struct AppSettings: Codable {
     var dataSaverStream: Bool = false   // Route MP4 streams via 720p faststart transcoder
     var autoDataSaverOnCellular: Bool = false // Automatically use 720p Data-Saver when on cellular
     var visualAIStrictness: Int = 1     // 0=Off, 1=Balanced, 2=Strict
+    var accentColorHex: String = "#E11D48"
 
     enum CodingKeys: String, CodingKey {
         case hd, muted, faceID, autoScroll, autoScrollDelay, playVideosToEnd, tintedGlass, videoFitScreen, controlsCollapsed, algorithmEnabled
-        case privacyMediaProxy, dataSaverStream, autoDataSaverOnCellular, visualAIStrictness
+        case privacyMediaProxy, dataSaverStream, autoDataSaverOnCellular, visualAIStrictness, accentColorHex
     }
 
     init() {}
@@ -41,6 +42,7 @@ struct AppSettings: Codable {
         dataSaverStream = (try? c.decodeIfPresent(Bool.self, forKey: .dataSaverStream)) ?? false
         autoDataSaverOnCellular = (try? c.decodeIfPresent(Bool.self, forKey: .autoDataSaverOnCellular)) ?? false
         visualAIStrictness = (try? c.decodeIfPresent(Int.self, forKey: .visualAIStrictness)) ?? 1
+        accentColorHex = (try? c.decodeIfPresent(String.self, forKey: .accentColorHex)) ?? "#E11D48"
     }
 }
 
@@ -166,8 +168,12 @@ final class UserStore: ObservableObject {
                 data.removedFollows.removeValue(forKey: "session:pixiv")
                 localAddedTimestamps["session:pixiv"] = now
             }
+            if oldValue.settings.accentColorHex != data.settings.accentColorHex {
+                Theme.setAccentHex(data.settings.accentColorHex)
+            }
             if oldValue.settings.privacyMediaProxy != data.settings.privacyMediaProxy || oldValue.settings.dataSaverStream != data.settings.dataSaverStream || oldValue.settings.autoDataSaverOnCellular != data.settings.autoDataSaverOnCellular {
-            MediaRoutingPrefs.shared.update(
+            Theme.setAccentHex(loaded.settings.accentColorHex)
+        MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
                 dataSaverStream: data.settings.dataSaverStream,
                 autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
@@ -230,6 +236,7 @@ final class UserStore: ObservableObject {
         if purgedPoisonedSeen && !decryptFailed {
             scheduleSave(passive: false)
         }
+        Theme.setAccentHex(loaded.settings.accentColorHex)
         MediaRoutingPrefs.shared.update(
             privacyMediaProxy: loaded.settings.privacyMediaProxy,
             dataSaverStream: loaded.settings.dataSaverStream,

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -64,7 +65,36 @@ object AppMotion {
     const val mediaExpandMs: Int = 380
 }
 
+data class AccentThemePreset(
+    val name: String,
+    val hex: String,
+    val color: Color,
+    val bright: Color
+)
+
 object Theme {
+    val accentPresets: List<AccentThemePreset> = listOf(
+        AccentThemePreset("Crimson", "#E11D48", Color(0xFFE11D48), Color(0xFFFB7185)),
+        AccentThemePreset("Violet", "#8B5CF6", Color(0xFF8B5CF6), Color(0xFFA78BFA)),
+        AccentThemePreset("Electric Blue", "#2563EB", Color(0xFF2563EB), Color(0xFF60A5FA)),
+        AccentThemePreset("Emerald", "#10B981", Color(0xFF10B981), Color(0xFF34D399)),
+        AccentThemePreset("Amber Gold", "#F59E0B", Color(0xFFF59E0B), Color(0xFFFBBF24)),
+        AccentThemePreset("Rose Pink", "#EC4899", Color(0xFFEC4899), Color(0xFFF472B6)),
+        AccentThemePreset("Monochrome Ice", "#E4E4E7", Color(0xFFE4E4E7), Color(0xFFFFFFFF))
+    )
+
+    private val _accentHex = mutableStateOf("#E11D48")
+    val currentAccentHex: String get() = _accentHex.value
+
+    val activePreset: AccentThemePreset
+        get() = accentPresets.firstOrNull { it.hex.equals(_accentHex.value, ignoreCase = true) }
+            ?: accentPresets.first()
+
+    fun syncAccentFromHex(hex: String?) {
+        val clean = hex?.trim()?.uppercase()?.takeIf { it.startsWith("#") && it.length == 7 } ?: "#E11D48"
+        if (_accentHex.value != clean) _accentHex.value = clean
+    }
+
     // Flagship OLED Dark-First Palette (PDF Section 05)
     val immersiveBg = Color(0xFF000000)
     val standardBg = Color(0xFF0B0B0D)
@@ -78,13 +108,13 @@ object Theme {
     val crimsonCard = Color(0xFF222225)
 
     val interactiveAccent = Color(0xFF409CFF)
-    val favorite = Color(0xFFFF375F)
+    val favorite: Color get() = activePreset.color
     val success = Color(0xFF30D158)
     val warning = Color(0xFFFF9F0A)
     val destructive = Color(0xFFFF453A)
 
-    val accent = favorite
-    val accentBright = Color(0xFFFF4D73)
+    val accent: Color get() = activePreset.color
+    val accentBright: Color get() = activePreset.bright
 
     val surface = Color(0xFF161618).copy(alpha = 0.86f)
     val surfaceElevated = Color(0xFF222225).copy(alpha = 0.92f)
@@ -95,13 +125,11 @@ object Theme {
     val textSecondary = Color(0xFFA1A1AA)
     val textMuted = Color(0xFF75757E)
 
-    val ringGradient = Brush.linearGradient(
-        listOf(favorite, Color(0xFFE0245E))
-    )
+    val ringGradient: Brush
+        get() = Brush.linearGradient(listOf(favorite, accentBright))
 
-    val brandGradient = Brush.linearGradient(
-        listOf(favorite, Color(0xFFFF2D55))
-    )
+    val brandGradient: Brush
+        get() = Brush.linearGradient(listOf(favorite, accentBright))
 
     val modalGradient = Brush.verticalGradient(
         listOf(

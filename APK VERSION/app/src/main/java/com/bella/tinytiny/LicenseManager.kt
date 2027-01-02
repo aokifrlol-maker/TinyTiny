@@ -127,6 +127,7 @@ object LicenseManager {
     val isChecking = MutableStateFlow(false)
     val errorMessage = MutableStateFlow<String?>(null)
     val remoteConfig = MutableStateFlow<RemoteAppConfig?>(null)
+    val remoteSettingFlags = MutableStateFlow<Map<String, Boolean>>(emptyMap())
     val dismissedAnnouncementId = MutableStateFlow("")
     private val _latestAppVersion = MutableStateFlow<String?>(null)
     val latestAppVersion: StateFlow<String?> = _latestAppVersion.asStateFlow()
@@ -431,6 +432,35 @@ object LicenseManager {
         try {
             remoteConfig.value = CryptoBox.json.decodeFromString<RemoteAppConfig>(cfgObj.toString())
         } catch (_: Throwable) {}
+        parseSettingFlags(cfgObj.optJSONObject("settingFlags"))
+    }
+
+    private fun parseSettingFlags(flagsObj: JSONObject?) {
+        if (flagsObj == null) return
+        val parsed = mutableMapOf<String, Boolean>()
+        val keys = flagsObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            parsed[k] = flagsObj.optBoolean(k, false)
+        }
+        remoteSettingFlags.value = parsed
+    }
+
+    suspend fun fetchRemoteConfig() = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder()
+                .url("$normalizedBaseURL/v1/app/config")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext
+                val raw = resp.body?.string() ?: return@withContext
+                val json = JSONObject(raw)
+                val flagsObj = json.optJSONObject("settingFlags")
+                    ?: json.optJSONObject("config")?.optJSONObject("settingFlags")
+                parseSettingFlags(flagsObj)
+            }
+        } catch (_: Throwable) {}
     }
 
     private fun parseOptionalDouble(json: JSONObject, key: String): Double? {
@@ -523,6 +553,7 @@ object LicenseManager {
     }
 
     suspend fun verifySilently() = withContext(Dispatchers.IO) {
+        fetchRemoteConfig()
         if (isChecking.value) return@withContext
         val s = status.value
         if (!s.isActivated || s.licenseKey.isEmpty()) return@withContext
@@ -1027,7 +1058,6 @@ fun LicenseGateView(onActivated: () -> Unit) {
         if (isChecking || keyInput.trim().isEmpty()) return
         scope.launch {
             val ok = LicenseManager.activate(keyInput)
-            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             if (ok) onActivated()
         }
     }
@@ -1121,7 +1151,6 @@ fun LicenseGateView(onActivated: () -> Unit) {
                                     if (pasted.isNotBlank()) {
                                         keyInput = LicenseManager.canonicalizeLicenseKey(pasted)
                                         LicenseManager.errorMessage.value = null
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     }
                                 },
                                 modifier = Modifier.size(34.dp)
@@ -1166,7 +1195,6 @@ fun LicenseGateView(onActivated: () -> Unit) {
                             onClick = {
                                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 cm.setPrimaryClip(ClipData.newPlainText("License Key", status.licenseKey))
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 copiedToast = true
                                 scope.launch { delay(2000); copiedToast = false }
                             },

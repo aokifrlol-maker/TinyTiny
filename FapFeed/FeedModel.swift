@@ -88,6 +88,7 @@ enum FeedSource: Hashable {
     case ofSearch(String)
     case longVideos(LongVideoSite)
     case longSearch(LongVideoSite, String)
+    case eromeUser(String)
     case multiSearch(String)
     case list(title: String)
 
@@ -140,6 +141,7 @@ enum FeedSource: Hashable {
         case .ofSearch(let q): return "OF: \(q)"
         case .longVideos(let site): return site == .all ? "Long Videos" : site.displayTitle
         case .longSearch(let site, let q): return site == .all ? "Long: \(q)" : "\(site.displayTitle): \(q)"
+        case .eromeUser(let u): return "@\(u.replacingOccurrences(of: "@", with: ""))"
         case .multiSearch(let q): return "Search: \(q)"
         case .list(let t): return t
         }
@@ -245,6 +247,7 @@ enum FeedSource: Hashable {
         case .ofSearch(let q): return ("ofsearch", q)
         case .longVideos(let site): return ("longvideos", site.rawValue)
         case .longSearch(let site, let q): return ("longsearch", "\(site.rawValue):\(q)")
+        case .eromeUser(let u): return ("eromeuser", u)
         case .multiSearch(let q): return ("multisearch", q)
         case .list(let t): return ("list", t)
         }
@@ -354,7 +357,7 @@ final class FeedModel: ObservableObject {
             let key = "\(source.swipeKey.kind):\(source.swipeKey.name.lowercased()):\(FeedSort.hot.rawValue)"
             let keepSeen: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
                     return true
                 default:
                     return false
@@ -429,7 +432,7 @@ final class FeedModel: ObservableObject {
     /// and ALWAYS show all posts (even ones you already watched while scrolling feeds).
     private var isProfileOrSavedSource: Bool {
         switch source {
-        case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+        case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
             return true
         default:
             return false
@@ -735,7 +738,7 @@ final class FeedModel: ObservableObject {
             // Searches (xSearch, ofSearch, longSearch, multiSearch, rule34, subreddit) MUST skip watched videos!
             let isProfileOrSaved: Bool = {
                 switch source {
-                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _):
+                case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser:
                     return true
                 default:
                     return false
@@ -1140,6 +1143,8 @@ final class FeedModel: ObservableObject {
             return await LongVideoAPI.shared.fetchFeed(site: site, sort: sort.rawValue, query: nil, after: cursor)
         case .longSearch(let site, let query):
             return await LongVideoAPI.shared.fetchFeed(site: site, sort: sort.rawValue, query: query, after: cursor)
+        case .eromeUser(let username):
+            return await LongVideoAPI.shared.fetchEromeUser(username: username, after: cursor)
         case .multiSearch(let query):
             return await fetchMultiSearch(query: query, after: cursor, api: api, store: store)
         case .list:

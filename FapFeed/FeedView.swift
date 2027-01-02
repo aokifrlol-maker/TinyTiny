@@ -381,6 +381,7 @@ struct RemoteImageView: View {
     var onFailed: (() -> Void)? = nil
 
     @State private var image: UIImage?
+    @State private var loadedURL: URL?
     @State private var didFail = false
     @State private var reloadToken = 0
 
@@ -454,7 +455,26 @@ struct RemoteImageView: View {
                 }
             }
         }
+        .onChange(of: url) { _, newURL in
+            guard loadedURL != newURL else { return }
+            if let newURL,
+               let cached = MediaImageLoader.shared.cached(newURL, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
+                image = cached
+                loadedURL = newURL
+                didFail = false
+            } else {
+                image = nil
+                loadedURL = nil
+                didFail = false
+            }
+        }
         .task(id: "\(url?.absoluteString ?? "nil")_\(reloadToken)") {
+            let targetURL = url
+            if loadedURL != targetURL {
+                image = nil
+                loadedURL = nil
+                didFail = false
+            }
             let candidates = candidateURLs
             guard !candidates.isEmpty else {
                 didFail = true
@@ -463,7 +483,9 @@ struct RemoteImageView: View {
             }
             for candidate in candidates {
                 if let cached = MediaImageLoader.shared.cached(candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
+                    guard !Task.isCancelled, self.url == targetURL else { return }
                     image = cached
+                    loadedURL = targetURL
                     didFail = false
                     return
                 }
@@ -471,13 +493,14 @@ struct RemoteImageView: View {
             for candidate in candidates {
                 if Task.isCancelled { return }
                 if let loaded = await MediaImageLoader.shared.load(candidate, maxPixelSize: maxPixelSize, staticOnly: staticOnly) {
-                    if Task.isCancelled { return }
+                    guard !Task.isCancelled, self.url == targetURL else { return }
                     image = loaded
+                    loadedURL = targetURL
                     didFail = false
                     return
                 }
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled && self.url == targetURL {
                 didFail = true
                 onFailed?()
             }
@@ -1145,6 +1168,8 @@ struct FeedView: View {
     var onSelectOFCreator: (String, String) -> Void
     var onSelectPixivUser: (String, String) -> Void = { _, _ in }
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
+    var onSelectEromeUser: (String) -> Void = { _ in }
+    var onSelectRule34VideoArtist: (String) -> Void = { _ in }
     var onConnectX: () -> Void
     var onConnectReddit: () -> Void = {}
     var onConnectPixiv: () -> Void = {}
@@ -1199,7 +1224,6 @@ struct FeedView: View {
                             onSelectSort: { model.setSort($0) },
                             onOpenCategories: onOpenCategories,
                             onShuffle: {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 model.shuffleItems()
                                 currentID = model.items.first?.id
                             },
@@ -1227,6 +1251,14 @@ struct FeedView: View {
                             onSelectFanboxCreator: { cid, name in
                                 store.recordProfileVisitSignal(for: gif)
                                 onSelectFanboxCreator(cid, name)
+                            },
+                            onSelectEromeUser: { u in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectEromeUser(u)
+                            },
+                            onSelectRule34VideoArtist: { slug in
+                                store.recordProfileVisitSignal(for: gif)
+                                onSelectRule34VideoArtist(slug)
                             },
                             onClipFinished: {
                                 if !store.data.settings.autoScroll {
@@ -1444,7 +1476,6 @@ struct FeedView: View {
     }
 
     private func handleMoreLikeThis(_ gif: Gif) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         store.recordMoreLikeThisSignal(for: gif)
         model.refreshTailForUpdatedTaste(currentID: currentID)
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -1493,7 +1524,6 @@ struct FeedView: View {
     }
 
     private func handleDislike(_ gif: Gif) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         let outcome = store.dislike(gif)
         let purgeUpcomingOF = !outcome.newlyHiddenGenders.isEmpty
         let currentIdx = model.items.firstIndex(where: { $0.id == gif.id })
@@ -1772,6 +1802,8 @@ struct GoonedReelCell: View {
     var onSelectOFCreator: (String, String) -> Void
     var onSelectPixivUser: (String, String) -> Void = { _, _ in }
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
+    var onSelectEromeUser: (String) -> Void = { _ in }
+    var onSelectRule34VideoArtist: (String) -> Void = { _ in }
     var onClipFinished: () -> Void
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
@@ -1849,6 +1881,33 @@ struct GoonedReelCell: View {
         gif.id.hasPrefix("fanbox_") || (gif.subreddit?.lowercased() == "fanbox") || (gif.sourceUrl?.contains("fanbox.cc") == true)
     }
 
+    private var isEromePost: Bool {
+        gif.id.hasPrefix("lv_er_")
+    }
+
+    private var eromeUsername: String? {
+        guard isEromePost, let raw = gif.author?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw.caseInsensitiveCompare("Erome") != .orderedSame else { return nil }
+        return raw.replacingOccurrences(of: "@", with: "")
+    }
+
+    private var r34VideoArtistSlug: String? {
+        guard gif.isRule34VideoPost else { return nil }
+        guard let slug = MediaMetaRegistry.creatorId(for: gif.id)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !slug.isEmpty else { return nil }
+        return slug
+    }
+
+    private static var windowSafeAreaInsets: UIEdgeInsets {
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene,
+               let win = ws.windows.first(where: \.isKeyWindow) ?? ws.windows.first {
+                return win.safeAreaInsets
+            }
+        }
+        return .zero
+    }
+
     private var isFollowed: Bool {
         if gif.isPixivPost || gif.isRule34Post {
             return false
@@ -1867,9 +1926,12 @@ struct GoonedReelCell: View {
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
+            let winInsets = Self.windowSafeAreaInsets
+            let safeBottom = max(geo.safeAreaInsets.bottom, winInsets.bottom)
+            let safeTop = max(geo.safeAreaInsets.top, winInsets.top)
             ZStack {
                 Color.black
-                mediaView(geo.size)
+                mediaView(geo.size, safeTop: safeTop)
                     .simultaneousGesture(
                         TapGesture(count: 2).onEnded {
                             if isShowingImage { triggerDoubleTapLike() }
@@ -1879,7 +1941,6 @@ struct GoonedReelCell: View {
                         guard isShowingImage else { return }
                         if pressing {
                             if !isHolding {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 withAnimation(.easeInOut(duration: 0.14)) { isHolding = true }
                             }
                         } else if isHolding {
@@ -1945,7 +2006,7 @@ struct GoonedReelCell: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .liquidGlassCapsule(tinted: true, active: true)
-                        .padding(.top, 124)
+                        .padding(.top, max(safeTop + 68, 124))
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -2002,12 +2063,12 @@ struct GoonedReelCell: View {
                         }
                         .frame(height: 6)
                         .padding(.horizontal, 22)
-                        .padding(.bottom, 96)
+                        .padding(.bottom, safeBottom + 92)
                     }
                     .allowsHitTesting(false)
                     .transition(.opacity)
                 } else if isHolding {
-                    holdDetailsHUD
+                    holdDetailsHUD(safeTop: safeTop, safeBottom: safeBottom)
                         .allowsHitTesting(false)
                         .transition(.opacity)
                 } else if collapsed {
@@ -2017,7 +2078,6 @@ struct GoonedReelCell: View {
 
                         HStack(spacing: 8) {
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                                     store.data.settings.controlsCollapsed = false
                                 }
@@ -2037,7 +2097,6 @@ struct GoonedReelCell: View {
 
                             if isLandscape || gif.isLongVideoPost || ((player.detectedAspect ?? gif.knownAspect ?? 0) > 1.15) {
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     toggleLongOrientation(currentlyLandscape: isLandscape)
                                 } label: {
                                     HStack(spacing: 5) {
@@ -2058,7 +2117,6 @@ struct GoonedReelCell: View {
 
                             HStack(spacing: 8) {
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     offline.toggleDownload(activeDownloadGif)
                                 } label: {
                                     Image(systemName: downloaded ? "checkmark.circle.fill" : "arrow.down.to.line")
@@ -2069,7 +2127,6 @@ struct GoonedReelCell: View {
                                 }
 
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     store.toggleLike(gif)
                                 } label: {
                                     Image(systemName: "heart.fill")
@@ -2098,7 +2155,7 @@ struct GoonedReelCell: View {
 
                         scrubberBar(width: geo.size.width)
                     }
-                    .padding(.bottom, isLandscape ? 10 : 16)
+                    .padding(.bottom, isLandscape ? 10 : max(safeBottom + 8, 18))
                     .foregroundStyle(.white)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 } else {
@@ -2129,7 +2186,6 @@ struct GoonedReelCell: View {
                                         }
 
                                         Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                             toggleLongOrientation(currentlyLandscape: isLandscape)
                                         } label: {
                                             HStack(spacing: 4) {
@@ -2145,6 +2201,41 @@ struct GoonedReelCell: View {
                                         .buttonStyle(ScalePressButtonStyle())
                                     }
                                 }
+                                if let eromeUser = eromeUsername {
+                                    Button {
+                                        onSelectEromeUser(eromeUser)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "person.circle.fill")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(Theme.accentBright)
+                                            Text("@\(eromeUser)")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlassCapsule(tinted: tinted)
+                                    }
+                                    .buttonStyle(ScalePressButtonStyle())
+                                } else if let artistSlug = r34VideoArtistSlug {
+                                    Button {
+                                        onSelectRule34VideoArtist(artistSlug)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "person.circle.fill")
+                                                .font(.system(size: 11, weight: .bold))
+                                                .foregroundStyle(Theme.accentBright)
+                                            Text("@\(artistSlug)")
+                                                .font(.system(size: 12, weight: .bold))
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .liquidGlassCapsule(tinted: tinted)
+                                    }
+                                    .buttonStyle(ScalePressButtonStyle())
+                                }
                                 leftControlCluster
                             }
                             Spacer()
@@ -2154,7 +2245,7 @@ struct GoonedReelCell: View {
 
                         scrubberBar(width: geo.size.width)
                     }
-                    .padding(.bottom, isLandscape ? 14 : 84)
+                    .padding(.bottom, isLandscape ? 14 : safeBottom + 84)
                     .foregroundStyle(.white)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -2197,6 +2288,14 @@ struct GoonedReelCell: View {
                 onSelectFanboxCreator: { cid, name in
                     showMoreSheet = false
                     onSelectFanboxCreator(cid, name)
+                },
+                onSelectEromeUser: { u in
+                    showMoreSheet = false
+                    onSelectEromeUser(u)
+                },
+                onSelectRule34VideoArtist: { slug in
+                    showMoreSheet = false
+                    onSelectRule34VideoArtist(slug)
                 },
                 onDislike: {
                     showMoreSheet = false
@@ -2360,7 +2459,6 @@ struct GoonedReelCell: View {
 
                 // Fit / Fill Aspect Ratio Quick Button
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     let currentFit = localFitOverride ?? store.data.settings.videoFitScreen
                     localFitOverride = !currentFit
                 } label: {
@@ -2374,7 +2472,6 @@ struct GoonedReelCell: View {
 
                 // Collapse Down (`⌄`) Button
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                         store.data.settings.controlsCollapsed = true
                     }
@@ -2406,7 +2503,6 @@ struct GoonedReelCell: View {
                 .buttonStyle(ScalePressButtonStyle())
 
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     store.data.settings.autoScroll.toggle()
                 } label: {
                     Image(systemName: "chevron.down.2")
@@ -2417,7 +2513,6 @@ struct GoonedReelCell: View {
                 .buttonStyle(ScalePressButtonStyle())
 
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     store.toggleFollowAndSync(for: gif)
                 } label: {
                     Image(systemName: isFollowed ? "checkmark" : "plus")
@@ -2449,12 +2544,22 @@ struct GoonedReelCell: View {
                         if !cid.isEmpty { onSelectPixivUser(cid, name) }
                     }
                 } else if gif.isRule34VideoPost {
-                    showMoreSheet = true
+                    if let slug = r34VideoArtistSlug {
+                        onSelectRule34VideoArtist(slug)
+                    } else {
+                        showMoreSheet = true
+                    }
                 } else if gif.isRule34Post {
                     if let u = gif.author, !u.isEmpty, u.lowercased() != "rule34", u.lowercased() != "rule34video" {
                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
                     } else {
                         onSelectRule34Tag("")
+                    }
+                } else if isEromePost {
+                    if let u = eromeUsername {
+                        onSelectEromeUser(u)
+                    } else {
+                        showMoreSheet = true
                     }
                 } else if gif.isLongVideoPost {
                     showMoreSheet = true
@@ -2570,11 +2675,9 @@ struct GoonedReelCell: View {
                     .liquidGlassCircle(tinted: tinted)
                     .contentShape(Circle())
                     .onTapGesture {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         store.toggleLike(gif)
                     }
                     .onLongPressGesture(minimumDuration: 1.5) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         onTuneFeed()
                     }
 
@@ -2613,7 +2716,6 @@ struct GoonedReelCell: View {
 
             // Offline Download Circle
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 offline.toggleDownload(activeDownloadGif)
             } label: {
                 ZStack {
@@ -2640,7 +2742,6 @@ struct GoonedReelCell: View {
 
             // Share / Encrypted Drop Circle
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onShare()
             } label: {
                 Image(systemName: "paperplane.fill")
@@ -2665,7 +2766,7 @@ struct GoonedReelCell: View {
 
     // MARK: - Hold Overlay (2x Speed + Video Details HUD)
 
-    private var holdDetailsHUD: some View {
+    private func holdDetailsHUD(safeTop: CGFloat, safeBottom: CGFloat) -> some View {
         VStack {
             HStack(spacing: 6) {
                 Image(systemName: speedLocked2x ? "lock.fill" : "forward.fill")
@@ -2677,7 +2778,7 @@ struct GoonedReelCell: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             .liquidGlassCapsule(tinted: true, active: true)
-            .padding(.top, 124)
+            .padding(.top, max(safeTop + 68, 124))
 
             Spacer()
 
@@ -2697,20 +2798,32 @@ struct GoonedReelCell: View {
                                     if !cid.isEmpty { onSelectPixivUser(cid, author) }
                                 }
                             } else if gif.isRule34VideoPost {
-                                showMoreSheet = true
+                                if let slug = r34VideoArtistSlug {
+                                    onSelectRule34VideoArtist(slug)
+                                } else {
+                                    showMoreSheet = true
+                                }
                             } else if gif.isRule34Post {
                                 if !author.isEmpty, author.lowercased() != "rule34", author.lowercased() != "rule34video" {
                                     onSelectRule34Tag(author.hasPrefix("user:") ? author : "user:\(author)")
                                 } else {
                                     onSelectRule34Tag("")
                                 }
+                            } else if isEromePost, let u = eromeUsername {
+                                onSelectEromeUser(u)
                             } else if !gif.isLongVideoPost {
                                 onSelectUser(author)
                             }
                         } label: {
-                            let authorDisplay = gif.isRule34VideoPost
-                                ? "Rule34Video"
-                                : ((gif.isXPost || gif.isOnlyFansPost) ? "@\(author)" : author)
+                            let authorDisplay: String = {
+                                if gif.isRule34VideoPost {
+                                    return r34VideoArtistSlug.map { "@\($0)" } ?? "Rule34Video"
+                                }
+                                if let u = eromeUsername {
+                                    return "@\(u)"
+                                }
+                                return (gif.isXPost || gif.isOnlyFansPost) ? "@\(author)" : author
+                            }()
                             Text(authorDisplay)
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(.white)
@@ -2772,7 +2885,7 @@ struct GoonedReelCell: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .liquidGlassCard(cornerRadius: 20, tinted: tinted)
             .padding(.horizontal, 14)
-            .padding(.bottom, 92)
+            .padding(.bottom, safeBottom + 92)
         }
     }
 
@@ -2785,7 +2898,6 @@ struct GoonedReelCell: View {
                 if speedLocked2x {
                     withAnimation(.easeOut(duration: 0.15)) { speedLocked2x = false }
                     player.setFastForward(false)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     return
                 }
                 if !isHolding { userPaused.toggle() }
@@ -2794,7 +2906,6 @@ struct GoonedReelCell: View {
             onDoubleTapCenter: { triggerDoubleTapLike() },
             onDoubleTapRight: { triggerSkip(step) },
             onHoldStart: {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 withAnimation(.easeInOut(duration: 0.14)) { isHolding = true }
                 if !gif.isImage {
                     userPaused = false
@@ -2806,7 +2917,6 @@ struct GoonedReelCell: View {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                         speedLocked2x = true
                     }
-                    UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
                 }
             },
             onHoldEnd: {
@@ -2826,7 +2936,6 @@ struct GoonedReelCell: View {
                 player.pause()
                 player.generateScrubPreview(atSeconds: scrubStartSeconds)
                 withAnimation(.easeOut(duration: 0.14)) { isScrubbing = true }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             } : nil,
             onScrubDrag: !isShowingImage ? { dx, width in
                 let span = min(scrubDuration, 90.0)
@@ -2846,13 +2955,11 @@ struct GoonedReelCell: View {
             } : nil,
             onSwipeLeft: albumItems.count > 1 ? {
                 if albumIndex + 1 < albumItems.count {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.easeOut(duration: 0.2)) { albumIndex += 1 }
                 }
             } : nil,
             onSwipeRight: albumItems.count > 1 ? {
                 if albumIndex > 0 {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.easeOut(duration: 0.2)) { albumIndex -= 1 }
                 }
             } : nil
@@ -2880,7 +2987,6 @@ struct GoonedReelCell: View {
             triggerDoubleTapLike()
             return
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         player.skip(by: Double(seconds))
         withAnimation(.spring(response: 0.22, dampingFraction: 0.7)) { skipIndicator = seconds }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
@@ -2890,7 +2996,6 @@ struct GoonedReelCell: View {
 
     private func triggerDoubleTapLike() {
         store.like(gif)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         withAnimation(.spring(response: 0.26, dampingFraction: 0.55)) { showHeart = true }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.70) {
             withAnimation(.easeOut(duration: 0.2)) { showHeart = false }
@@ -2902,11 +3007,12 @@ struct GoonedReelCell: View {
     }
 
     @ViewBuilder
-    private func mediaView(_ size: CGSize) -> some View {
+    private func mediaView(_ size: CGSize, safeTop: CGFloat) -> some View {
         if albumItems.count > 1 {
             ZStack(alignment: .top) {
                 TabView(selection: $albumIndex) {
-                    ForEach(Array(albumItems.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(Array(albumItems.enumerated()), id: \.offset) { idx, item in
+                        let slideKey = "\(gif.id)_\(item.id)_\(idx)"
                         Group {
                             if item.isVideo {
                                 ZStack {
@@ -2932,6 +3038,7 @@ struct GoonedReelCell: View {
                                             showSpinnerOnLoad: false,
                                             maxPixelSize: 2048
                                         )
+                                        .id("poster_\(slideKey)")
                                         .frame(width: size.width, height: size.height)
                                         .clipped()
                                     }
@@ -2973,13 +3080,16 @@ struct GoonedReelCell: View {
                                     allowTallScroll: false,
                                     maxPixelSize: 2048
                                 )
+                                .id("img_\(slideKey)")
                             }
                         }
+                        .id(slideKey)
                         .frame(width: size.width, height: size.height)
                         .clipped()
                         .tag(idx)
                     }
                 }
+                .id("album_\(gif.id)")
                 .tabViewStyle(.page(indexDisplayMode: .never))
                 .onChange(of: albumIndex) { _, newIdx in
                     guard albumItems.indices.contains(newIdx) else { return }
@@ -2997,7 +3107,6 @@ struct GoonedReelCell: View {
                     HStack(spacing: 10) {
                         Button {
                             if albumIndex > 0 {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.easeOut(duration: 0.2)) { albumIndex -= 1 }
                             }
                         } label: {
@@ -3013,7 +3122,6 @@ struct GoonedReelCell: View {
 
                         Button {
                             if albumIndex + 1 < albumItems.count {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.easeOut(duration: 0.2)) { albumIndex += 1 }
                             }
                         } label: {
@@ -3026,7 +3134,7 @@ struct GoonedReelCell: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .liquidGlassCapsule(tinted: tinted)
-                    .padding(.top, 114)
+                    .padding(.top, max(safeTop + 66, 120))
                 }
             }
             .frame(width: size.width, height: size.height)
@@ -3600,6 +3708,8 @@ struct PostMoreSheet: View {
     var onSelectOFCreator: (String, String) -> Void
     var onSelectPixivUser: (String, String) -> Void = { _, _ in }
     var onSelectFanboxCreator: (String, String) -> Void = { _, _ in }
+    var onSelectEromeUser: (String) -> Void = { _ in }
+    var onSelectRule34VideoArtist: (String) -> Void = { _ in }
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
@@ -3661,7 +3771,6 @@ struct PostMoreSheet: View {
                     let isSaved = offline.isDownloaded(gif)
                     let isSaving = offline.isDownloading(gif)
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         offline.toggleDownload(gif)
                     } label: {
                         HStack(spacing: 12) {
@@ -3731,6 +3840,10 @@ struct PostMoreSheet: View {
 
                     if let u = gif.author, !u.isEmpty {
                         let isFanbox = gif.id.hasPrefix("fanbox_") || (gif.subreddit?.lowercased() == "fanbox") || (gif.sourceUrl?.contains("fanbox.cc") == true)
+                        let isErome = gif.id.hasPrefix("lv_er_")
+                        let eromeAuthor = (isErome && u.caseInsensitiveCompare("Erome") != .orderedSame) ? u.replacingOccurrences(of: "@", with: "") : nil
+                        let r34vArtist = gif.isRule34VideoPost ? MediaMetaRegistry.creatorId(for: gif.id) : nil
+                        let canTapAuthor = !gif.isRule34VideoPost || (r34vArtist != nil && !(r34vArtist?.isEmpty ?? true))
                         HStack {
                             Button {
                                 if gif.isOnlyFansPost, let cid = gif.onlyFansCreatorId {
@@ -3745,14 +3858,18 @@ struct PostMoreSheet: View {
                                         if !cid.isEmpty { onSelectPixivUser(cid, u) }
                                     }
                                 } else if gif.isRule34VideoPost {
-                                    // Rule34Video has no rule34.xxx user: search
+                                    if let slug = r34vArtist, !slug.isEmpty {
+                                        onSelectRule34VideoArtist(slug)
+                                    }
                                 } else if gif.isRule34Post {
                                     if u.lowercased() != "rule34" && u.lowercased() != "rule34video" {
                                         onSelectRule34Tag(u.hasPrefix("user:") ? u : "user:\(u)")
                                     } else {
                                         onSelectRule34Tag("")
                                     }
-                                } else {
+                                } else if let eu = eromeAuthor {
+                                    onSelectEromeUser(eu)
+                                } else if !gif.isLongVideoPost {
                                     onSelectUser(u)
                                 }
                             } label: {
@@ -3761,22 +3878,26 @@ struct PostMoreSheet: View {
                                         if gif.isOnlyFansPost { return "OF  @\(u)" }
                                         if gif.isXPost { return "𝕏  @\(u)" }
                                         if gif.isPixivPost { return isFanbox ? "FANBOX · \(u)" : "Pixiv · \(u)" }
-                                        if gif.isRule34VideoPost { return "Rule34Video" }
+                                        if gif.isRule34VideoPost {
+                                            if let slug = r34vArtist, !slug.isEmpty { return "R34Video · @\(slug)" }
+                                            return "Rule34Video"
+                                        }
+                                        if let eu = eromeAuthor { return "Erome · @\(eu)" }
                                         // R8: Fix u/owner mislabeling on Rule34 posts
                                         if gif.isRule34Post { return "Uploader: \(u)" }
                                         return "u/\(u)"
                                     }()
                                     Text(labelText)
                                         .font(.headline)
-                                    if !gif.isRule34VideoPost {
+                                    if canTapAuthor && (!gif.isLongVideoPost || eromeAuthor != nil) {
                                         Image(systemName: "chevron.right")
                                             .font(.caption.bold())
                                     }
                                 }
                             }
                             Spacer()
-                            // R8: Do not follow Rule34 uploaders or Pixiv/FANBOX artists as Reddit users!
-                            if !gif.isRule34Post && !gif.isPixivPost {
+                            // R8: Do not follow Rule34 uploaders, Pixiv/FANBOX artists, or LongVideo sites as Reddit users!
+                            if !gif.isRule34Post && !gif.isPixivPost && !gif.isLongVideoPost {
                                 Button {
                                     store.toggleFollowAndSync(for: gif)
                                 } label: {

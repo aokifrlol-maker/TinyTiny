@@ -1643,10 +1643,10 @@ fun GoonedFollowsView(
 ) {
     val userData by UserStore.shared.data.collectAsState()
     val tinted = userData.settings.tintedGlass
-    var openOF by remember { mutableStateOf(true) }
-    var openX by remember { mutableStateOf(true) }
-    var openSubs by remember { mutableStateOf(true) }
-    var openRedditUsers by remember { mutableStateOf(true) }
+    var openOF by remember { mutableStateOf(false) }
+    var openX by remember { mutableStateOf(false) }
+    var openSubs by remember { mutableStateOf(false) }
+    var openRedditUsers by remember { mutableStateOf(false) }
 
     val hasAnyFollow = userData.followedOFCreators.isNotEmpty() || userData.followedXUsers.isNotEmpty() ||
         userData.followedSubreddits.isNotEmpty() || userData.followedUsers.isNotEmpty()
@@ -2089,7 +2089,6 @@ fun CreatorProfileGridView(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GoonedSettingsModal(
     onDismiss: () -> Unit,
@@ -2098,34 +2097,29 @@ fun GoonedSettingsModal(
     onConnectPixiv: () -> Unit = {},
     onSetupR34Key: () -> Unit
 ) {
-    val ctx = LocalContext.current
-    val activity = ctx as? FragmentActivity
     val userData by UserStore.shared.data.collectAsState()
     val tasteState by SmartTasteEngine.shared.state.collectAsState()
     val licStatus by LicenseManager.status.collectAsState()
+    val remoteFlags by LicenseManager.remoteSettingFlags.collectAsState()
     val latestAppVersion by LicenseManager.latestAppVersion.collectAsState()
     val diskUsage by OfflineManager.diskUsageText.collectAsState()
     val hasPasscode by AppState.hasPasscode.collectAsState()
     val requireOnOpen by AppState.requirePasscodeOnOpen.collectAsState()
     val tinted = userData.settings.tintedGlass
-    val scope = rememberCoroutineScope()
 
-    var syncMsg by remember { mutableStateOf<String?>(null) }
-    var proxyTestMsg by remember { mutableStateOf<String?>(null) }
-    var testingProxy by remember { mutableStateOf(false) }
     var cloudVaultCount by remember { mutableStateOf<Int?>(null) }
-    var vaultBackupMsg by remember { mutableStateOf<String?>(null) }
-    var backingUpVault by remember { mutableStateOf(false) }
-    var copiedKey by remember { mutableStateOf(false) }
     var showAlgoEditor by remember { mutableStateOf(false) }
     var showWipeSheet by remember { mutableStateOf(false) }
     var showPasscodeSetup by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         OfflineManager.refreshDiskUsage()
+        LicenseManager.fetchRemoteConfig()
         LicenseManager.verifySilently()
         LicenseManager.checkLatestAppVersion()
-        cloudVaultCount = OfflineManager.fetchCloudVaultCount()
+        if (LicenseManager.remoteSettingFlags.value["cloud_vault"] == true) {
+            cloudVaultCount = OfflineManager.fetchCloudVaultCount()
+        }
     }
 
     Box(
@@ -2151,7 +2145,6 @@ fun GoonedSettingsModal(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Subtle top drag handle
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterHorizontally)
@@ -2180,392 +2173,81 @@ fun GoonedSettingsModal(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-            val connectedCount = listOf(
-                userData.xSession.isConnected,
-                userData.redditSession.isConnected,
-                userData.pixivSession.isConnected
-            ).count { it }
+                SettingsConnectedAccountsCard(
+                    userData = userData,
+                    tinted = tinted,
+                    showR34ApiKey = remoteFlags["r34_api_key"] == true,
+                    onConnectX = onConnectX,
+                    onConnectReddit = onConnectReddit,
+                    onConnectPixiv = onConnectPixiv,
+                    onSetupR34Key = onSetupR34Key
+                )
 
-            // Connected Accounts (Collapsible Dropdown)
-            SettingsCard(
-                title = "Connected Accounts",
-                tinted = tinted,
-                subtitle = if (connectedCount > 0) "$connectedCount connected · X, Reddit, Pixiv, Rule34" else "X, Reddit, Pixiv & Rule34",
-                defaultExpanded = true
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    BrandLogoX(24.dp, connected = userData.xSession.isConnected)
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(if (userData.xSession.isConnected) "𝕏 (@${userData.xSession.displayHandle})" else "𝕏 Account", color = Color.White, fontWeight = FontWeight.Bold)
-                        Text(if (userData.xSession.isConnected) "Connected" else "Not connected", color = Theme.textSecondary, fontSize = 11.5.sp)
-                    }
-                    if (userData.xSession.isConnected) {
-                        TextButton(onClick = { UserStore.shared.disconnectX() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
-                    } else {
-                        TextButton(onClick = onConnectX) { Text("Connect", color = Theme.accentBright) }
-                    }
-                }
-                if (userData.xSession.isConnected) {
-                    SettingSwitch("Mix 𝕏 into For You", userData.xSession.mixIntoForYou) { v ->
-                        UserStore.shared.updateXSession(userData.xSession.copy(mixIntoForYou = v))
-                    }
-                }
-                HorizontalDivider(color = Theme.borderSubtle)
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    BrandLogoReddit(24.dp, connected = userData.redditSession.isConnected)
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(if (userData.redditSession.isConnected) "Reddit (u/${userData.redditSession.username})" else "Personal Reddit", color = Color.White, fontWeight = FontWeight.Bold)
-                        Text(if (userData.redditSession.isConnected) "Connected · Dedicated tab" else "Not connected", color = Theme.textSecondary, fontSize = 11.5.sp)
-                    }
-                    if (userData.redditSession.isConnected) {
-                        TextButton(onClick = { UserStore.shared.disconnectReddit() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
-                    } else {
-                        TextButton(onClick = onConnectReddit) { Text("Connect", color = Theme.accentBright) }
-                    }
-                }
-                if (userData.redditSession.isConnected) {
-                    SettingSwitch("Mix Personal Reddit into For You", userData.redditSession.mixIntoForYou) { v ->
-                        UserStore.shared.updateRedditSession(userData.redditSession.copy(mixIntoForYou = v))
-                    }
-                }
-                HorizontalDivider(color = Theme.borderSubtle)
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    BrandLogoPixiv(24.dp, connected = userData.pixivSession.isConnected)
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            if (userData.pixivSession.isConnected) "Pixiv & FANBOX (${userData.pixivSession.displayLabel})" else "Pixiv & FANBOX",
-                            color = Color.White,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            if (userData.pixivSession.isConnected) {
-                                buildString {
-                                    append("Connected")
-                                    if (userData.pixivSession.phpSessId.isNotEmpty()) append(" · R-18")
-                                    if (userData.pixivSession.fanboxSessId.isNotEmpty()) append(" · FANBOX")
-                                }
-                            } else "Not connected · Sign in for R-18 & FANBOX",
-                            color = Theme.textSecondary,
-                            fontSize = 11.5.sp
-                        )
-                    }
-                    if (userData.pixivSession.isConnected) {
-                        TextButton(onClick = { UserStore.shared.disconnectPixiv() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
-                    } else {
-                        TextButton(onClick = onConnectPixiv) { Text("Connect", color = Color(0xFF0096FA)) }
-                    }
-                }
-                if (userData.pixivSession.isConnected) {
-                    SettingSwitch("Mix Pixiv & FANBOX into For You", userData.pixivSession.mixIntoForYou) { v ->
-                        UserStore.shared.updatePixivSession(userData.pixivSession.copy(mixIntoForYou = v))
-                    }
-                }
-                HorizontalDivider(color = Theme.borderSubtle)
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    BrandLogoRule34(24.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Rule34.xxx API", color = Color.White, fontWeight = FontWeight.Bold)
-                        Text(
-                            if (userData.r34Credentials.hasCustomCredentials) "Custom key active" else "Built-in default active",
-                            color = Theme.textSecondary,
-                            fontSize = 11.5.sp
-                        )
-                    }
-                    TextButton(onClick = onSetupR34Key) { Text("Manage", color = Theme.accentBright) }
-                }
-                // R1: Rule34 AI Filter 3-state selector
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                    Text("Rule34 AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    listOf("hide" to "Hide AI", "all" to "All", "only" to "AI Only").forEach { (mode, lbl) ->
-                        val active = userData.r34AiFilterMode == mode
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted, active = active)
-                                .clickable { UserStore.shared.setR34AiFilterMode(mode) }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                    }
-                }
-            }
+                SettingsAlgorithmCard(
+                    userData = userData,
+                    tasteState = tasteState,
+                    tinted = tinted,
+                    onOpenAlgoEditor = { showAlgoEditor = true }
+                )
 
-            // Algorithm & For You Sources
-            SettingsCard(
-                title = "Algorithm & For You",
-                tinted = tinted,
-                subtitle = if (userData.settings.algorithmEnabled) "Smart Taste ON · ${userData.algorithm.boostedTags.size} boosted tags" else "Smart Taste OFF"
-            ) {
-                SettingSwitch("Smart Taste Algorithm", userData.settings.algorithmEnabled) { v ->
-                    UserStore.shared.updateSettings { it.copy(algorithmEnabled = v) }
-                }
-                Text(UserStore.shared.topTasteSummary, color = Theme.textSecondary, fontSize = 12.sp)
-                if (userData.algorithm.boostedTags.isNotEmpty()) {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        userData.algorithm.boostedTags.forEach { t ->
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .liquidGlassCapsule(tinted = true, active = true)
-                                    .clickable { UserStore.shared.removeBoostedTag(t) }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text("#$t ×", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    Button(
-                        onClick = { showAlgoEditor = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Tune Algorithm & Tags", fontSize = 12.5.sp, fontWeight = FontWeight.Bold) }
-                    OutlinedButton(onClick = { UserStore.shared.resetAlgorithm() }) {
-                        Text("Reset Taste", color = Color.White, fontSize = 12.sp)
-                    }
-                }
-                val fy = tasteState.sourceSettings
-                SettingSwitch("Reddit in For You", fy.includeReddit) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeReddit = v) } }
-                SettingSwitch("OnlyFans in For You", fy.includeOnlyFans) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeOnlyFans = v) } }
-                SettingSwitch("𝕏 in For You", fy.includeX) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeX = v) } }
-                SettingSwitch("Rule34 in For You", fy.includeRule34) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34 = v) } }
-                SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
-            }
+                SettingsAppearanceCard(
+                    userData = userData,
+                    tinted = tinted,
+                    showTintedGlass = remoteFlags["tinted_glass"] == true
+                )
 
-            SettingsCard(
-                title = "Home Screen Privacy",
-                tinted = tinted,
-                subtitle = "App icon & disguised launcher name"
-            ) {
-                LauncherAppearanceSettings()
-            }
+                SettingsPlaybackCard(
+                    userData = userData,
+                    tinted = tinted,
+                    remoteFlags = remoteFlags
+                )
 
-            // Playback & Appearance
-            SettingsCard(
-                title = "Playback & Display",
-                tinted = tinted,
-                subtitle = buildString {
-                    append(if (userData.settings.hd) "HD" else "SD")
-                    if (userData.settings.privacyMediaProxy) append(" · Proxy ON")
-                    if (userData.settings.autoScroll) append(" · Auto-Scroll")
-                }
-            ) {
-                SettingSwitch("HD Video Quality", userData.settings.hd) { v -> UserStore.shared.updateSettings { it.copy(hd = v) } }
-                SettingSwitch("Start Videos Muted", userData.settings.muted) { v -> UserStore.shared.updateSettings { it.copy(muted = v) } }
-                SettingSwitch("Auto-Scroll Videos", userData.settings.autoScroll) { v -> UserStore.shared.updateSettings { it.copy(autoScroll = v) } }
-                if (userData.settings.autoScroll) {
-                    Text("Auto-scroll delay: ${userData.settings.autoScrollDelay}s", color = Theme.textSecondary)
-                    Slider(value = userData.settings.autoScrollDelay.toFloat().coerceIn(3f, 30f),
-                        onValueChange = { value -> UserStore.shared.updateSettings { it.copy(autoScrollDelay = value.toInt()) } },
-                        valueRange = 3f..30f, steps = 26)
-                }
-                SettingSwitch("Play Videos to End (Auto-Scroll)", userData.settings.playVideosToEnd) { v -> UserStore.shared.updateSettings { it.copy(playVideosToEnd = v) } }
-                SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v, videoFitScreen = !v) } }
-                SettingSwitch("Tinted Crimson Glass", userData.settings.tintedGlass) { v -> UserStore.shared.updateSettings { it.copy(tintedGlass = v) } }
-                SettingSwitch("Data-Saver 720p Stream", userData.settings.dataSaverStream) { v -> UserStore.shared.updateSettings { it.copy(dataSaverStream = v) } }
-                SettingSwitch("Auto Data-Saver on Cellular", userData.settings.autoDataSaverOnCellular) { v -> UserStore.shared.updateSettings { it.copy(autoDataSaverOnCellular = v) } }
-                SettingSwitch("Privacy Media Proxy (Mask IP)", userData.settings.privacyMediaProxy) { v -> UserStore.shared.updateSettings { it.copy(privacyMediaProxy = v) } }
+                SettingsVaultSecurityCard(
+                    userData = userData,
+                    licStatus = licStatus,
+                    diskUsage = diskUsage,
+                    hasPasscode = hasPasscode,
+                    requireOnOpen = requireOnOpen,
+                    tinted = tinted,
+                    remoteFlags = remoteFlags,
+                    cloudVaultCount = cloudVaultCount,
+                    onCloudVaultCountUpdated = { cloudVaultCount = it },
+                    onDismiss = onDismiss,
+                    onOpenPasscodeSetup = { showPasscodeSetup = true },
+                    onOpenWipeSheet = { showWipeSheet = true }
+                )
+
+                // Compact Version Badge
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            if (testingProxy) return@OutlinedButton
-                            testingProxy = true
-                            proxyTestMsg = "Testing proxy..."
-                            scope.launch {
-                                proxyTestMsg = withContext(Dispatchers.IO) {
-                                    try {
-                                        val req = Request.Builder()
-                                            .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy-test")
-                                            .get()
-                                            .build()
-                                        FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
-                                            if (!resp.isSuccessful) return@withContext "Proxy unreachable (${resp.code})"
-                                            val json = JSONObject(resp.body?.string() ?: "{}")
-                                            val ip = json.optString("maskedIp", "").ifEmpty { "Unknown" }
-                                            val viaWarp = json.optBoolean("viaWarp", false)
-                                            if (viaWarp) "Masked IP: $ip · WARP" else "Masked IP: $ip · VPS"
-                                        }
-                                    } catch (_: Throwable) {
-                                        "Proxy test failed"
-                                    }
-                                }
-                                testingProxy = false
-                            }
-                        },
-                        enabled = !testingProxy,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text(if (testingProxy) "Testing..." else "Test Proxy", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    proxyTestMsg?.let { msg ->
-                        Text(msg, color = Theme.accentBright, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Visual AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    listOf(0 to "Off", 1 to "Balanced", 2 to "Strict").forEach { (level, lbl) ->
-                        val active = userData.settings.visualAIStrictness == level
-                        Box(
-                            modifier = Modifier
-                                .liquidGlassCapsule(tinted, active = active)
-                                .clickable { UserStore.shared.updateSettings { it.copy(visualAIStrictness = level) } }
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
-                    }
-                }
-            }
-
-            // Vault, Cloud Sync, License & Security
-            SettingsCard(
-                title = "Vault, Backup & Security",
-                tinted = tinted,
-                subtitle = "$diskUsage · ${if (hasPasscode) "PIN Locked" else "No PIN"}"
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Offline Vault Storage", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(diskUsage, color = Theme.textSecondary, fontSize = 12.sp)
-                    }
-                    TextButton(onClick = { OfflineManager.clearAllDownloads() }) { Text("Clear Vault", color = Color(0xFFFF6B6B)) }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Encrypted Cloud Vault", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        val vaultSub = vaultBackupMsg ?: cloudVaultCount?.let { "$it videos synced · AES-256" } ?: "Not synced yet"
-                        Text(vaultSub, color = Theme.textSecondary, fontSize = 12.sp)
-                    }
-                    TextButton(
-                        enabled = !backingUpVault,
-                        onClick = {
-                            if (backingUpVault) return@TextButton
-                            backingUpVault = true
-                            vaultBackupMsg = "Backing up..."
-                            scope.launch {
-                                val (ok, total) = OfflineManager.backupVaultToCloud()
-                                vaultBackupMsg = if (total == 0) "No local MP4s to back up" else "Backed up $ok / $total videos"
-                                cloudVaultCount = OfflineManager.fetchCloudVaultCount()
-                                backingUpVault = false
-                            }
-                        }
-                    ) {
-                        Text(if (backingUpVault) "Backing up..." else "Back Up to Cloud", color = Theme.accentBright, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Feed Rotation History", color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text("${userData.swipedTotal} swipes tracked", color = Theme.textSecondary, fontSize = 12.sp)
-                    }
-                    TextButton(onClick = { UserStore.shared.clearSeenHistory() }) { Text("Reset Seen", color = Theme.accentBright) }
-                }
-                HorizontalDivider(color = Theme.borderSubtle)
-                Text("License: ${licStatus.licenseKey.ifEmpty { "Not activated" }} · ${LicenseManager.expirySummary}", color = Theme.textSecondary, fontSize = 12.sp)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = {
-                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("License Key", licStatus.licenseKey))
-                            copiedKey = true
-                            scope.launch { delay(2000); copiedKey = false }
-                        },
-                        modifier = Modifier.weight(1f)
-                    ) { Text(if (copiedKey) "Copied!" else "Copy Key", color = Color.White, fontSize = 12.sp) }
-                    OutlinedButton(
-                        onClick = { scope.launch { LicenseManager.verifySilently() } },
-                        modifier = Modifier.weight(1f)
-                    ) { Text("Refresh", color = Color.White, fontSize = 12.sp) }
-                }
-                OutlinedButton(
-                    onClick = {
-                        onDismiss()
-                        LicenseManager.clearLicense()
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Switch License Key", color = Theme.accentBright, fontWeight = FontWeight.Bold, fontSize = 12.5.sp) }
-                Button(
-                    onClick = { scope.launch { syncMsg = "Syncing..."; syncMsg = LicenseManager.syncBidirectionalBackup() } },
-                    colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Sync Encrypted Cloud Backup", fontWeight = FontWeight.Bold) }
-                syncMsg?.let { Text(it, color = Theme.accentBright, fontSize = 12.sp) }
-
-                HorizontalDivider(color = Theme.borderSubtle)
-                SettingSwitch("Require Passcode on Open", requireOnOpen) { v ->
-                    if (v && !hasPasscode) showPasscodeSetup = true else AppState.setRequirePasscodeOnOpen(v)
-                }
-                if (Biometrics.available(ctx)) {
-                    SettingSwitch("Biometric Unlock", userData.settings.faceID) { v ->
-                        if (v && !hasPasscode) {
-                            showPasscodeSetup = true
-                        } else if (v) {
-                            Biometrics.authenticate(activity) { ok ->
-                                if (ok) UserStore.shared.updateSettings { it.copy(faceID = true) }
-                            }
-                        } else {
-                            UserStore.shared.updateSettings { it.copy(faceID = false) }
-                        }
-                    }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(onClick = { showPasscodeSetup = true }, modifier = Modifier.weight(1f)) {
-                        Text(if (hasPasscode) "Change Passcode" else "Set Passcode", color = Color.White, fontSize = 12.sp)
-                    }
-                    if (hasPasscode) {
-                        OutlinedButton(onClick = { AppState.removePasscodeKeepingData() }) {
-                            Text("Remove PIN", color = Color(0xFFFF6B6B), fontSize = 12.sp)
-                        }
-                    }
-                }
-                Button(
-                    onClick = { showWipeSheet = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C)),
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text("Selective Data Wipe", fontWeight = FontWeight.Bold) }
-            }
-
-            // Compact Version Badge
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
-                        .liquidGlassCapsule(tinted)
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "FapFeed v${BuildConfig.VERSION_NAME}",
-                        color = Theme.textSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (LicenseManager.hasNewerAppVersion(latestAppVersion)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
                         Text(
-                            text = "· Update available",
-                            color = Theme.accentBright,
+                            text = "FeedFap v${BuildConfig.VERSION_NAME}",
+                            color = Theme.textSecondary,
                             fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.SemiBold
                         )
+                        if (LicenseManager.hasNewerAppVersion(latestAppVersion)) {
+                            Text(
+                                text = "· Update available",
+                                color = Theme.accentBright,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
-            }
             }
         }
     }
@@ -2573,6 +2255,496 @@ fun GoonedSettingsModal(
     if (showAlgoEditor) AlgorithmEditorSheet(onDismiss = { showAlgoEditor = false })
     if (showWipeSheet) WipeDataSheet(onDismiss = { showWipeSheet = false })
     if (showPasscodeSetup) PasscodeSetupView(isOnboarding = false, isChanging = hasPasscode, onDone = { showPasscodeSetup = false })
+}
+
+@Composable
+private fun SettingsConnectedAccountsCard(
+    userData: UserData,
+    tinted: Boolean,
+    showR34ApiKey: Boolean,
+    onConnectX: () -> Unit,
+    onConnectReddit: () -> Unit,
+    onConnectPixiv: () -> Unit,
+    onSetupR34Key: () -> Unit
+) {
+    val connectedCount = listOf(
+        userData.xSession.isConnected,
+        userData.redditSession.isConnected,
+        userData.pixivSession.isConnected
+    ).count { it }
+
+    SettingsCard(
+        title = "Connected Accounts",
+        tinted = tinted,
+        subtitle = if (connectedCount > 0) "$connectedCount connected · X, Reddit, Pixiv, Rule34" else "X, Reddit, Pixiv & Rule34",
+        defaultExpanded = false
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            BrandLogoX(24.dp, connected = userData.xSession.isConnected)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(if (userData.xSession.isConnected) "𝕏 (@${userData.xSession.displayHandle})" else "𝕏 Account", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(if (userData.xSession.isConnected) "Connected" else "Not connected", color = Theme.textSecondary, fontSize = 11.5.sp)
+            }
+            if (userData.xSession.isConnected) {
+                TextButton(onClick = { UserStore.shared.disconnectX() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
+            } else {
+                TextButton(onClick = onConnectX) { Text("Connect", color = Theme.accentBright) }
+            }
+        }
+        if (userData.xSession.isConnected) {
+            SettingSwitch("Mix 𝕏 into For You", userData.xSession.mixIntoForYou) { v ->
+                UserStore.shared.updateXSession(userData.xSession.copy(mixIntoForYou = v))
+            }
+        }
+        HorizontalDivider(color = Theme.borderSubtle)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            BrandLogoReddit(24.dp, connected = userData.redditSession.isConnected)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(if (userData.redditSession.isConnected) "Reddit (u/${userData.redditSession.username})" else "Personal Reddit", color = Color.White, fontWeight = FontWeight.Bold)
+                Text(if (userData.redditSession.isConnected) "Connected · Dedicated tab" else "Not connected", color = Theme.textSecondary, fontSize = 11.5.sp)
+            }
+            if (userData.redditSession.isConnected) {
+                TextButton(onClick = { UserStore.shared.disconnectReddit() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
+            } else {
+                TextButton(onClick = onConnectReddit) { Text("Connect", color = Theme.accentBright) }
+            }
+        }
+        if (userData.redditSession.isConnected) {
+            SettingSwitch("Mix Personal Reddit into For You", userData.redditSession.mixIntoForYou) { v ->
+                UserStore.shared.updateRedditSession(userData.redditSession.copy(mixIntoForYou = v))
+            }
+        }
+        HorizontalDivider(color = Theme.borderSubtle)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            BrandLogoPixiv(24.dp, connected = userData.pixivSession.isConnected)
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    if (userData.pixivSession.isConnected) "Pixiv & FANBOX (${userData.pixivSession.displayLabel})" else "Pixiv & FANBOX",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    if (userData.pixivSession.isConnected) {
+                        buildString {
+                            append("Connected")
+                            if (userData.pixivSession.phpSessId.isNotEmpty()) append(" · R-18")
+                            if (userData.pixivSession.fanboxSessId.isNotEmpty()) append(" · FANBOX")
+                        }
+                    } else "Not connected · Sign in for R-18 & FANBOX",
+                    color = Theme.textSecondary,
+                    fontSize = 11.5.sp
+                )
+            }
+            if (userData.pixivSession.isConnected) {
+                TextButton(onClick = { UserStore.shared.disconnectPixiv() }) { Text("Disconnect", color = Color(0xFFFF6B6B)) }
+            } else {
+                TextButton(onClick = onConnectPixiv) { Text("Connect", color = Color(0xFF0096FA)) }
+            }
+        }
+        if (userData.pixivSession.isConnected) {
+            SettingSwitch("Mix Pixiv & FANBOX into For You", userData.pixivSession.mixIntoForYou) { v ->
+                UserStore.shared.updatePixivSession(userData.pixivSession.copy(mixIntoForYou = v))
+            }
+        }
+        if (showR34ApiKey) {
+            HorizontalDivider(color = Theme.borderSubtle)
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                BrandLogoRule34(24.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Rule34.xxx API", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        if (userData.r34Credentials.hasCustomCredentials) "Custom key active" else "Built-in default active",
+                        color = Theme.textSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+                TextButton(onClick = onSetupR34Key) { Text("Manage", color = Theme.accentBright) }
+            }
+        }
+        HorizontalDivider(color = Theme.borderSubtle)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Text("Rule34 AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            listOf("hide" to "Hide AI", "all" to "All", "only" to "AI Only").forEach { (mode, lbl) ->
+                val active = userData.r34AiFilterMode == mode
+                Box(
+                    modifier = Modifier
+                        .liquidGlassCapsule(tinted, active = active)
+                        .clickable { UserStore.shared.setR34AiFilterMode(mode) }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SettingsAlgorithmCard(
+    userData: UserData,
+    tasteState: TasteV2Data,
+    tinted: Boolean,
+    onOpenAlgoEditor: () -> Unit
+) {
+    SettingsCard(
+        title = "Algorithm & For You",
+        tinted = tinted,
+        subtitle = if (userData.settings.algorithmEnabled) "Smart Taste ON · ${userData.algorithm.boostedTags.size} boosted tags" else "Smart Taste OFF",
+        defaultExpanded = false
+    ) {
+        SettingSwitch("Smart Taste Algorithm", userData.settings.algorithmEnabled) { v ->
+            UserStore.shared.updateSettings { it.copy(algorithmEnabled = v) }
+        }
+        Text(UserStore.shared.topTasteSummary, color = Theme.textSecondary, fontSize = 12.sp)
+        if (userData.algorithm.boostedTags.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                userData.algorithm.boostedTags.forEach { t ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted = true, active = true)
+                            .clickable { UserStore.shared.removeBoostedTag(t) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("#$t ×", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = onOpenAlgoEditor,
+                colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+                modifier = Modifier.weight(1f)
+            ) { Text("Tune Algorithm & Tags", fontSize = 12.5.sp, fontWeight = FontWeight.Bold) }
+            OutlinedButton(onClick = { UserStore.shared.resetAlgorithm() }) {
+                Text("Reset Taste", color = Color.White, fontSize = 12.sp)
+            }
+        }
+        val fy = tasteState.sourceSettings
+        SettingSwitch("Reddit in For You", fy.includeReddit) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeReddit = v) } }
+        SettingSwitch("OnlyFans in For You", fy.includeOnlyFans) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeOnlyFans = v) } }
+        SettingSwitch("𝕏 in For You", fy.includeX) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeX = v) } }
+        SettingSwitch("Rule34 in For You", fy.includeRule34) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34 = v) } }
+        SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
+    }
+}
+
+@Composable
+private fun SettingsAppearanceCard(
+    userData: UserData,
+    tinted: Boolean,
+    showTintedGlass: Boolean
+) {
+    val activePreset = Theme.activePreset
+    SettingsCard(
+        title = "Appearance",
+        tinted = tinted,
+        subtitle = "Accent color · ${activePreset.name}",
+        defaultExpanded = false
+    ) {
+        Text("Accent Color", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Theme.accentPresets.forEach { preset ->
+                val selected = preset.hex.equals(userData.settings.accentColorHex, ignoreCase = true)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.clickable {
+                        UserStore.shared.updateSettings { it.copy(accentColorHex = preset.hex) }
+                    }
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(preset.color)
+                            .border(
+                                width = if (selected) 2.5.dp else 1.dp,
+                                color = if (selected) Color.White else Color.White.copy(alpha = 0.25f),
+                                shape = CircleShape
+                            )
+                    ) {
+                        if (selected) {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = preset.name,
+                                tint = if (preset.hex.equals("#E4E4E7", true)) Color.Black else Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        preset.name.substringBefore(" "),
+                        color = if (selected) Theme.textPrimary else Theme.textMuted,
+                        fontSize = 10.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                    )
+                }
+            }
+        }
+        if (showTintedGlass) {
+            HorizontalDivider(color = Theme.borderSubtle)
+            SettingSwitch("Tinted Crimson Glass", userData.settings.tintedGlass) { v ->
+                UserStore.shared.updateSettings { it.copy(tintedGlass = v) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPlaybackCard(
+    userData: UserData,
+    tinted: Boolean,
+    remoteFlags: Map<String, Boolean>
+) {
+    val scope = rememberCoroutineScope()
+    var proxyTestMsg by remember { mutableStateOf<String?>(null) }
+    var testingProxy by remember { mutableStateOf(false) }
+
+    SettingsCard(
+        title = "Playback & Display",
+        tinted = tinted,
+        subtitle = buildString {
+            append(if (userData.settings.hd) "HD" else "SD")
+            if (remoteFlags["privacy_proxy"] == true && userData.settings.privacyMediaProxy) append(" · Proxy ON")
+            if (remoteFlags["auto_scroll"] == true && userData.settings.autoScroll) append(" · Auto-Scroll")
+        },
+        defaultExpanded = false
+    ) {
+        SettingSwitch("HD Video Quality", userData.settings.hd) { v -> UserStore.shared.updateSettings { it.copy(hd = v) } }
+        SettingSwitch("Start Videos Muted", userData.settings.muted) { v -> UserStore.shared.updateSettings { it.copy(muted = v) } }
+        SettingSwitch("Fill Screen (Portrait)", userData.settings.fillScreen) { v -> UserStore.shared.updateSettings { it.copy(fillScreen = v, videoFitScreen = !v) } }
+
+        if (remoteFlags["auto_scroll"] == true) {
+            SettingSwitch("Auto-Scroll Videos", userData.settings.autoScroll) { v -> UserStore.shared.updateSettings { it.copy(autoScroll = v) } }
+            if (userData.settings.autoScroll) {
+                Text("Auto-scroll delay: ${userData.settings.autoScrollDelay}s", color = Theme.textSecondary)
+                Slider(
+                    value = userData.settings.autoScrollDelay.toFloat().coerceIn(3f, 30f),
+                    onValueChange = { value -> UserStore.shared.updateSettings { it.copy(autoScrollDelay = value.toInt()) } },
+                    valueRange = 3f..30f,
+                    steps = 26
+                )
+            }
+            SettingSwitch("Play Videos to End (Auto-Scroll)", userData.settings.playVideosToEnd) { v -> UserStore.shared.updateSettings { it.copy(playVideosToEnd = v) } }
+        }
+
+        if (remoteFlags["data_saver"] == true) {
+            SettingSwitch("Data-Saver 720p Stream", userData.settings.dataSaverStream) { v -> UserStore.shared.updateSettings { it.copy(dataSaverStream = v) } }
+            SettingSwitch("Auto Data-Saver on Cellular", userData.settings.autoDataSaverOnCellular) { v -> UserStore.shared.updateSettings { it.copy(autoDataSaverOnCellular = v) } }
+        }
+
+        if (remoteFlags["privacy_proxy"] == true) {
+            SettingSwitch("Privacy Media Proxy (Mask IP)", userData.settings.privacyMediaProxy) { v -> UserStore.shared.updateSettings { it.copy(privacyMediaProxy = v) } }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (testingProxy) return@OutlinedButton
+                        testingProxy = true
+                        proxyTestMsg = "Testing proxy..."
+                        scope.launch {
+                            proxyTestMsg = withContext(Dispatchers.IO) {
+                                try {
+                                    val req = Request.Builder()
+                                        .url("${LicenseManager.DEFAULT_SERVER_URL}/v1/media/proxy-test")
+                                        .get()
+                                        .build()
+                                    FapFeedApplication.sharedHttpClient.newCall(req).execute().use { resp ->
+                                        if (!resp.isSuccessful) return@withContext "Proxy unreachable (${resp.code})"
+                                        val json = JSONObject(resp.body?.string() ?: "{}")
+                                        val ip = json.optString("maskedIp", "").ifEmpty { "Unknown" }
+                                        val viaWarp = json.optBoolean("viaWarp", false)
+                                        if (viaWarp) "Masked IP: $ip · WARP" else "Masked IP: $ip · VPS"
+                                    }
+                                } catch (_: Throwable) {
+                                    "Proxy test failed"
+                                }
+                            }
+                            testingProxy = false
+                        }
+                    },
+                    enabled = !testingProxy,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text(if (testingProxy) "Testing..." else "Test Proxy", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+                proxyTestMsg?.let { msg ->
+                    Text(msg, color = Theme.accentBright, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                }
+            }
+        }
+
+        if (remoteFlags["visual_ai"] == true) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Visual AI Filter", color = Theme.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                listOf(0 to "Off", 1 to "Balanced", 2 to "Strict").forEach { (level, lbl) ->
+                    val active = userData.settings.visualAIStrictness == level
+                    Box(
+                        modifier = Modifier
+                            .liquidGlassCapsule(tinted, active = active)
+                            .clickable { UserStore.shared.updateSettings { it.copy(visualAIStrictness = level) } }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) { Text(lbl, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsVaultSecurityCard(
+    userData: UserData,
+    licStatus: LicenseStatus,
+    diskUsage: String,
+    hasPasscode: Boolean,
+    requireOnOpen: Boolean,
+    tinted: Boolean,
+    remoteFlags: Map<String, Boolean>,
+    cloudVaultCount: Int?,
+    onCloudVaultCountUpdated: (Int?) -> Unit,
+    onDismiss: () -> Unit,
+    onOpenPasscodeSetup: () -> Unit,
+    onOpenWipeSheet: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val activity = ctx as? FragmentActivity
+    val scope = rememberCoroutineScope()
+    var syncMsg by remember { mutableStateOf<String?>(null) }
+    var vaultBackupMsg by remember { mutableStateOf<String?>(null) }
+    var backingUpVault by remember { mutableStateOf(false) }
+    var copiedKey by remember { mutableStateOf(false) }
+
+    SettingsCard(
+        title = "Vault, Backup & Security",
+        tinted = tinted,
+        subtitle = "$diskUsage · ${if (hasPasscode) "PIN Locked" else "No PIN"}",
+        defaultExpanded = false
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Offline Vault Storage", color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(diskUsage, color = Theme.textSecondary, fontSize = 12.sp)
+            }
+            TextButton(onClick = { OfflineManager.clearAllDownloads() }) { Text("Clear Vault", color = Color(0xFFFF6B6B)) }
+        }
+        if (remoteFlags["cloud_vault"] == true) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Encrypted Cloud Vault", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    val vaultSub = vaultBackupMsg ?: cloudVaultCount?.let { "$it videos synced · AES-256" } ?: "Not synced yet"
+                    Text(vaultSub, color = Theme.textSecondary, fontSize = 12.sp)
+                }
+                TextButton(
+                    enabled = !backingUpVault,
+                    onClick = {
+                        if (backingUpVault) return@TextButton
+                        backingUpVault = true
+                        vaultBackupMsg = "Backing up..."
+                        scope.launch {
+                            val (ok, total) = OfflineManager.backupVaultToCloud()
+                            vaultBackupMsg = if (total == 0) "No local MP4s to back up" else "Backed up $ok / $total videos"
+                            onCloudVaultCountUpdated(OfflineManager.fetchCloudVaultCount())
+                            backingUpVault = false
+                        }
+                    }
+                ) {
+                    Text(if (backingUpVault) "Backing up..." else "Back Up to Cloud", color = Theme.accentBright, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+        if (remoteFlags["feed_rotation"] == true) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Feed Rotation History", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("${userData.swipedTotal} swipes tracked", color = Theme.textSecondary, fontSize = 12.sp)
+                }
+                TextButton(onClick = { UserStore.shared.clearSeenHistory() }) { Text("Reset Seen", color = Theme.accentBright) }
+            }
+        }
+        HorizontalDivider(color = Theme.borderSubtle)
+        Text("License: ${licStatus.licenseKey.ifEmpty { "Not activated" }} · ${LicenseManager.expirySummary}", color = Theme.textSecondary, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("License Key", licStatus.licenseKey))
+                    copiedKey = true
+                    scope.launch { delay(2000); copiedKey = false }
+                },
+                modifier = Modifier.weight(1f)
+            ) { Text(if (copiedKey) "Copied!" else "Copy Key", color = Color.White, fontSize = 12.sp) }
+            OutlinedButton(
+                onClick = { scope.launch { LicenseManager.verifySilently() } },
+                modifier = Modifier.weight(1f)
+            ) { Text("Refresh", color = Color.White, fontSize = 12.sp) }
+        }
+        OutlinedButton(
+            onClick = {
+                onDismiss()
+                LicenseManager.clearLicense()
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Switch License Key", color = Theme.accentBright, fontWeight = FontWeight.Bold, fontSize = 12.5.sp) }
+        Button(
+            onClick = { scope.launch { syncMsg = "Syncing..."; syncMsg = LicenseManager.syncBidirectionalBackup() } },
+            colors = ButtonDefaults.buttonColors(containerColor = Theme.accent),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Sync Encrypted Cloud Backup", fontWeight = FontWeight.Bold) }
+        syncMsg?.let { Text(it, color = Theme.accentBright, fontSize = 12.sp) }
+
+        HorizontalDivider(color = Theme.borderSubtle)
+        SettingSwitch("Require Passcode on Open", requireOnOpen) { v ->
+            if (v && !hasPasscode) onOpenPasscodeSetup() else AppState.setRequirePasscodeOnOpen(v)
+        }
+        if (Biometrics.available(ctx)) {
+            SettingSwitch("Biometric Unlock", userData.settings.faceID) { v ->
+                if (v && !hasPasscode) {
+                    onOpenPasscodeSetup()
+                } else if (v) {
+                    Biometrics.authenticate(activity) { ok ->
+                        if (ok) UserStore.shared.updateSettings { it.copy(faceID = true) }
+                    }
+                } else {
+                    UserStore.shared.updateSettings { it.copy(faceID = false) }
+                }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = onOpenPasscodeSetup, modifier = Modifier.weight(1f)) {
+                Text(if (hasPasscode) "Change Passcode" else "Set Passcode", color = Color.White, fontSize = 12.sp)
+            }
+            if (hasPasscode) {
+                OutlinedButton(onClick = { AppState.removePasscodeKeepingData() }) {
+                    Text("Remove PIN", color = Color(0xFFFF6B6B), fontSize = 12.sp)
+                }
+            }
+        }
+        Button(
+            onClick = onOpenWipeSheet,
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB91C1C)),
+            modifier = Modifier.fillMaxWidth()
+        ) { Text("Selective Data Wipe", fontWeight = FontWeight.Bold) }
+    }
 }
 
 @Composable

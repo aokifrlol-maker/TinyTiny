@@ -494,7 +494,6 @@ struct PasscodePad: View {
         case "del":
             Button {
                 if !code.isEmpty {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     code.removeLast()
                 }
             } label: {
@@ -508,7 +507,6 @@ struct PasscodePad: View {
         default:
             Button {
                 guard code.count < 4 else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 code.append(key)
                 if code.count == 4 {
                     let c = code
@@ -622,7 +620,6 @@ struct AgeGateView: View {
 
                 VStack(spacing: 14) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
                             app.ageConfirmed = true
                         }
@@ -726,7 +723,6 @@ struct WelcomeOnboardingView: View {
                     Spacer()
                     if page < 3 {
                         Button("Skip") {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             onContinue()
                         }
                         .font(.system(size: 13.5, weight: .semibold))
@@ -833,7 +829,6 @@ struct WelcomeOnboardingView: View {
             Spacer()
 
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation { page = 1 }
             } label: {
                 HStack(spacing: 8) {
@@ -894,7 +889,6 @@ struct WelcomeOnboardingView: View {
             Spacer()
 
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation { page = 2 }
             } label: {
                 Text("How it works")
@@ -949,7 +943,6 @@ struct WelcomeOnboardingView: View {
             Spacer()
 
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation { page = 3 }
             } label: {
                 Text("Almost done")
@@ -997,7 +990,6 @@ struct WelcomeOnboardingView: View {
             Spacer()
 
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 onContinue()
             } label: {
                 Text("Enter License Key")
@@ -1108,7 +1100,6 @@ struct PasscodeSetupView: View {
 
             if mode == .create {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     app.skipPasscodeOnOnboarding()
                 } label: {
                     Text("Skip Passcode")
@@ -1155,7 +1146,6 @@ struct PasscodeSetupView: View {
         case .confirm:
             if c == first {
                 Passcode.set(c)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 if mode == .create && Biometrics.available { askFaceID = true } else { finish() }
             } else {
                 step = .enter
@@ -1167,7 +1157,6 @@ struct PasscodeSetupView: View {
     private func fail(_ msg: String) {
         message = msg
         shakes += 1
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
     }
 
     private func finish() {
@@ -1257,7 +1246,6 @@ struct LockView: View {
             app.unlock()
         } else {
             shakes += 1
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
             let lockSec = Passcode.recordFailure()
             if lockSec > 0 {
                 message = "Too many attempts. Wait \(lockSec) seconds."

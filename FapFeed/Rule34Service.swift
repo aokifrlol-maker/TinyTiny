@@ -186,7 +186,6 @@ enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
     case all
     case r34Video = "r34video"
     case videos
-    case animated
     case images
     case savedTags
 
@@ -197,7 +196,6 @@ enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
         case .all: return "All"
         case .r34Video: return "R34Video"
         case .videos: return "Videos"
-        case .animated: return "Animated"
         case .images: return "Images"
         case .savedTags: return "Saved"
         }
@@ -208,7 +206,6 @@ enum Rule34SubChannel: String, CaseIterable, Identifiable, Hashable {
         case .all: return "sparkles"
         case .r34Video: return "film.fill"
         case .videos: return "play.rectangle.fill"
-        case .animated: return "waveform.path"
         case .images: return "photo.fill"
         case .savedTags: return "bookmark.fill"
         }
@@ -436,10 +433,6 @@ actor Rule34API {
             }
             let next = merged.isEmpty ? r34Resp.after : "\(page + 1)"
             return GoonedFeedResponse(posts: merged, after: next)
-
-        case .animated:
-            let animQuery = cleanQuery.isEmpty ? "animated" : "\(cleanQuery) animated"
-            return await fetchFeed(tag: animQuery, sort: sort, after: after, credentials: credentials)
 
         case .images:
             let imgQuery = cleanQuery.isEmpty ? "-animated -video" : "\(cleanQuery) -animated -video"
@@ -1175,7 +1168,16 @@ actor Rule34VideoAPI {
         if let streams = response?["streams"] as? [String],
            let best = streams.compactMap({ URL(string: $0) }).first(where: { $0.scheme == "https" }) {
             resolvedCache[post.id] = (best, Date())
-            MediaMetaRegistry.register(postId: post.id, extraVideoURLs: streams)
+            let artistSlug: String? = (response?["artist"] as? String)
+                ?? (response?["model"] as? String)
+                ?? (response?["models"] as? [String])?.first
+            let cleanSlug = artistSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+            MediaMetaRegistry.register(
+                postId: post.id,
+                extraVideoURLs: streams,
+                creatorId: (cleanSlug?.isEmpty == false) ? cleanSlug : nil,
+                creatorName: (cleanSlug?.isEmpty == false) ? cleanSlug : nil
+            )
             return best
         }
         do {
@@ -1220,6 +1222,15 @@ actor Rule34VideoAPI {
                     if uLower.contains("preview") || uLower.contains("trailer") { continue }
                     let q = parseQuality(label: "", url: u)
                     candidates.append((q, u))
+                }
+            }
+
+            // Extract primary artist/model slug from rule34video.com/models/<slug>/
+            if let modelSlug = firstCapture(#"https?://rule34video\.com/models/([^/"']+)/"#, in: html)
+                ?? firstCapture(#"href="/models/([^/"']+)/""#, in: html) {
+                let cleanSlug = modelSlug.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanSlug.isEmpty {
+                    MediaMetaRegistry.register(postId: post.id, creatorId: cleanSlug, creatorName: cleanSlug)
                 }
             }
 
@@ -1426,7 +1437,6 @@ struct Rule34KeySheet: View {
                         Spacer()
                         if store.data.r34Credentials.hasCustomCredentials {
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 store.data.r34Credentials.resetToDefault()
                                 userId = ""
                                 apiKey = ""
@@ -1464,14 +1474,10 @@ struct Rule34KeySheet: View {
                                 let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if cleanUid.isEmpty && cleanKey.isEmpty {
                                     store.data.r34Credentials.resetToDefault()
-                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     dismiss()
                                 } else if !cleanUid.isEmpty && !cleanKey.isEmpty {
                                     store.data.r34Credentials.setCustom(userId: cleanUid, apiKey: cleanKey)
-                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     dismiss()
-                                } else {
-                                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
                                 }
                             } label: {
                                 Text(userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Use Default API" : "Save Custom API")
@@ -1566,7 +1572,6 @@ struct Rule34AccountWebView: UIViewRepresentable {
                 DispatchQueue.main.async {
                     self.userId = uid
                     self.apiKey = key
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
             }
         }

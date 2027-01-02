@@ -986,6 +986,59 @@ async function buildAllKeysPage(env, filter = "all", page = 1) {
   return { text, keyboard };
 }
 
+const REMOTE_SETTING_CATALOG = [
+  { key: "privacy_proxy", label: "Privacy Media Proxy & Test Proxy" },
+  { key: "visual_ai", label: "Visual AI Filter" },
+  { key: "data_saver", label: "Data-Saver & Cellular Quality" },
+  { key: "auto_scroll", label: "Auto-Scroll & Play-to-End" },
+  { key: "cloud_vault", label: "Manual Cloud Vault Backup" },
+  { key: "feed_rotation", label: "Feed Rotation / Reset Seen" },
+  { key: "r34_api_key", label: "Custom Rule34 API Key" },
+  { key: "tinted_glass", label: "Tinted Glass Style" },
+];
+
+async function getRemoteSettingFlags(env) {
+  const defaults = {};
+  for (const item of REMOTE_SETTING_CATALOG) defaults[item.key] = false;
+  try {
+    const raw = await env.LICENSES.get("cfg:setting_flags:v1");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        for (const item of REMOTE_SETTING_CATALOG) {
+          defaults[item.key] = Boolean(parsed[item.key]);
+        }
+      }
+    }
+  } catch {}
+  return defaults;
+}
+
+function buildEnableSettingsKeyboard(flags) {
+  const rows = REMOTE_SETTING_CATALOG.map((item) => [
+    {
+      text: `${flags[item.key] ? "✅" : "❌"} ${item.label}`,
+      callback_data: `enable:${item.key}`,
+    },
+  ]);
+  rows.push([
+    { text: "✅ Enable All", callback_data: "enable:__all_on" },
+    { text: "❌ Hide All", callback_data: "enable:__all_off" },
+  ]);
+  rows.push([{ text: "🏠 Back to Menu", callback_data: "menu:home" }]);
+  return { inline_keyboard: rows };
+}
+
+function buildEnableSettingsText(flags) {
+  const enabledCount = REMOTE_SETTING_CATALOG.filter((i) => flags[i.key]).length;
+  return [
+    "<b>⚙️ Remote App Settings Visibility</b>",
+    `Currently visible to users: <b>${enabledCount} / ${REMOTE_SETTING_CATALOG.length}</b>`,
+    "",
+    "Tap any setting below to toggle whether regular users see it in Settings (takes effect <b>instantly</b> without an app update):",
+  ].join("\n");
+}
+
 async function handleTelegramUpdate(env, update) {
   if (update?.callback_query) {
     const cq = update.callback_query;
@@ -1141,6 +1194,22 @@ async function handleTelegramUpdate(env, update) {
         await answerCallbackQuery(env, cq.id);
         return new Response("ok");
       }
+    }
+
+    if (parts[0] === "enable" && chatId && msgId) {
+      const targetKey = parts[1] || "";
+      const flags = await getRemoteSettingFlags(env);
+      if (targetKey === "__all_on") {
+        for (const item of REMOTE_SETTING_CATALOG) flags[item.key] = true;
+      } else if (targetKey === "__all_off") {
+        for (const item of REMOTE_SETTING_CATALOG) flags[item.key] = false;
+      } else if (targetKey in flags) {
+        flags[targetKey] = !flags[targetKey];
+      }
+      await env.LICENSES.put("cfg:setting_flags:v1", JSON.stringify(flags));
+      await editTelegramMessage(env, chatId, msgId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
+      await answerCallbackQuery(env, cq.id, "Updated live for all users!");
+      return new Response("ok");
     }
 
     if (parts[0] === "gen" && chatId && msgId) {
@@ -2007,6 +2076,12 @@ async function handleTelegramUpdate(env, update) {
         `Seedr <code>/Watchit/</code> is ready (${res.total} video${res.total === 1 ? "" : "s"} tracked, no new uploads).`
       );
     }
+    return new Response("ok");
+  }
+
+  if (cmd === "/enable") {
+    const flags = await getRemoteSettingFlags(env);
+    await sendTelegram(env, chatId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
     return new Response("ok");
   }
 
@@ -4051,13 +4126,25 @@ export default {
       });
     }
 
+    if (request.method === "GET" && path === "/v1/app/config") {
+      const [cfg, settingFlags] = await Promise.all([getRemoteConfig(env), getRemoteSettingFlags(env)]);
+      return json({
+        ok: true,
+        settingFlags,
+        announcement: cfg.announcement || null,
+        maintenance: cfg.maintenance || null,
+        minVersion: cfg.minVersion || null,
+      });
+    }
+
     if (request.method === "GET" && path === "/v1/app/latest") {
-      const cfg = await getRemoteConfig(env);
+      const [cfg, settingFlags] = await Promise.all([getRemoteConfig(env), getRemoteSettingFlags(env)]);
       return json({
         ok: true,
         latestVersion: "2.4.0",
         minVersion: cfg.minVersion || null,
-        releaseNotes: "v2.4.0: Rule34 scroll/pagination fixes, Rule34Video playback fix, Pixiv & FANBOX work without VPS, Instagram removed.",
+        settingFlags,
+        releaseNotes: "v2.4.0: FeedFap icon & rename, editable accent colors, Zen fullscreen mode, remote Settings flags, Erome & Rule34Video profiles.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
         altstoreSourceUrl: `${getPublicBaseUrl(env) || url.origin}/apps.json`,

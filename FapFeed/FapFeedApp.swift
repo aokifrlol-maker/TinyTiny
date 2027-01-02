@@ -51,7 +51,7 @@ struct FapFeedApp: App {
                 .environmentObject(app)
                 .environmentObject(store)
                 .preferredColorScheme(.dark)
-                .tint(Theme.accent)
+                .tint(Theme.color(forHex: store.data.settings.accentColorHex))
         }
     }
 }
@@ -126,6 +126,7 @@ struct RootView: View {
         .animation(.spring(response: 0.45, dampingFraction: 0.86), value: app.passcodeChoiceCompleted)
         .animation(.easeInOut(duration: 0.2), value: app.isLocked)
         .task {
+            await license.fetchRemoteConfig()
             if license.status.isActivated && !license.status.isExpiredOrRevoked {
                 await license.verifySilently()
                 app.licenseActivated = license.isValidAccess
@@ -444,6 +445,12 @@ struct GoonedMainShell: View {
                 onSelectFanboxCreator: { cid, name in
                     selectFeed(.fanboxCreator(cid, name))
                 },
+                onSelectEromeUser: { u in
+                    selectFeed(.eromeUser(u))
+                },
+                onSelectRule34VideoArtist: { slug in
+                    selectFeed(.rule34Sub(.r34Video, slug))
+                },
                 onConnectX: {
                     pendingFeedAfterLogin = activeModel.source.isXFeed ? activeModel.source : .xForYou
                     showXLoginSheet = true
@@ -486,7 +493,7 @@ struct GoonedMainShell: View {
                             r34GridMode = false
                         }
                     }
-                    .padding(.top, showR34FilterBar ? 235 : 108)
+                    .padding(.top, showR34FilterBar ? 196 : 108)
                 }
                 .opacity(r34GridMode ? 1 : 0)
                 .allowsHitTesting(r34GridMode)
@@ -690,7 +697,6 @@ struct GoonedMainShell: View {
                             DragGesture(minimumDistance: 12)
                                 .onEnded { val in
                                     if val.translation.height > 16 && activeTab == .home {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
                                             store.data.settings.controlsCollapsed = true
                                         }
@@ -887,7 +893,6 @@ struct GoonedMainShell: View {
     }
 
     private func popCustomFeed() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if let prev = customBackStack.popLast() {
             if prev.channel == .custom {
                 customModel.switchSource(
@@ -921,9 +926,11 @@ struct GoonedMainShell: View {
 
     private func isCreatorProfileSource(_ src: FeedSource) -> Bool {
         switch src {
-        case .user, .xUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator:
+        case .user, .xUser, .ofCreator, .subreddit, .pixivUser, .fanboxCreator, .eromeUser:
             return true
         case .rule34(let tag):
+            return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .rule34Sub(.r34Video, let tag):
             return !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         default:
             return false
@@ -1158,7 +1165,6 @@ struct GoonedMainShell: View {
         // Swipe right (dx > 0) moves backward
         let nextIdx = dx < 0 ? cur + 1 : cur - 1
         guard channels.indices.contains(nextIdx) else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let target = channels[nextIdx]
         if target.isXFeed {
             selectXFeedOrLogin(target)
@@ -1176,7 +1182,6 @@ struct GoonedMainShell: View {
             HStack(spacing: 8) {
                 // Left: Search Circle Button
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     activeTab = .browse
                 } label: {
                     Image(systemName: "magnifyingglass")
@@ -1198,7 +1203,6 @@ struct GoonedMainShell: View {
 
                 // Right: Gear Settings Circle Button
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showSettingsModal = true
                 } label: {
                     Image(systemName: "gearshape")
@@ -1398,7 +1402,6 @@ struct GoonedMainShell: View {
 
     private func textChannelButton(id: Int, title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             VStack(spacing: 3) {
@@ -1423,7 +1426,6 @@ struct GoonedMainShell: View {
         @ViewBuilder label: () -> Content
     ) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             label()
@@ -1466,7 +1468,6 @@ struct GoonedMainShell: View {
                     ForEach(options) { filter in
                         let active = followingPlatformFilter == filter
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             followingPlatformFilter = filter
                             slotPostIDs[.following] = nil
                             followingModel.setFollowingPlatformFilter(filter)
@@ -1502,7 +1503,6 @@ struct GoonedMainShell: View {
             ForEach(TasteSessionMode.allCases) { mode in
                 let active = taste.sessionMode == mode
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     taste.sessionMode = mode
                     forYouModel.rerankUnviewedTail()
                 } label: {
@@ -1531,7 +1531,6 @@ struct GoonedMainShell: View {
                         ForEach(Rule34SubChannel.allCases) { sub in
                             let active = r34SubChannel == sub
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 r34SubChannel = sub
                                 slotPostIDs[.rule34] = nil
                                 r34Model.switchSource(.rule34Sub(sub, r34Query))
@@ -1557,7 +1556,6 @@ struct GoonedMainShell: View {
 
                 // R6: In-section Tag Search & Filter toggle (pinned neatly on right)
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                         showR34FilterBar.toggle()
                     }
@@ -1572,7 +1570,6 @@ struct GoonedMainShell: View {
 
                 // R7: Feed <-> Grid toggle pinned neatly on right
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         r34GridMode.toggle()
                     }
@@ -1610,7 +1607,6 @@ struct GoonedMainShell: View {
                     ForEach(PixivSubChannel.allCases) { sub in
                         let active = pixivSubChannel == sub
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             pixivSubChannel = sub
                             slotPostIDs[.pixiv] = nil
                             pixivModel.switchSource(.pixivSub(sub, ""))
@@ -1636,7 +1632,6 @@ struct GoonedMainShell: View {
 
             if !store.data.pixivSession.isConnected {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     pendingFeedAfterLogin = .pixivSub(pixivSubChannel, "")
                     showPixivLoginSheet = true
                 } label: {
@@ -1663,7 +1658,6 @@ struct GoonedMainShell: View {
                 ForEach(items, id: \.1) { src, label, chan in
                     let active = activeChannel == chan
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onSelect(src)
                     } label: {
                         Text(label)
@@ -1722,7 +1716,6 @@ struct GoonedMainShell: View {
     private func dockButton(tab: GoonedDockTab, icon: String, activeIcon: String) -> some View {
         let isSelected = activeTab == tab
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             if isSelected && tab == .home {
                 if activeChannel == .forYou {
                     slotPostIDs[.forYou] = nil

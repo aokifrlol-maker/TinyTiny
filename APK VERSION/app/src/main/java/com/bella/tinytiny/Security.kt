@@ -478,7 +478,6 @@ fun PasscodeSetupView(
     val shakeOffset = remember { Animatable(0f) }
 
     fun triggerShake() {
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         scope.launch {
             for (dx in listOf(-14f, 14f, -10f, 10f, -5f, 0f)) {
                 shakeOffset.animateTo(dx, tween(40))
@@ -647,7 +646,6 @@ fun LockView() {
                                     AppState.unlock()
                                 } else {
                                     code = ""
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     for (dx in listOf(-14f, 14f, -10f, 10f, -5f, 0f)) {
                                         shakeOffset.animateTo(dx, tween(40))
                                     }
@@ -800,16 +798,12 @@ private fun PasscodePadScreen(
 
 @Composable
 private fun PadButton(label: String, onClick: () -> Unit) {
-    val haptic = LocalHapticFeedback.current
     Box(
         modifier = Modifier
             .size(72.dp)
             .clip(CircleShape)
             .liquidGlassCircle()
-            .clickable {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                onClick()
-            },
+            .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
         Text(label, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)

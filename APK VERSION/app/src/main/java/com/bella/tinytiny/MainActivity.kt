@@ -199,7 +199,7 @@ fun RootView() {
                 if (!LicenseManager.isAdmin && maint != null) {
                     RemoteGateOverlay("Maintenance", maint, Icons.Default.Build, userData.settings.tintedGlass) { LicenseManager.verifySilently() }
                 } else if (!LicenseManager.isAdmin && LicenseManager.isUpdateRequired) {
-                    RemoteGateOverlay("Update Required", "Please install FapFeed v${remoteConfig?.minVersion ?: ""} or newer.", Icons.Default.SystemUpdate, userData.settings.tintedGlass) {
+                    RemoteGateOverlay("Update Required", "Please install FeedFap v${remoteConfig?.minVersion ?: ""} or newer.", Icons.Default.SystemUpdate, userData.settings.tintedGlass) {
                         LicenseManager.verifySilently()
                     }
                 }
@@ -358,6 +358,7 @@ private class MainShellState {
     var showPixivLogin by mutableStateOf(false)
     var showR34Key by mutableStateOf(false)
     var showSourceSheet by mutableStateOf(false)
+    var zenMode by mutableStateOf(false)
     var pendingFeedAfterLogin by mutableStateOf<FeedSource?>(null)
 
     val activeModel: FeedModel get() = feeds.modelFor(activeChannel)
@@ -370,7 +371,7 @@ private class MainShellState {
     val isLongGroup: Boolean get() = activeChannel in setOf(HomeChannel.LONG_ALL, HomeChannel.LONG_EPORNER, HomeChannel.LONG_XVIDEOS, HomeChannel.LONG_PORNHUB, HomeChannel.LONG_XHAMSTER, HomeChannel.LONG_SPANKBANG)
 
     val hasAnyOverlayOrBack: Boolean
-        get() = showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
+        get() = zenMode || showSettingsModal || showXLogin || showRedditLogin || showPixivLogin || showR34Key ||
             showR34GridMode || creatorGridSource != null || activeTab != GoonedDockTab.HOME || activeChannel == HomeChannel.CUSTOM
 
     fun pushBack(returnTab: GoonedDockTab = activeTab, gridSrc: FeedSource? = null) {
@@ -415,6 +416,7 @@ private class MainShellState {
 
     fun handleBack() {
         when {
+            zenMode -> zenMode = false
             showXLogin -> showXLogin = false
             showRedditLogin -> showRedditLogin = false
             showPixivLogin -> showPixivLogin = false
@@ -625,7 +627,7 @@ fun GoonedMainShell() {
             scope = scope
         )
 
-        if (shell.activeTab == GoonedDockTab.HOME && !userData.settings.controlsCollapsed && !isLandscape && !shell.showR34GridMode && shell.creatorGridSource == null) {
+        if (shell.activeTab == GoonedDockTab.HOME && !shell.zenMode && !userData.settings.controlsCollapsed && !isLandscape && !shell.showR34GridMode && shell.creatorGridSource == null) {
             TopFeedHeader(
                 activeChannel = shell.activeChannel,
                 customTitle = shell.feeds.custom.source.value.displayTitle,
@@ -635,6 +637,7 @@ fun GoonedMainShell() {
                 onPopBack = { shell.popBack() },
                 onOpenSourceSheet = { shell.showSourceSheet = true },
                 onOpenR34Grid = { shell.showR34GridMode = true },
+                onToggleZenMode = { shell.zenMode = !shell.zenMode },
                 onOpenSearch = { shell.activeTab = GoonedDockTab.BROWSE },
                 onOpenSettings = { shell.showSettingsModal = true },
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -679,13 +682,12 @@ fun GoonedMainShell() {
             scope = scope
         )
 
-        if (shell.activeTab != GoonedDockTab.BROWSE && !(shell.activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
+        if (shell.activeTab != GoonedDockTab.BROWSE && !shell.zenMode && !(shell.activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
             FloatingBottomDock(
                 activeTab = shell.activeTab,
                 tinted = tinted,
                 onCollapseControls = { UserStore.shared.updateSettings { it.copy(controlsCollapsed = true) } },
                 onSelectHome = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     if (shell.activeTab == GoonedDockTab.HOME) {
                         shell.selectFeed(FeedSource.ForYou, scope, forceReload = shell.activeChannel == HomeChannel.FOR_YOU)
                     } else {
@@ -693,16 +695,13 @@ fun GoonedMainShell() {
                     }
                 },
                 onSelectLikes = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     shell.activeTab = GoonedDockTab.LIKES
                     scope.launch { LicenseManager.checkAndPullIfRemoteChanged() }
                 },
                 onSelectBrowse = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     shell.activeTab = GoonedDockTab.BROWSE
                 },
                 onSelectProfile = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     shell.activeTab = GoonedDockTab.PROFILE
                     scope.launch { LicenseManager.checkAndPullIfRemoteChanged() }
                 },
@@ -793,6 +792,8 @@ private fun MainShellFeedHost(
             FeedView(
                 model = activeModel,
                 isVisible = isAppForeground && shell.activeTab == GoonedDockTab.HOME && !shell.showSettingsModal && !shell.showXLogin && !shell.showRedditLogin && !shell.showPixivLogin && !shell.showR34Key && !shell.showR34GridMode && shell.creatorGridSource == null,
+                zenMode = shell.zenMode,
+                onToggleZenMode = { shell.zenMode = !shell.zenMode },
                 targetPostId = shell.slotPostIDs[shell.activeChannel],
                 onCurrentPostChanged = { shell.slotPostIDs[shell.activeChannel] = it },
                 onOpenCategories = { shell.activeTab = GoonedDockTab.BROWSE },
@@ -803,6 +804,7 @@ private fun MainShellFeedHost(
                 },
                 onSelectXUser = { shell.selectXOrLogin(FeedSource.XUser(it), scope) },
                 onSelectRule34Tag = { shell.selectFeed(FeedSource.Rule34(it), scope) },
+                onSelectRule34VideoCreator = { slug -> shell.selectFeed(FeedSource.Rule34(tag = slug, subTab = Rule34SubTab.R34_VIDEO), scope) },
                 onSelectOFCreator = { id, h -> shell.selectFeed(FeedSource.OFCreator(id, h, null), scope) },
                 onSelectPixivUser = { uid, name -> shell.selectFeed(FeedSource.PixivUser(uid, name), scope) },
                 onSelectFanboxCreator = { cid, name -> shell.selectFeed(FeedSource.FanboxCreator(cid, name), scope) },
@@ -1178,6 +1180,7 @@ private fun TopFeedHeader(
     onPopBack: () -> Unit,
     onOpenSourceSheet: () -> Unit,
     onOpenR34Grid: () -> Unit,
+    onToggleZenMode: () -> Unit,
     onOpenSearch: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier
@@ -1293,6 +1296,14 @@ private fun TopFeedHeader(
                     ) {
                         Icon(Icons.Default.GridView, contentDescription = "Grid & Tags", tint = Theme.textPrimary, modifier = Modifier.size(21.dp))
                     }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clickable { onToggleZenMode() }
+                ) {
+                    Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen Zen Mode", tint = Theme.textPrimary, modifier = Modifier.size(22.dp))
                 }
                 Box(
                     contentAlignment = Alignment.Center,

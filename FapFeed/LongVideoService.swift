@@ -846,25 +846,91 @@ actor LongVideoAPI {
         return Array(items.prefix(limit))
     }
 
+    private func fetchEromeHTML(_ urlString: String) async -> String? {
+        if let url = URL(string: urlString) {
+            var req = URLRequest(url: url)
+            req.setValue("https://www.erome.com/", forHTTPHeaderField: "Referer")
+            if let (data, resp) = try? await desktopSession.data(for: req),
+               (resp as? HTTPURLResponse)?.statusCode == 200,
+               let html = String(data: data, encoding: .utf8),
+               !html.isEmpty {
+                return html
+            }
+        }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
+        if let encoded = urlString.addingPercentEncoding(withAllowedCharacters: allowed),
+           let proxyURL = URL(string: "\(LicenseManager.defaultServerURL)/v1/media/proxy?url=\(encoded)") {
+            var pReq = URLRequest(url: proxyURL)
+            pReq.timeoutInterval = 12
+            if let (pData, pResp) = try? await desktopSession.data(for: pReq),
+               (pResp as? HTTPURLResponse)?.statusCode == 200,
+               let pHTML = String(data: pData, encoding: .utf8),
+               !pHTML.isEmpty {
+                return pHTML
+            }
+        }
+        return nil
+    }
+
+    func fetchEromeUser(username: String, after: String?) async -> GoonedFeedResponse {
+        let cleanUser = username
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+        guard !cleanUser.isEmpty else { return GoonedFeedResponse(posts: [], after: nil) }
+        let page = max(1, Int(after ?? "1") ?? 1)
+        let pathEnc = cleanUser.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanUser
+        let queryEnc = cleanUser.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanUser
+
+        async let profileHTMLTask = fetchEromeHTML("https://www.erome.com/\(pathEnc)?page=\(page)")
+        async let searchHTMLTask = fetchEromeHTML("https://www.erome.com/search?q=\(queryEnc)&page=\(page)")
+        let (profileHTML, searchHTML) = await (profileHTMLTask, searchHTMLTask)
+
+        var profilePosts = profileHTML.map { parseEromeListingHTML($0, fallbackAuthor: cleanUser) } ?? []
+        let searchPosts = searchHTML.map { parseEromeListingHTML($0) } ?? []
+
+        // If profile page posts had no explicit album-user span, tag them with cleanUser
+        for i in profilePosts.indices {
+            if (profilePosts[i].author ?? "").isEmpty || profilePosts[i].author?.caseInsensitiveCompare("Erome") == .orderedSame {
+                profilePosts[i].author = cleanUser
+            }
+        }
+
+        var exactMatches: [Gif] = []
+        var otherMatches: [Gif] = []
+        var seen = Set<String>()
+
+        for post in profilePosts + searchPosts {
+            guard seen.insert(post.id).inserted else { continue }
+            if let a = post.author, a.caseInsensitiveCompare(cleanUser) == .orderedSame {
+                exactMatches.append(post)
+            } else {
+                otherMatches.append(post)
+            }
+        }
+
+        let ordered = exactMatches + otherMatches
+        let head = Array(ordered.prefix(3))
+        Task.detached(priority: .utility) {
+            for post in head {
+                _ = await LongVideoAPI.shared.resolvePlayableURLs(for: post)
+            }
+        }
+        return GoonedFeedResponse(posts: ordered, after: ordered.isEmpty ? nil : "\(page + 1)")
+    }
+
     private func fetchErome(query: String, sort: String, page: Int) async -> [Gif] {
-        let targetURL: URL?
+        let targetURLString: String
         let cleanQ = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanQ.isEmpty {
             let path = (sort == "new") ? "explore/new" : "explore"
-            targetURL = URL(string: "https://www.erome.com/\(path)?page=\(page)")
+            targetURLString = "https://www.erome.com/\(path)?page=\(page)"
         } else {
             let enc = cleanQ.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanQ
             let orderParam = (sort == "new") ? "&o=new" : ""
-            targetURL = URL(string: "https://www.erome.com/search?q=\(enc)&page=\(page)\(orderParam)")
+            targetURLString = "https://www.erome.com/search?q=\(enc)&page=\(page)\(orderParam)"
         }
-        guard let url = targetURL else { return [] }
-        var req = URLRequest(url: url)
-        req.setValue("https://www.erome.com/", forHTTPHeaderField: "Referer")
-        guard let (data, resp) = try? await desktopSession.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let html = String(data: data, encoding: .utf8) else {
-            return []
-        }
+        guard let html = await fetchEromeHTML(targetURLString) else { return [] }
 
         var posts = parseEromeListingHTML(html)
         // If a multi-word search returned 0 on page 1, fallback to the primary keyword so Erome search still delivers relevant albums
@@ -872,46 +938,72 @@ actor LongVideoAPI {
             if let primaryWord = cleanQ.split(separator: " ").map(String.init).max(by: { $0.count < $1.count }),
                primaryWord.count >= 3,
                let encWord = primaryWord.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-               let fbURL = URL(string: "https://www.erome.com/search?q=\(encWord)&page=1") {
-                var fbReq = URLRequest(url: fbURL)
-                fbReq.setValue("https://www.erome.com/", forHTTPHeaderField: "Referer")
-                if let (fbData, fbResp) = try? await desktopSession.data(for: fbReq),
-                   (fbResp as? HTTPURLResponse)?.statusCode == 200,
-                   let fbHTML = String(data: fbData, encoding: .utf8) {
-                    posts = parseEromeListingHTML(fbHTML)
-                }
+               let fbHTML = await fetchEromeHTML("https://www.erome.com/search?q=\(encWord)&page=1") {
+                posts = parseEromeListingHTML(fbHTML)
             }
         }
         return posts
     }
 
-    private func parseEromeListingHTML(_ html: String) -> [Gif] {
-
+    private func parseEromeListingHTML(_ html: String, fallbackAuthor: String? = nil) -> [Gif] {
         var posts: [Gif] = []
         var seen = Set<String>()
         // Real erome.com explore/search card HTML:
-        // <a class="album-link" href="https://www.erome.com/a/YdXBszjR" ><img ... alt="Title" ... src="https://s91.erome.com/...jpg">
-        if let regex = Self.eromeCardRegex {
-            let ns = html as NSString
-            for m in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)).prefix(24) {
-                let rel = ns.substring(with: m.range(at: 1))
-                let code = ns.substring(with: m.range(at: 2))
-                let rawAlt = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : ""
-                let thumb = ns.substring(with: m.range(at: 4))
-                let cleanTitle = decodeHTMLEntities(rawAlt.replacingOccurrences(of: #"\s*#[A-Za-z0-9_]+\s*$"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines))
-                let id = "lv_er_\(code)"
-                guard seen.insert(id).inserted else { continue }
-                let fullURL = "https://www.erome.com\(rel)"
-                posts.append(Gif(
-                    id: id,
-                    title: cleanTitle.isEmpty ? "Erome Album" : cleanTitle,
-                    author: "Erome",
-                    subreddit: "Erome",
-                    upvotes: nil, duration: nil, width: 720, height: 1280, mediaType: "video",
-                    mediaUrl: nil, muxedUrl: nil, muxedUrlHd: nil, hlsUrl: nil,
-                    posterUrl: thumb, thumbnailUrl: thumb, sourceUrl: fullURL, permalink: fullURL, createdUtc: nil
-                ))
-            }
+        // <a class="album-link" href="https://www.erome.com/a/YdXBszjR" ><img ... alt="Title" ... src="https://s91.erome.com/...jpg"></a>
+        // <a class="album-title" ...>Real Title</a> ... <span class="album-user">UploaderName</span>
+        guard let regex = Self.eromeCardRegex else { return [] }
+        let ns = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        for (idx, m) in matches.prefix(32).enumerated() {
+            let rel = ns.substring(with: m.range(at: 1))
+            let code = ns.substring(with: m.range(at: 2))
+            let rawAlt = m.range(at: 3).location != NSNotFound ? ns.substring(with: m.range(at: 3)) : ""
+            let thumb = ns.substring(with: m.range(at: 4))
+            let id = "lv_er_\(code)"
+            guard seen.insert(id).inserted else { continue }
+
+            // Inspect the card tail between this match and the next album card for album-title & album-user
+            let sliceStart = m.range.location
+            let nextStart = (idx + 1 < matches.count) ? matches[idx + 1].range.location : ns.length
+            let sliceLen = min(max(0, nextStart - sliceStart), 2400)
+            let cardSlice = sliceLen > 0 ? ns.substring(with: NSRange(location: sliceStart, length: sliceLen)) : ""
+
+            let parsedTitle: String = {
+                if let rawTitle = firstMatch(#"<a[^>]*class="[^"]*album-title[^"]*"[^>]*>([\s\S]*?)</a>"#, in: cardSlice) {
+                    let stripped = rawTitle.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                    let decoded = decodeHTMLEntities(stripped).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !decoded.isEmpty { return decoded }
+                }
+                return decodeHTMLEntities(
+                    rawAlt
+                        .replacingOccurrences(of: #"\s*#[A-Za-z0-9_]+\s*$"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+            }()
+
+            let parsedUser: String = {
+                if let rawUser = firstMatch(#"<span[^>]*class="[^"]*album-user[^"]*"[^>]*>([\s\S]*?)</span>"#, in: cardSlice) {
+                    let stripped = rawUser.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+                    let decoded = decodeHTMLEntities(stripped)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "@", with: "")
+                    if !decoded.isEmpty { return decoded }
+                }
+                if let fb = fallbackAuthor, !fb.isEmpty { return fb }
+                return "Erome"
+            }()
+
+            let fullURL = "https://www.erome.com\(rel)"
+            posts.append(Gif(
+                id: id,
+                title: parsedTitle.isEmpty ? "Erome Album" : parsedTitle,
+                author: parsedUser,
+                subreddit: "Erome",
+                upvotes: nil, duration: nil, width: 720, height: 1280, mediaType: "video",
+                mediaUrl: nil, muxedUrl: nil, muxedUrlHd: nil, hlsUrl: nil,
+                posterUrl: thumb, thumbnailUrl: thumb, sourceUrl: fullURL, permalink: fullURL, createdUtc: nil
+            ))
+            if posts.count >= 24 { break }
         }
         return posts
     }

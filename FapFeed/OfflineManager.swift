@@ -224,7 +224,6 @@ final class OfflineManager: ObservableObject {
         let candidates = directCandidates.isEmpty ? rawCandidates : directCandidates
         guard !candidates.isEmpty else {
             lastDownloadError = "No downloadable media URL available."
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
             return
         }
 
@@ -320,7 +319,6 @@ final class OfflineManager: ObservableObject {
                     activeDownloads[gif.id] = 1.0
                     UserStore.shared.recordDownload(gif)
                     UserStore.shared.saveNow()
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                     return
                 } catch {
                     continue
@@ -329,7 +327,6 @@ final class OfflineManager: ObservableObject {
         }
 
         lastDownloadError = "Download failed for this media."
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
     }
 
     private func generateVideoThumbnail(from videoURL: URL, to destURL: URL) async {

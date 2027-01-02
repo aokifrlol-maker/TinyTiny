@@ -110,6 +110,8 @@ import java.net.URLEncoder
 fun FeedView(
     model: FeedModel,
     isVisible: Boolean,
+    zenMode: Boolean = false,
+    onToggleZenMode: () -> Unit = {},
     targetPostId: String? = null,
     onCurrentPostChanged: (String?) -> Unit = {},
     onOpenCategories: () -> Unit,
@@ -117,6 +119,7 @@ fun FeedView(
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
+    onSelectRule34VideoCreator: (String) -> Unit = {},
     onSelectOFCreator: (String, String) -> Unit,
     onSelectPixivUser: (String, String?) -> Unit = { _, _ -> },
     onSelectFanboxCreator: (String, String?) -> Unit = { _, _ -> },
@@ -236,7 +239,6 @@ fun FeedView(
     }
 
     fun handleDislike(targetGif: Gif, pageIdx: Int) {
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         val outcome = UserStore.shared.dislike(targetGif)
         model.removeDisliked(targetGif, purgeUpcomingOF = outcome.newlyHiddenGenders.isNotEmpty())
         if (outcome.newlyHiddenGenders.isNotEmpty()) {
@@ -289,12 +291,13 @@ fun FeedView(
                     nextItems = nextItems,
                     isActive = isActive,
                     isCurrentPage = isCurrentPage,
+                    zenMode = zenMode,
+                    onToggleZenMode = onToggleZenMode,
                     sort = sort,
                     tinted = userData.settings.tintedGlass,
                     onPausedOrSheetChanged = { paused -> if (isCurrentPage) isCurrentCellPausedOrSheetOpen = paused },
                     onSelectSort = { model.setSort(it) },
                     onShuffle = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         model.shuffleItems()
                         scope.launch { pagerState.scrollToPage(0) }
                     },
@@ -303,11 +306,11 @@ fun FeedView(
                     onSelectUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectUser(u) },
                     onSelectXUser = { u -> UserStore.shared.recordProfileVisitSignal(gif); onSelectXUser(u) },
                     onSelectRule34Tag = onSelectRule34Tag,
+                    onSelectRule34VideoCreator = onSelectRule34VideoCreator,
                     onSelectOFCreator = { id, h -> UserStore.shared.recordProfileVisitSignal(gif); onSelectOFCreator(id, h) },
                     onSelectPixivUser = { uid, name -> UserStore.shared.recordProfileVisitSignal(gif); onSelectPixivUser(uid, name) },
                     onSelectFanboxCreator = { cid, name -> UserStore.shared.recordProfileVisitSignal(gif); onSelectFanboxCreator(cid, name) },
                     onMoreLikeThis = {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         SmartTasteEngine.shared.boostMoreLikeThis(gif, UserStore.shared.categories.value)
                         model.refreshTailForUpdatedTaste(currentID = gif.id, fetchFresh = true)
                         showToast("More like this · Tuning upcoming feed")
@@ -513,6 +516,8 @@ fun GoonedReelCell(
     nextItems: List<Gif> = emptyList(),
     isActive: Boolean,
     isCurrentPage: Boolean = isActive,
+    zenMode: Boolean = false,
+    onToggleZenMode: () -> Unit = {},
     sort: FeedSort,
     tinted: Boolean,
     onPausedOrSheetChanged: (Boolean) -> Unit = {},
@@ -523,6 +528,7 @@ fun GoonedReelCell(
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
+    onSelectRule34VideoCreator: (String) -> Unit = {},
     onSelectOFCreator: (String, String) -> Unit,
     onSelectPixivUser: (String, String?) -> Unit = { _, _ -> },
     onSelectFanboxCreator: (String, String?) -> Unit = { _, _ -> },
@@ -703,7 +709,6 @@ fun GoonedReelCell(
                             !isShowingImage && offset.x < w * 0.30f -> {
                                 val step = if (gif.isLongVideoPost) 10 else 5
                                 exoPlayer?.let { p -> p.seekTo((p.currentPosition - step * 1000L).coerceAtLeast(0L)) }
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 state.skipIndicator = -step
                                 scope.launch { delay(650); state.skipIndicator = null }
                             }
@@ -713,12 +718,11 @@ fun GoonedReelCell(
                                     val target = p.currentPosition + step * 1000L
                                     p.seekTo(if (p.duration > 0L) target.coerceAtMost(p.duration) else target)
                                 }
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 state.skipIndicator = step
                                 scope.launch { delay(650); state.skipIndicator = null }
                             }
                             else -> {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 UserStore.shared.like(gif)
                                 state.showHeart = true
                                 scope.launch { delay(750); state.showHeart = false }
@@ -799,7 +803,7 @@ fun GoonedReelCell(
             effectiveFill = effectiveFill,
             privacyMediaProxy = userData.settings.privacyMediaProxy,
             exoPlayer = exoPlayer,
-            collapsed = collapsed,
+            collapsed = collapsed || zenMode,
             tinted = tinted
         )
 
@@ -810,6 +814,22 @@ fun GoonedReelCell(
                 privacyMediaProxy = userData.settings.privacyMediaProxy,
                 tinted = tinted
             )
+        } else if (zenMode) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 14.dp, bottom = 18.dp)
+                    .alpha(0.35f)
+                    .liquidGlassCapsule(tinted)
+                    .clickable { onToggleZenMode() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.Visibility, contentDescription = "Exit Fullscreen", tint = Color.White, modifier = Modifier.size(15.dp))
+                Text("Exit", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
         } else if (state.isHolding) {
             ReelHoldDetailsOverlay(
                 gif = gif,
@@ -821,6 +841,7 @@ fun GoonedReelCell(
                 onSelectFanboxCreator = onSelectFanboxCreator,
                 onSelectPixivUser = onSelectPixivUser,
                 onSelectRule34Tag = onSelectRule34Tag,
+                onSelectRule34VideoCreator = onSelectRule34VideoCreator,
                 onSelectUser = onSelectUser
             )
         } else if (!collapsed) {
@@ -846,6 +867,7 @@ fun GoonedReelCell(
                 onSelectFanboxCreator = onSelectFanboxCreator,
                 onSelectPixivUser = onSelectPixivUser,
                 onSelectRule34Tag = onSelectRule34Tag,
+                onSelectRule34VideoCreator = onSelectRule34VideoCreator,
                 onSelectSubreddit = onSelectSubreddit,
                 onSelectUser = onSelectUser,
                 onOpenTuneFeed = onOpenTuneFeed,
@@ -885,8 +907,11 @@ fun GoonedReelCell(
             gif = gif,
             activeDownloadGif = activeDownloadGif,
             isOriginalHdLoaded = state.loadOriginalHd,
+            zenMode = zenMode,
+            onToggleZenMode = { state.showMoreSheet = false; onToggleZenMode() },
             onLoadOriginalHd = { state.loadOriginalHd = true; state.showMoreSheet = false },
             onSelectRule34Tag = { tag -> state.showMoreSheet = false; onSelectRule34Tag(tag) },
+            onSelectRule34VideoCreator = { slug -> state.showMoreSheet = false; onSelectRule34VideoCreator(slug) },
             onSelectSubreddit = { s -> state.showMoreSheet = false; onSelectSubreddit(s) },
             onSelectUser = { u -> state.showMoreSheet = false; onSelectUser(u) },
             onSelectXUser = { u -> state.showMoreSheet = false; onSelectXUser(u) },
@@ -1357,6 +1382,7 @@ private fun BoxScope.ReelHoldDetailsOverlay(
     onSelectFanboxCreator: (String, String?) -> Unit,
     onSelectPixivUser: (String, String?) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
+    onSelectRule34VideoCreator: (String) -> Unit = {},
     onSelectUser: (String) -> Unit
 ) {
     // Exact iOS Hold Details HUD (works on videos AND images!)
@@ -1371,7 +1397,9 @@ private fun BoxScope.ReelHoldDetailsOverlay(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            gif.author?.let { author ->
+            val r34vModel = if (gif.isRule34VideoPost) MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) } else null
+            val displayAuthor = r34vModel ?: gif.author
+            displayAuthor?.let { author ->
                 Text(
                     text = "@$author",
                     color = Color.White,
@@ -1389,7 +1417,7 @@ private fun BoxScope.ReelHoldDetailsOverlay(
                                 val uid = MediaMetaRegistry.creatorId(gif.id) ?: author
                                 if (uid.isNotBlank()) onSelectPixivUser(uid, author)
                             }
-                            gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
+                            gif.isRule34VideoPost -> if (r34vModel != null) onSelectRule34VideoCreator(r34vModel)
                             gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
                             gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$author")
                             !gif.isLongVideoPost -> onSelectUser(author)
@@ -1457,6 +1485,7 @@ private fun BoxScope.ReelActiveOverlay(
     onSelectFanboxCreator: (String, String?) -> Unit,
     onSelectPixivUser: (String, String?) -> Unit,
     onSelectRule34Tag: (String) -> Unit,
+    onSelectRule34VideoCreator: (String) -> Unit = {},
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onOpenTuneFeed: () -> Unit,
@@ -1510,7 +1539,11 @@ private fun BoxScope.ReelActiveOverlay(
                         !it.equals("onlyfans", true) &&
                         !it.equals("erome", true)
                 }
-                val creatorDisplay = rawAuthor
+                val r34vModelSlug = if (gif.isRule34VideoPost) {
+                    MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
+                } else null
+                val creatorDisplay = r34vModelSlug
+                    ?: rawAuthor
                     ?: MediaMetaRegistry.creatorName(gif.id)?.takeIf { it.isNotBlank() }
                     ?: gif.subreddit?.takeIf {
                         it.isNotBlank() &&
@@ -1561,7 +1594,10 @@ private fun BoxScope.ReelActiveOverlay(
                                             val uid = MediaMetaRegistry.creatorId(gif.id) ?: rawAuthor
                                             if (!uid.isNullOrBlank()) onSelectPixivUser(uid, creatorDisplay)
                                         }
-                                        gif.isRule34VideoPost -> onShowMore()
+                                        gif.isRule34VideoPost -> {
+                                            if (r34vModelSlug != null) onSelectRule34VideoCreator(r34vModelSlug)
+                                            else onShowMore()
+                                        }
                                         gif.isRule34Post -> {
                                             onSelectRule34Tag(if (!rawAuthor.isNullOrEmpty()) "user:$rawAuthor" else "")
                                         }
@@ -1583,7 +1619,6 @@ private fun BoxScope.ReelActiveOverlay(
                                     .background(followBg)
                                     .border(0.5.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(AppRadii.small))
                                     .clickable {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         val willFollow = !isFollowed
                                         when {
                                             gif.isOnlyFansPost -> ofKey?.let { UserStore.shared.toggleFollowOFCreator(it, rawAuthor ?: it, null) }
@@ -2350,8 +2385,11 @@ fun PostMoreSheet(
     gif: Gif,
     activeDownloadGif: Gif = gif,
     isOriginalHdLoaded: Boolean = false,
+    zenMode: Boolean = false,
+    onToggleZenMode: () -> Unit = {},
     onLoadOriginalHd: () -> Unit = {},
     onSelectRule34Tag: (String) -> Unit,
+    onSelectRule34VideoCreator: (String) -> Unit = {},
     onSelectSubreddit: (String) -> Unit,
     onSelectUser: (String) -> Unit,
     onSelectXUser: (String) -> Unit,
@@ -2545,8 +2583,42 @@ fun PostMoreSheet(
                 }
             }
 
+            // Fullscreen / Zen Mode quick toggle
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .liquidGlassCard(16.dp, tinted)
+                    .clickable { onToggleZenMode() }
+                    .padding(14.dp)
+            ) {
+                Icon(
+                    if (zenMode) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                    contentDescription = null,
+                    tint = Theme.accentBright,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (zenMode) "Exit Fullscreen Zen Mode" else "Fullscreen / Zen Mode",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        "Hide all overlays for pure vertical scrolling",
+                        color = Theme.textSecondary,
+                        fontSize = 11.5.sp
+                    )
+                }
+            }
+
             // Author / Uploader Card + Follow Toggle (R8: Fix Uploader vs Artist — don't follow R34 uploader as Reddit user!)
-            gif.author?.takeIf { it.isNotBlank() }?.let { u ->
+            val r34vModelSlug = if (gif.isRule34VideoPost) {
+                MediaMetaRegistry.creatorId(gif.id)?.takeIf { it.isNotBlank() && !it.equals("rule34video", true) }
+            } else null
+            (r34vModelSlug ?: gif.author)?.takeIf { it.isNotBlank() }?.let { u ->
                 val isFollowed = when {
                     gif.isOnlyFansPost -> UserStore.shared.isFollowingOFCreator(gif.onlyFansCreatorId, u)
                     gif.isXPost -> UserStore.shared.isFollowingXUser(u)
@@ -2570,7 +2642,7 @@ fun PostMoreSheet(
                                     val uid = MediaMetaRegistry.creatorId(gif.id) ?: u
                                     if (uid.isNotBlank()) onSelectPixivUser(uid, u)
                                 }
-                                gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
+                                gif.isRule34VideoPost -> if (r34vModelSlug != null) onSelectRule34VideoCreator(r34vModelSlug)
                                 gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true) && !u.equals("rule34video.com", true)) "user:$u" else "")
                                 gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$u")
                                 !gif.isLongVideoPost -> onSelectUser(u)
@@ -2581,7 +2653,8 @@ fun PostMoreSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (gif.isRule34VideoPost) "Source: Rule34Video"
+                            if (gif.isRule34VideoPost && r34vModelSlug != null) "@$r34vModelSlug"
+                            else if (gif.isRule34VideoPost) "Source: Rule34Video"
                             else if (gif.isRule34Post) "Uploader: $u"
                             else "@$u",
                             color = Color.White,
@@ -2590,6 +2663,7 @@ fun PostMoreSheet(
                         )
                         Text(
                             when {
+                                gif.isRule34VideoPost && r34vModelSlug != null -> "Tap to view creator on Rule34Video"
                                 gif.isRule34VideoPost -> "Rule34Video catalog"
                                 gif.isRule34Post -> "Tap to browse uploads (not artist tag)"
                                 else -> "Tap to open profile"

@@ -599,7 +599,6 @@ struct ShareItemSheet: View {
                                 Spacer()
                                 Button("Copy") {
                                     UIPasteboard.general.string = generatedLink ?? code
-                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                                 }
                                 .font(.caption.bold())
                                 .padding(.horizontal, 10)
@@ -627,7 +626,6 @@ struct ShareItemSheet: View {
                                     }
                                     isCreatingDrop = false
                                     if generatedCode != nil {
-                                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     }
                                 }
                             } label: {
@@ -686,7 +684,6 @@ struct ShareItemSheet: View {
                                         Button(watchitCopied ? "Copied!" : "Copy Watch URL") {
                                             UIPasteboard.general.string = wUrl
                                             watchitCopied = true
-                                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                                         }
                                         .font(.caption.bold())
                                         .padding(.horizontal, 12)
@@ -696,7 +693,6 @@ struct ShareItemSheet: View {
                                         if let dUrl = watchitDownloadURL {
                                             Button("Copy Download") {
                                                 UIPasteboard.general.string = dUrl
-                                                UINotificationFeedbackGenerator().notificationOccurred(.success)
                                             }
                                             .font(.caption.bold())
                                             .padding(.horizontal, 12)
@@ -722,7 +718,6 @@ struct ShareItemSheet: View {
                                         watchitDownloadURL = res.downloadUrl
                                         UIPasteboard.general.string = res.watchUrl
                                         watchitCopied = true
-                                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     } else {
                                         watchitError = "Could not download/upload this video (check connection or size <= 500MB)."
                                     }
@@ -955,7 +950,6 @@ struct ShareCollectionSheet: View {
                                     Button("Copy URL") {
                                         UIPasteboard.general.string = link
                                         statusNote = "Copied share URL!"
-                                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     }
                                     .font(.caption.bold())
                                     .padding(.horizontal, 10)
@@ -1027,7 +1021,6 @@ struct ShareCollectionSheet: View {
         ) {
             generatedLink = res.link
             generatedCode = res.code
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
         } else {
             statusNote = "Could not create share URL. Check connection."
         }

@@ -890,6 +890,22 @@ object Rule34VideoAPI {
         }
     }
 
+    private val r34vModelRegex = Regex(
+        """(?:https?://(?:www\.)?rule34video\.com)?/models/([^/"']+)/""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private fun registerModelFromHtml(postId: String, html: String): String? {
+        val raw = r34vModelRegex.find(html)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("models", true)) return null
+        val slug = Rule34API.decodeHtmlEntities(raw).trim()
+        if (slug.isNotEmpty()) {
+            MediaMetaRegistry.register(postId, creatorId = slug, creatorName = slug)
+            return slug
+        }
+        return null
+    }
+
     suspend fun resolvePlayableURLs(post: Gif, forceRefresh: Boolean = false): List<String> = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         if (forceRefresh) {
@@ -902,9 +918,19 @@ object Rule34VideoAPI {
         val pageUrl = post.permalink ?: post.sourceUrl ?: return@withContext emptyList()
         val endpoint = "${LicenseManager.DEFAULT_SERVER_URL}/v1/r34video/resolve"
         val encoded = URLEncoder.encode(pageUrl, "UTF-8")
-        val streams = fetchJSON("$endpoint?url=$encoded&force=${if (forceRefresh) 1 else 0}")?.optJSONArray("streams")
+        val vpsJson = fetchJSON("$endpoint?url=$encoded&force=${if (forceRefresh) 1 else 0}")
+        val streams = vpsJson?.optJSONArray("streams")
         if (streams != null) {
             val urls = (0 until streams.length()).map { streams.optString(it) }.filter { it.startsWith("https://") }
+            val vpsModel = vpsJson.optString("model", "").takeIf { it.isNotBlank() && it != "null" }
+                ?: vpsJson.optString("artist", "").takeIf { it.isNotBlank() && it != "null" }
+            if (vpsModel != null) {
+                MediaMetaRegistry.register(post.id, creatorId = vpsModel, creatorName = vpsModel)
+            } else if (MediaMetaRegistry.creatorId(post.id).isNullOrBlank()) {
+                bgScope.launch {
+                    fetchHtml(pageUrl)?.let { registerModelFromHtml(post.id, it) }
+                }
+            }
             if (urls.isNotEmpty()) {
                 resolvedCache[post.id] = urls to now
                 MediaMetaRegistry.register(post.id, extraVideoURLs = urls)
@@ -912,6 +938,9 @@ object Rule34VideoAPI {
             }
         }
         val html = fetchHtml(pageUrl) ?: return@withContext emptyList()
+
+        // Extract primary artist/model slug from https://rule34video.com/models/<slug>/
+        val modelSlug = registerModelFromHtml(post.id, html)
 
         // Extract tags from detail page and register them
         val pageTags = Regex("""/tags/([^/"']+)/""").findAll(html)
@@ -922,7 +951,12 @@ object Rule34VideoAPI {
             .toList()
         if (pageTags.isNotEmpty()) {
             MediaMetaRegistry.registerFullTags(post.id, pageTags)
-            MediaMetaRegistry.register(post.id, pageTags.filter { !MediaMetaRegistry.isStopTag(it) }.take(20), creatorName = "Rule34Video")
+            MediaMetaRegistry.register(
+                post.id,
+                tags = pageTags.filter { !MediaMetaRegistry.isStopTag(it) }.take(20),
+                creatorName = modelSlug ?: "Rule34Video",
+                creatorId = modelSlug
+            )
         }
 
         val licenseCode = Regex("""license_code\s*:\s*['"]([^'"]+)['"]""").find(html)?.groupValues?.get(1) ?: ""

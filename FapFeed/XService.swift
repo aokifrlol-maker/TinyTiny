@@ -1868,7 +1868,6 @@ struct XLoginSheet: View {
                                     updated.screenName = manualHandle.replacingOccurrences(of: "@", with: "")
                                     store.updateXSession(updated)
                                     Task { await XWebEngine.shared.warmUp() }
-                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
                                     onConnected?()
                                     dismiss()
                                 }
@@ -1900,7 +1899,6 @@ struct XLoginSheet: View {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if await checkAndCaptureCookies() {
                         statusText = "Connected! Loading your X feed..."
-                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                         try? await Task.sleep(nanoseconds: 700_000_000)
                         onConnected?()
                         dismiss()

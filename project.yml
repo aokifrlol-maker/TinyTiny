@@ -17,8 +17,8 @@ targets:
     info:
       path: FapFeed/Info.plist
       properties:
-        # Discreet name shown under the icon. Change this to whatever you want.
-        CFBundleDisplayName: Calc
+        # App name shown under the Home Screen icon.
+        CFBundleDisplayName: FeedFap
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NSFaceIDUsageDescription: "Unlock the app with Face ID."
@@ -43,7 +43,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.tinytiny.calc
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "CalcIcon NotesIcon"
         TARGETED_DEVICE_FAMILY: "1"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_STYLE: Manual

@@ -118,7 +118,6 @@ struct GoonedBrowseOverlay: View {
                                 ForEach(SearchScope.allCases, id: \.self) { scope in
                                     let active = searchScope == scope
                                     Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         searchScope = scope
                                     } label: {
                                         Text(scope.rawValue)
@@ -379,7 +378,6 @@ struct GoonedBrowseOverlay: View {
             // 5. Collapsible All Categories Dropdown (keeps Explore clean)
             VStack(alignment: .leading, spacing: 10) {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                         showAllCategories.toggle()
                     }
@@ -433,7 +431,6 @@ struct GoonedBrowseOverlay: View {
 
     private func browsePill(icon: String, label: String, action: @escaping () -> Void) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             HStack(spacing: 6) {
@@ -695,7 +692,6 @@ struct GoonedBrowseOverlay: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             store.toggleFollowOFCreator(id: creator.id, name: creator.name, displayName: creator.displayName)
                         } label: {
                             Text(isFollowing ? "Following" : "Follow")
@@ -982,7 +978,6 @@ struct GoonedBrowseOverlay: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             completeRule34Tag(item.value)
                         } label: {
                             Image(systemName: "plus.circle.fill")
@@ -1203,7 +1198,6 @@ struct GoonedLikesView: View {
 
                     if !filteredItems.isEmpty {
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
                                 isSelecting.toggle()
                                 if !isSelecting { selectedIDs.removeAll() }
@@ -1220,7 +1214,6 @@ struct GoonedLikesView: View {
                     }
 
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         Task {
                             bulkToast = "Syncing cloud backup..."
                             let msg = await LicenseManager.shared.syncBidirectionalBackup()
@@ -1271,7 +1264,6 @@ struct GoonedLikesView: View {
 
                         if isSelecting {
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 if selectedIDs.count == filteredItems.count {
                                     selectedIDs.removeAll()
                                 } else {
@@ -1351,7 +1343,6 @@ struct GoonedLikesView: View {
                                 let isChosen = selectedIDs.contains(post.id)
                                 Button {
                                     if isSelecting {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         if isChosen {
                                             selectedIDs.remove(post.id)
                                         } else {
@@ -1450,7 +1441,6 @@ struct GoonedLikesView: View {
                                 .foregroundStyle(.white)
                             Spacer()
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 if selectedIDs.count == filteredItems.count {
                                     selectedIDs.removeAll()
                                 } else {
@@ -1465,7 +1455,6 @@ struct GoonedLikesView: View {
                                     .liquidGlassCapsule()
                             }
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 deleteSelected()
                             } label: {
                                 HStack(spacing: 4) {
@@ -1484,7 +1473,6 @@ struct GoonedLikesView: View {
 
                         HStack(spacing: 8) {
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 Task { await exportSelectedAsFiles() }
                             } label: {
                                 HStack(spacing: 5) {
@@ -1501,7 +1489,6 @@ struct GoonedLikesView: View {
                             .disabled(selectedIDs.isEmpty || isBulkWorking)
 
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 Task { await saveSelectedToPhotos() }
                             } label: {
                                 HStack(spacing: 5) {
@@ -1518,7 +1505,6 @@ struct GoonedLikesView: View {
                             .disabled(selectedIDs.isEmpty || isBulkWorking)
 
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 showCollectionShare = true
                             } label: {
                                 HStack(spacing: 5) {
@@ -1577,7 +1563,6 @@ struct GoonedLikesView: View {
         store.saveNow()
         selectedIDs.removeAll()
         if filteredItems.isEmpty { isSelecting = false }
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
         showBulkToast("Deleted \(targets.count) item\(targets.count == 1 ? "" : "s")")
     }
 
@@ -1713,7 +1698,6 @@ struct GoonedLikesView: View {
         }
         cleanupTempExportFiles()
         isBulkWorking = false
-        UINotificationFeedbackGenerator().notificationOccurred(savedCount > 0 ? .success : .error)
         showBulkToast("Saved \(savedCount)/\(targets.count) to Photos!")
     }
 
@@ -1786,7 +1770,7 @@ struct GoonedFollowsView: View {
 
     @EnvironmentObject var store: UserStore
     @EnvironmentObject var app: AppState
-    @State private var expandedSection: FollowsSection? = .accounts
+    @State private var expandedSection: FollowsSection? = nil
 
     enum FollowsSection: String, Hashable {
         case accounts, x, of, subreddits, redditUsers
@@ -1802,7 +1786,6 @@ struct GoonedFollowsView: View {
         let isOpen = expandedSection == section
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                     expandedSection = isOpen ? nil : section
                 }
@@ -2121,7 +2104,11 @@ struct GoonedSettingsModal: View {
     @State private var cloudVaultCount: Int? = nil
     @State private var isBackingUpVault = false
     @State private var cloudVaultStatus: String? = nil
-    @State private var expandedSection: SettingsSection? = .accounts
+    @State private var expandedSection: SettingsSection? = nil
+
+    private func flagEnabled(_ key: String) -> Bool {
+        license.remoteSettingFlags[key] == true
+    }
 
     enum SettingsSection: String, Hashable {
         case accounts, algorithm, playback, appearance, privacy, vault
@@ -2165,7 +2152,6 @@ struct GoonedSettingsModal: View {
         let isOpen = expandedSection == section
         return VStack(alignment: .leading, spacing: 0) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                     expandedSection = isOpen ? nil : section
                 }
@@ -2393,28 +2379,30 @@ struct GoonedSettingsModal: View {
                                 }
                             }
 
-                            Divider().overlay(Color.white.opacity(0.14))
+                            if flagEnabled("r34_api_key") {
+                                Divider().overlay(Color.white.opacity(0.14))
 
-                            // Rule34.xxx API Key
-                            HStack(spacing: 12) {
-                                ZStack {
-                                    Circle().fill(Color(red: 0.42, green: 0.72, blue: 0.40)).frame(width: 38, height: 38)
-                                    Text("34").font(.system(size: 14, weight: .black, design: .rounded)).foregroundStyle(.black)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Rule34.xxx DAPI Key")
-                                        .font(.system(size: 15, weight: .bold))
-                                    Text(store.data.r34Credentials.hasCustomCredentials ? "Custom DAPI key active (User #\(store.data.r34Credentials.effectiveUserId))" : "Default DAPI key active · Tap to customize")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Button(action: onSetupR34Key) {
-                                    Text(store.data.r34Credentials.hasCustomCredentials ? "Custom" : "API Key")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 8)
-                                        .liquidGlassCapsule()
+                                // Rule34.xxx API Key
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        Circle().fill(Color(red: 0.42, green: 0.72, blue: 0.40)).frame(width: 38, height: 38)
+                                        Text("34").font(.system(size: 14, weight: .black, design: .rounded)).foregroundStyle(.black)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Rule34.xxx DAPI Key")
+                                            .font(.system(size: 15, weight: .bold))
+                                        Text(store.data.r34Credentials.hasCustomCredentials ? "Custom DAPI key active (User #\(store.data.r34Credentials.effectiveUserId))" : "Default DAPI key active · Tap to customize")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                    }
+                                    Spacer()
+                                    Button(action: onSetupR34Key) {
+                                        Text(store.data.r34Credentials.hasCustomCredentials ? "Custom" : "API Key")
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 13)
+                                            .padding(.vertical, 8)
+                                            .liquidGlassCapsule()
+                                    }
                                 }
                             }
                             }
@@ -2453,7 +2441,6 @@ struct GoonedSettingsModal: View {
                                                     Text("#\(tag)")
                                                         .font(.system(size: 11.5, weight: .bold))
                                                     Button {
-                                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                         store.removeBoostedTag(tag)
                                                     } label: {
                                                         Image(systemName: "xmark")
@@ -2471,7 +2458,6 @@ struct GoonedSettingsModal: View {
 
                                 HStack(spacing: 10) {
                                     Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                         showAlgorithmEditor = true
                                     } label: {
                                         HStack(spacing: 6) {
@@ -2489,7 +2475,6 @@ struct GoonedSettingsModal: View {
 
                                     if store.data.algorithm.totalSignals > 0 {
                                         Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                             store.resetAlgorithm()
                                         } label: {
                                             Text("Reset Taste")
@@ -2530,17 +2515,19 @@ struct GoonedSettingsModal: View {
                                 .frame(maxWidth: 210)
                             }
 
-                            HStack {
-                                Text("Visual AI Filter")
-                                    .font(.system(size: 14, weight: .semibold))
-                                Spacer()
-                                Picker("Visual AI Filter", selection: $store.data.settings.visualAIStrictness) {
-                                    Text("Off").tag(0)
-                                    Text("Balanced").tag(1)
-                                    Text("Strict").tag(2)
+                            if flagEnabled("visual_ai") {
+                                HStack {
+                                    Text("Visual AI Filter")
+                                        .font(.system(size: 14, weight: .semibold))
+                                    Spacer()
+                                    Picker("Visual AI Filter", selection: $store.data.settings.visualAIStrictness) {
+                                        Text("Off").tag(0)
+                                        Text("Balanced").tag(1)
+                                        Text("Strict").tag(2)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .frame(maxWidth: 210)
                                 }
-                                .pickerStyle(.segmented)
-                                .frame(maxWidth: 210)
                             }
                         }
 
@@ -2549,55 +2536,56 @@ struct GoonedSettingsModal: View {
                             .playback,
                             icon: "play.circle.fill",
                             title: "Playback & Video",
-                            summary: "\(store.data.settings.hd ? "HD" : "SD") · \(store.data.settings.videoFitScreen ? "Fit" : "Fill") · \(store.data.settings.autoScrollDelay)s"
+                            summary: "\(store.data.settings.hd ? "HD" : "SD") · \(store.data.settings.videoFitScreen ? "Fit" : "Fill")"
                         ) {
-                            Text("Delay")
-                                .font(.system(size: 16, weight: .bold))
-                            Text("How long each post stays before the feed advances.")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.white.opacity(0.68))
+                            if flagEnabled("auto_scroll") {
+                                Text("Delay")
+                                    .font(.system(size: 16, weight: .bold))
+                                Text("How long each post stays before the feed advances.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.68))
 
-                            HStack(spacing: 8) {
-                                ForEach(delays, id: \.self) { sec in
-                                    let active = store.data.settings.autoScrollDelay == sec
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        store.data.settings.autoScrollDelay = sec
-                                    } label: {
-                                        Text("\(sec)s")
-                                            .font(.system(size: 15, weight: .bold))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 12)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                    .fill(active ? Theme.accent : Color.white.opacity(0.10))
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                    .stroke(Color.white.opacity(active ? 0.45 : 0.12), lineWidth: 1)
-                                            )
+                                HStack(spacing: 8) {
+                                    ForEach(delays, id: \.self) { sec in
+                                        let active = store.data.settings.autoScrollDelay == sec
+                                        Button {
+                                            store.data.settings.autoScrollDelay = sec
+                                        } label: {
+                                            Text("\(sec)s")
+                                                .font(.system(size: 15, weight: .bold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 12)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .fill(active ? Theme.accent : Color.white.opacity(0.10))
+                                                )
+                                                .overlay(
+                                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                        .stroke(Color.white.opacity(active ? 0.45 : 0.12), lineWidth: 1)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
                                     }
-                                    .buttonStyle(.plain)
                                 }
-                            }
 
-                            Divider().overlay(Color.white.opacity(0.14))
+                                Divider().overlay(Color.white.opacity(0.14))
 
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Play videos to the end")
-                                        .font(.system(size: 16, weight: .bold))
-                                    Text("Wait for the whole clip instead of using the delay.")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.68))
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Play videos to the end")
+                                            .font(.system(size: 16, weight: .bold))
+                                        Text("Wait for the whole clip instead of using the delay.")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: $store.data.settings.playVideosToEnd)
+                                        .labelsHidden()
+                                        .tint(Theme.accent)
                                 }
-                                Spacer()
-                                Toggle("", isOn: $store.data.settings.playVideosToEnd)
-                                    .labelsHidden()
-                                    .tint(Theme.accent)
-                            }
 
-                            Divider().overlay(Color.white.opacity(0.14))
+                                Divider().overlay(Color.white.opacity(0.14))
+                            }
 
                             Text("Quality")
                                 .font(.system(size: 16, weight: .bold))
@@ -2623,115 +2611,157 @@ struct GoonedSettingsModal: View {
                                 }
                             }
 
-                            Divider().overlay(Color.white.opacity(0.14))
+                            if flagEnabled("data_saver") {
+                                Divider().overlay(Color.white.opacity(0.14))
 
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Data-Saver 720p Stream")
-                                        .font(.system(size: 16, weight: .bold))
-                                    Text("Transcode remote MP4s to fast-start 720p to save data.")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Toggle("", isOn: $store.data.settings.dataSaverStream)
-                                    .labelsHidden()
-                                    .tint(Theme.accent)
-                            }
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Auto Data-Saver on Cellular")
-                                        .font(.system(size: 15, weight: .bold))
-                                    Text("Automatically switch to 720p streams when off Wi-Fi.")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Toggle("", isOn: $store.data.settings.autoDataSaverOnCellular)
-                                    .labelsHidden()
-                                    .tint(Theme.accent)
-                            }
-                        }
-
-                        // 4. APPEARANCE DROPDOWN
-                        settingsDropdown(
-                            .privacy,
-                            icon: "app.badge",
-                            title: "Home Screen Privacy",
-                            summary: store.data.settings.privacyMediaProxy
-                                ? "IP Proxy On · App icon & shortcut"
-                                : "Change the app icon or set up a shortcut"
-                        ) {
-                            LauncherAppearanceSettings()
-
-                            Divider().overlay(Color.white.opacity(0.14))
-
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Privacy Media Proxy (Mask IP)")
-                                        .font(.system(size: 16, weight: .bold))
-                                    Text("Relay remote videos & images through the VPS to hide your IP.")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Toggle("", isOn: $store.data.settings.privacyMediaProxy)
-                                    .labelsHidden()
-                                    .tint(Theme.accent)
-                            }
-
-                            HStack(spacing: 10) {
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    Task { await runProxyTest() }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if isTestingProxy {
-                                            ProgressView()
-                                                .controlSize(.mini)
-                                                .tint(.white)
-                                        } else {
-                                            Image(systemName: "network.badge.shield.half.filled")
-                                                .font(.system(size: 12, weight: .bold))
-                                        }
-                                        Text(isTestingProxy ? "Testing..." : "Test Proxy")
-                                            .font(.caption.bold())
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Data-Saver 720p Stream")
+                                            .font(.system(size: 16, weight: .bold))
+                                        Text("Transcode remote MP4s to fast-start 720p to save data.")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.white.opacity(0.68))
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .liquidGlassCapsule()
+                                    Spacer()
+                                    Toggle("", isOn: $store.data.settings.dataSaverStream)
+                                        .labelsHidden()
+                                        .tint(Theme.accent)
                                 }
-                                .disabled(isTestingProxy)
 
-                                if let proxyTestStatus {
-                                    Text(proxyTestStatus)
-                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                                        .foregroundStyle(Theme.accentBright)
-                                        .lineLimit(1)
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Auto Data-Saver on Cellular")
+                                            .font(.system(size: 15, weight: .bold))
+                                        Text("Automatically switch to 720p streams when off Wi-Fi.")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: $store.data.settings.autoDataSaverOnCellular)
+                                        .labelsHidden()
+                                        .tint(Theme.accent)
                                 }
-                                Spacer()
                             }
                         }
 
+                        // 4. PRIVACY PROXY DROPDOWN (Remote-gated)
+                        if flagEnabled("privacy_proxy") {
+                            settingsDropdown(
+                                .privacy,
+                                icon: "network.badge.shield.half.filled",
+                                title: "Privacy Media Proxy",
+                                summary: store.data.settings.privacyMediaProxy ? "IP Proxy On" : "IP Proxy Off"
+                            ) {
+                                HStack(spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text("Privacy Media Proxy (Mask IP)")
+                                            .font(.system(size: 16, weight: .bold))
+                                        Text("Relay remote videos & images through the VPS to hide your IP.")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(.white.opacity(0.68))
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: $store.data.settings.privacyMediaProxy)
+                                        .labelsHidden()
+                                        .tint(Theme.accent)
+                                }
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        Task { await runProxyTest() }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            if isTestingProxy {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .tint(.white)
+                                            } else {
+                                                Image(systemName: "network.badge.shield.half.filled")
+                                                    .font(.system(size: 12, weight: .bold))
+                                            }
+                                            Text(isTestingProxy ? "Testing..." : "Test Proxy")
+                                                .font(.caption.bold())
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .liquidGlassCapsule()
+                                    }
+                                    .disabled(isTestingProxy)
+
+                                    if let proxyTestStatus {
+                                        Text(proxyTestStatus)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(Theme.accentBright)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                            }
+                        }
+
+                        // 5. APPEARANCE DROPDOWN
                         settingsDropdown(
                             .appearance,
                             icon: "drop.fill",
                             title: "Appearance",
-                            summary: "\(store.data.settings.tintedGlass ? "Tinted" : "Clear") Glass · \(store.data.settings.controlsCollapsed ? "Collapsed" : "Expanded")"
+                            summary: "\(Theme.activeAccentName) · \(store.data.settings.controlsCollapsed ? "Collapsed" : "Expanded")"
                         ) {
-                            Text("Liquid Glass")
+                            Text("Accent Color")
                                 .font(.system(size: 16, weight: .bold))
-                            Text("Tinted makes buttons and panels more solid and darkens the background.")
+                            Text("Updates active pills, buttons, hearts, and progress bars live.")
                                 .font(.system(size: 13))
                                 .foregroundStyle(.white.opacity(0.68))
 
-                            HStack(spacing: 10) {
-                                pillOption(title: "Clear", active: !store.data.settings.tintedGlass) {
-                                    store.data.settings.tintedGlass = false
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 10) {
+                                    ForEach(Theme.accentPresets) { preset in
+                                        let isSelected = Theme.normalizeHex(store.data.settings.accentColorHex) == preset.hex
+                                        Button {
+                                            store.data.settings.accentColorHex = preset.hex
+                                        } label: {
+                                            VStack(spacing: 6) {
+                                                ZStack {
+                                                    Circle()
+                                                        .fill(Theme.color(forHex: preset.hex))
+                                                        .frame(width: 34, height: 34)
+                                                        .overlay(
+                                                            Circle()
+                                                                .stroke(Color.white.opacity(isSelected ? 0.95 : 0.25), lineWidth: isSelected ? 2.5 : 1)
+                                                        )
+                                                    if isSelected {
+                                                        Image(systemName: "checkmark")
+                                                            .font(.system(size: 13, weight: .black))
+                                                            .foregroundStyle(preset.hex == "#E4E4E7" ? Color.black : Color.white)
+                                                    }
+                                                }
+                                                Text(preset.name)
+                                                    .font(.system(size: 11, weight: isSelected ? .bold : .medium))
+                                                    .foregroundStyle(isSelected ? .white : .white.opacity(0.72))
+                                            }
+                                            .padding(.vertical, 4)
+                                            .padding(.horizontal, 4)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                pillOption(title: "Tinted", active: store.data.settings.tintedGlass) {
-                                    store.data.settings.tintedGlass = true
+                            }
+
+                            if flagEnabled("tinted_glass") {
+                                Divider().overlay(Color.white.opacity(0.14))
+
+                                Text("Liquid Glass")
+                                    .font(.system(size: 16, weight: .bold))
+                                Text("Tinted makes buttons and panels more solid and darkens the background.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(.white.opacity(0.68))
+
+                                HStack(spacing: 10) {
+                                    pillOption(title: "Clear", active: !store.data.settings.tintedGlass) {
+                                        store.data.settings.tintedGlass = false
+                                    }
+                                    pillOption(title: "Tinted", active: store.data.settings.tintedGlass) {
+                                        store.data.settings.tintedGlass = true
+                                    }
                                 }
                             }
 
@@ -2771,7 +2801,6 @@ struct GoonedSettingsModal: View {
                                 Spacer()
                                 if !store.data.downloaded.isEmpty {
                                     Button {
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                         offline.clearAllDownloads()
                                     } label: {
                                         Text("Clear Vault")
@@ -2783,83 +2812,85 @@ struct GoonedSettingsModal: View {
                                 }
                             }
 
-                            Divider().overlay(Color.white.opacity(0.14))
+                            if flagEnabled("cloud_vault") {
+                                Divider().overlay(Color.white.opacity(0.14))
 
-                            // Phase 10: Encrypted Cloud Vault Backup & Status
-                            VStack(alignment: .leading, spacing: 6) {
+                                // Phase 10: Encrypted Cloud Vault Backup & Status
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Encrypted Cloud Vault")
+                                                .font(.system(size: 15, weight: .bold))
+                                            Text(cloudVaultCount.map { "\($0) encrypted in cloud" } ?? "AES-256 cloud backup for offline videos")
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(.white.opacity(0.68))
+                                        }
+                                        Spacer()
+                                        Button {
+                                            Task {
+                                                isBackingUpVault = true
+                                                cloudVaultStatus = "Encrypting & uploading..."
+                                                let res = await offline.backupVaultToCloud()
+                                                if let count = await offline.fetchCloudVaultCount() {
+                                                    cloudVaultCount = count
+                                                }
+                                                if res.uploaded == 0 && res.failed == 0 {
+                                                    cloudVaultStatus = "No local MP4 videos to back up"
+                                                } else if res.failed == 0 {
+                                                    cloudVaultStatus = "Backed up \(res.uploaded) video\(res.uploaded == 1 ? "" : "s")"
+                                                } else {
+                                                    cloudVaultStatus = "Uploaded \(res.uploaded) · \(res.failed) failed"
+                                                }
+                                                isBackingUpVault = false
+                                            }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                if isBackingUpVault {
+                                                    ProgressView()
+                                                        .controlSize(.mini)
+                                                        .tint(.white)
+                                                }
+                                                Text(isBackingUpVault ? "Backing Up..." : "Back Up to Cloud")
+                                                    .font(.caption.bold())
+                                            }
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 7)
+                                            .liquidGlassCapsule(active: true)
+                                        }
+                                        .disabled(isBackingUpVault || license.status.licenseKey.isEmpty)
+                                    }
+                                    if let cloudVaultStatus {
+                                        Text(cloudVaultStatus)
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.accentBright)
+                                    }
+                                }
+                                .task {
+                                    cloudVaultCount = await offline.fetchCloudVaultCount()
+                                }
+                            }
+
+                            if flagEnabled("feed_rotation") {
+                                Divider().overlay(Color.white.opacity(0.14))
+
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("Encrypted Cloud Vault")
+                                        Text("Feed Rotation History")
                                             .font(.system(size: 15, weight: .bold))
-                                        Text(cloudVaultCount.map { "\($0) encrypted in cloud" } ?? "AES-256 cloud backup for offline videos")
+                                        Text("\(store.data.seenIDs.count) watched videos excluded from repeating")
                                             .font(.system(size: 12))
                                             .foregroundStyle(.white.opacity(0.68))
                                     }
                                     Spacer()
                                     Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        Task {
-                                            isBackingUpVault = true
-                                            cloudVaultStatus = "Encrypting & uploading..."
-                                            let res = await offline.backupVaultToCloud()
-                                            if let count = await offline.fetchCloudVaultCount() {
-                                                cloudVaultCount = count
-                                            }
-                                            if res.uploaded == 0 && res.failed == 0 {
-                                                cloudVaultStatus = "No local MP4 videos to back up"
-                                            } else if res.failed == 0 {
-                                                cloudVaultStatus = "Backed up \(res.uploaded) video\(res.uploaded == 1 ? "" : "s")"
-                                            } else {
-                                                cloudVaultStatus = "Uploaded \(res.uploaded) · \(res.failed) failed"
-                                            }
-                                            isBackingUpVault = false
-                                        }
+                                        store.clearSeenHistory()
                                     } label: {
-                                        HStack(spacing: 5) {
-                                            if isBackingUpVault {
-                                                ProgressView()
-                                                    .controlSize(.mini)
-                                                    .tint(.white)
-                                            }
-                                            Text(isBackingUpVault ? "Backing Up..." : "Back Up to Cloud")
-                                                .font(.caption.bold())
-                                        }
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 7)
-                                        .liquidGlassCapsule(active: true)
+                                        Text("Reset Seen")
+                                            .font(.caption.bold())
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 8)
+                                            .liquidGlassCapsule()
                                     }
-                                    .disabled(isBackingUpVault || license.status.licenseKey.isEmpty)
-                                }
-                                if let cloudVaultStatus {
-                                    Text(cloudVaultStatus)
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.accentBright)
-                                }
-                            }
-                            .task {
-                                cloudVaultCount = await offline.fetchCloudVaultCount()
-                            }
-
-                            Divider().overlay(Color.white.opacity(0.14))
-
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Feed Rotation History")
-                                        .font(.system(size: 15, weight: .bold))
-                                    Text("\(store.data.seenIDs.count) watched videos excluded from repeating")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(.white.opacity(0.68))
-                                }
-                                Spacer()
-                                Button {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    store.clearSeenHistory()
-                                } label: {
-                                    Text("Reset Seen")
-                                        .font(.caption.bold())
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 8)
-                                        .liquidGlassCapsule()
                                 }
                             }
 
@@ -2879,7 +2910,6 @@ struct GoonedSettingsModal: View {
                                             if !license.status.licenseKey.isEmpty {
                                                 Button {
                                                     UIPasteboard.general.string = license.status.licenseKey
-                                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                     syncStatusMessage = "Copied license key!"
                                                 } label: {
                                                     Image(systemName: "doc.on.doc")
@@ -2907,7 +2937,6 @@ struct GoonedSettingsModal: View {
                                     if !license.status.licenseKey.isEmpty {
                                         Button {
                                             UIPasteboard.general.string = license.status.licenseKey
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                             syncStatusMessage = "Copied \(license.status.licenseKey)"
                                         } label: {
                                             Label("Copy Key", systemImage: "doc.on.doc")
@@ -3029,6 +3058,7 @@ struct GoonedSettingsModal: View {
             }
             .task {
                 await license.checkLatestAppVersion()
+                await license.fetchRemoteConfig()
             }
             .foregroundStyle(.white)
             .background(
@@ -3075,7 +3105,6 @@ struct GoonedSettingsModal: View {
 
     private func pillOption(title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             Text(title)
@@ -3222,7 +3251,6 @@ struct AlgorithmEditorSheet: View {
                                     HStack(spacing: 6) {
                                         ForEach(suggestions.prefix(8)) { s in
                                             Button {
-                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 store.addBoostedTags(s.value)
                                                 boostInput = ""
                                                 suggestions = []
@@ -3264,7 +3292,6 @@ struct AlgorithmEditorSheet: View {
                                                 (PornTagCatalog.normalize($0, categories: store.categories) ?? $0.lowercased()) == category
                                             }
                                             Button {
-                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 if isPinned {
                                                     store.removeBoostedTag(category)
                                                 } else {
@@ -3301,7 +3328,6 @@ struct AlgorithmEditorSheet: View {
                                 Spacer()
                                 if !store.topAlgorithmTags.isEmpty || !store.topAlgorithmSubredditEntries.isEmpty {
                                     Button {
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                         store.resetAlgorithm()
                                     } label: {
                                         Text("Reset Profile")
@@ -3337,7 +3363,6 @@ struct AlgorithmEditorSheet: View {
                                                 .frame(minWidth: 32, alignment: .trailing)
 
                                             Button {
-                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 store.adjustLearnedTag(entry.tag, delta: -3.0)
                                             } label: {
                                                 Image(systemName: "minus")
@@ -3347,7 +3372,6 @@ struct AlgorithmEditorSheet: View {
                                             }
 
                                             Button {
-                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 store.adjustLearnedTag(entry.tag, delta: 3.0)
                                             } label: {
                                                 Image(systemName: "plus")
@@ -3357,7 +3381,6 @@ struct AlgorithmEditorSheet: View {
                                             }
 
                                             Button {
-                                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                                 store.removeLearnedTag(entry.tag)
                                             } label: {
                                                 Image(systemName: "xmark")
@@ -3502,7 +3525,6 @@ struct AlgorithmEditorSheet: View {
             : store.data.algorithm.boostedTags.contains { $0.lowercased() == lower }
 
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             if isBlock {
                 if isActive {
                     store.removeBlockedTag(lower)
@@ -3536,7 +3558,6 @@ struct AlgorithmEditorSheet: View {
 
     private func addPinnedTags() {
         guard !boostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         store.addBoostedTags(boostInput)
         boostInput = ""
         suggestions = []
@@ -3544,7 +3565,6 @@ struct AlgorithmEditorSheet: View {
 
     private func addBlockedTags() {
         guard !blockInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         store.addBlockedTags(blockInput)
         blockInput = ""
     }
@@ -3561,7 +3581,6 @@ struct AlgorithmEditorSheet: View {
                         Text(item.label)
                             .font(.system(size: 12.5, weight: .semibold))
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             onRemove(item.key)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -3667,7 +3686,6 @@ struct WipeDataSheet: View {
                         isWiping = true
                         await store.performSelectiveWipe(options: options, app: app)
                         isWiping = false
-                        UINotificationFeedbackGenerator().notificationOccurred(.success)
                         dismiss()
                         onComplete()
                     }
@@ -3764,7 +3782,6 @@ struct CreatorProfileGridView: View {
     }
 
     private func toggleFollow() {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if let r34Tag = r34BookmarkTarget {
             store.toggleSavedRule34Tag(r34Tag)
             return
@@ -3785,7 +3802,6 @@ struct CreatorProfileGridView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 12) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onClose()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -3906,7 +3922,6 @@ struct CreatorProfileGridView: View {
                         ) {
                             ForEach(displayedItems) { gif in
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     onSelectPost(gif, displayedItems, model.currentCursor, model.canLoadMore)
                                 } label: {
                                     GridThumb(gif: gif, isOfflineBadge: OfflineManager.shared.isDownloaded(gif))
@@ -4018,7 +4033,6 @@ struct AlgorithmStudioControlsCard: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 6)], spacing: 6) {
                         ForEach(taste.state.suppressedCreators.prefix(24), id: \.self) { creator in
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 taste.unmuteCreator(creator)
                             } label: {
                                 HStack(spacing: 4) {
@@ -4054,7 +4068,6 @@ struct AlgorithmStudioControlsCard: View {
                 Spacer()
                 if taste.positiveVisualCount > 0 || taste.negativeVisualCount > 0 {
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         taste.clearVisualTaste()
                     } label: {
                         Text("Reset Visual")
@@ -4131,7 +4144,6 @@ struct ColdStartTastePickerSheet: View {
                             ForEach(quickNiches, id: \.self) { tag in
                                 let picked = selectedTags.contains(tag)
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     if picked { selectedTags.remove(tag) } else { selectedTags.insert(tag) }
                                 } label: {
                                     Text(PornTagCatalog.displayTitle(for: tag))
@@ -4174,7 +4186,6 @@ struct ColdStartTastePickerSheet: View {
                 }
 
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     for tag in selectedTags {
                         store.addBoostedTags(tag)
                     }
@@ -4296,7 +4307,6 @@ struct Rule34SearchFilterBar: View {
                 if !activeQuery.isEmpty {
                     let isSaved = store.isSavedRule34Tag(activeQuery)
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         store.toggleSavedRule34Tag(activeQuery)
                     } label: {
                         Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
@@ -4372,13 +4382,12 @@ struct Rule34SearchFilterBar: View {
                 }
             }
 
-            // Quick filter pills: No AI / Sound / Score 50+ / Sort
+            // Quick filter pills: No AI / Sort
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     // R1: 3-state AI filter cycle button
                     let aiMode = store.data.r34AiFilterMode
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         let next = aiMode == "hide" ? "all" : (aiMode == "all" ? "only" : "hide")
                         store.setR34AiFilterMode(next)
                         onApply(activeQuery, activeSort)
@@ -4389,24 +4398,6 @@ struct Rule34SearchFilterBar: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .liquidGlassCapsule(tinted: true, active: aiMode != "all")
-                    }
-
-                    let hasSound = chips.contains("sound")
-                    Button { toggleQuickToken("sound") } label: {
-                        Label("Sound", systemImage: "speaker.wave.2.fill")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .liquidGlassCapsule(tinted: true, active: hasSound)
-                    }
-
-                    let hasScore50 = chips.contains("score:>50")
-                    Button { toggleQuickToken("score:>50") } label: {
-                        Text("★ 50+")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .liquidGlassCapsule(tinted: true, active: hasScore50)
                     }
 
                     Menu {
@@ -4421,29 +4412,6 @@ struct Rule34SearchFilterBar: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
                             .liquidGlassCapsule(tinted: true)
-                    }
-                }
-            }
-
-            // R9: Curated quick-discovery strip
-            let blocked = Set(store.data.algorithm.blockedTags.map { $0.lowercased() })
-                .union(SmartTasteEngine.shared.state.suppressedTags.map { $0.lowercased() })
-            let quickTags = Rule34API.curatedQuickTags.filter { !blocked.contains($0.lowercased()) && !chips.contains($0) }
-            if !quickTags.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(quickTags.prefix(12), id: \.self) { tag in
-                            Button {
-                                appendTag(tag)
-                            } label: {
-                                Text("#\(tag)")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.white.opacity(0.85))
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(Color.white.opacity(0.08), in: Capsule())
-                            }
-                        }
                     }
                 }
             }
@@ -4510,7 +4478,6 @@ struct Rule34MainGridView: View {
                     ) {
                         ForEach(model.items) { gif in
                             Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 onSelectPost(gif)
                             } label: {
                                 r34GridTile(gif)

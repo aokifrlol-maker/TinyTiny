@@ -126,6 +126,7 @@ final class LicenseManager: ObservableObject {
     @Published var isChecking: Bool = false
     @Published var errorMessage: String?
     @Published var remoteConfig: RemoteAppConfig?
+    @Published var remoteSettingFlags: [String: Bool] = [:]
     @Published var latestAppVersion: String? = nil
     @Published var dismissedAnnouncementId: String = UserDefaults.standard.string(forKey: "tinytiny.dismissed.announcement") ?? ""
 
@@ -326,12 +327,47 @@ final class LicenseManager: ObservableObject {
     }
 
     private func applyRemoteConfig(from json: [String: Any]) {
-        guard let cfgDict = json["config"] as? [String: Any],
-              let data = try? JSONSerialization.data(withJSONObject: cfgDict),
+        if let flags = parseSettingFlags(from: json) {
+            remoteSettingFlags = flags
+        }
+        guard let cfgDict = json["config"] as? [String: Any] else { return }
+        if let flags = parseSettingFlags(from: cfgDict) {
+            remoteSettingFlags = flags
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: cfgDict),
               let cfg = try? JSONDecoder().decode(RemoteAppConfig.self, from: data) else {
             return
         }
         remoteConfig = cfg
+    }
+
+    private func parseSettingFlags(from dict: [String: Any]) -> [String: Bool]? {
+        guard let rawFlags = dict["settingFlags"] as? [String: Any] else { return nil }
+        var parsed: [String: Bool] = [:]
+        for (key, value) in rawFlags {
+            if let b = value as? Bool {
+                parsed[key] = b
+            } else if let n = value as? NSNumber {
+                parsed[key] = n.boolValue
+            }
+        }
+        return parsed
+    }
+
+    func fetchRemoteConfig() async {
+        guard let url = URL(string: "\(Self.defaultServerURL)/v1/app/config") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await session.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return
+        }
+        if let flags = parseSettingFlags(from: json) {
+            remoteSettingFlags = flags
+        }
+        applyRemoteConfig(from: json)
     }
 
     func reportError(source: String, detail: String) {
@@ -523,6 +559,9 @@ final class LicenseManager: ObservableObject {
 
     /// Silent check on cold launch / foreground; only flags expired/revoked when server definitively rejects.
     func verifySilently() async {
+        Task { @MainActor [weak self] in
+            await self?.fetchRemoteConfig()
+        }
         guard status.isActivated, !status.licenseKey.isEmpty, !isChecking,
               let url = URL(string: "\(normalizedBaseURL)/v1/verify") else { return }
 
@@ -1168,7 +1207,6 @@ struct LicenseGateView: View {
                                 Button {
                                     keyInput = ""
                                     license.errorMessage = nil
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.system(size: 17))
@@ -1181,7 +1219,6 @@ struct LicenseGateView: View {
                                 if let pasted = UIPasteboard.general.string, !pasted.isEmpty {
                                     keyInput = LicenseManager.canonicalizeLicenseKey(pasted)
                                     license.errorMessage = nil
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 }
                             } label: {
                                 Text("Paste")
@@ -1226,7 +1263,6 @@ struct LicenseGateView: View {
                             HStack(spacing: 10) {
                                 Button {
                                     UIPasteboard.general.string = license.status.licenseKey
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     copiedToast = true
                                     Task {
                                         try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -1243,10 +1279,8 @@ struct LicenseGateView: View {
                                 Button {
                                     Task {
                                         if await license.checkStatusManually() {
-                                            UINotificationFeedbackGenerator().notificationOccurred(.success)
                                             onActivated()
                                         } else {
-                                            UINotificationFeedbackGenerator().notificationOccurred(.error)
                                         }
                                     }
                                 } label: {
@@ -1283,10 +1317,8 @@ struct LicenseGateView: View {
         guard !license.isChecking, !trimmed.isEmpty else { return }
         Task {
             if await license.activate(rawKey: trimmed) {
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 onActivated()
             } else {
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
             }
         }
     }
