@@ -581,9 +581,9 @@ async function browseHentaiFox(page = 1, sort = "latest", lang = "all", query = 
   if (q) {
     url = `https://hentaifox.com/search/?q=${encodeURIComponent(q)}&page=${page}`;
   } else if (sort === "popular") {
-    url = page <= 1 ? "https://hentaifox.com/?sort=popular" : `https://hentaifox.com/page/${page}/?sort=popular`;
+    url = page <= 1 ? "https://hentaifox.com/?sort=popular" : page === 2 ? "https://hentaifox.com/page/2/?sort=popular" : `https://hentaifox.com/pag/${page}/?sort=popular`;
   } else {
-    url = page <= 1 ? "https://hentaifox.com/" : `https://hentaifox.com/page/${page}/`;
+    url = page <= 1 ? "https://hentaifox.com/" : page === 2 ? "https://hentaifox.com/page/2/" : `https://hentaifox.com/pag/${page}/`;
   }
   const html = await fastFetchText(url, { Referer: "https://hentaifox.com/" }, warpFetch);
   if (!html) return [];
