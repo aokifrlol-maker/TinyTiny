@@ -190,7 +190,7 @@ private data class ActiveDwellSession(
  */
 class AlgoV3Engine private constructor() {
     companion object {
-        val shared = AlgoV3Engine()
+        val shared: AlgoV3Engine by lazy { AlgoV3Engine() }
         private const val STATE_FILENAME = "gooned_algo_v3.json"
         private const val SNAPSHOT_PREFS = "tt_algo_v3_snapshot"
         private const val SNAPSHOT_KEY = "foryou_next_8_v2"

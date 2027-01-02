@@ -330,7 +330,7 @@ object VPSVisualAI {
 
 class SmartTasteEngine private constructor() {
     companion object {
-        val shared = SmartTasteEngine()
+        val shared: SmartTasteEngine by lazy { SmartTasteEngine() }
         private const val TASTE_FILENAME = "gooned_taste_v2.json"
         private const val HIDDEN_GENDERS_PREF = "tinytiny.of.hidden_genders.v1"
 
