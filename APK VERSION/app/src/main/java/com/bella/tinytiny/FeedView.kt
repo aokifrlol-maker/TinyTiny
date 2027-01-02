@@ -1391,6 +1391,7 @@ private fun BoxScope.ReelHoldDetailsOverlay(
                             }
                             gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
                             gif.isRule34Post -> onSelectRule34Tag(if (!author.equals("rule34", true)) "user:$author" else "")
+                            gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$author")
                             !gif.isLongVideoPost -> onSelectUser(author)
                         }
                     }
@@ -1564,6 +1565,7 @@ private fun BoxScope.ReelActiveOverlay(
                                         gif.isRule34Post -> {
                                             onSelectRule34Tag(if (!rawAuthor.isNullOrEmpty()) "user:$rawAuthor" else "")
                                         }
+                                        (gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true)) && !rawAuthor.isNullOrEmpty() -> onSelectUser("erome:$rawAuthor")
                                         gif.isLongVideoPost -> onShowMore()
                                         !rawAuthor.isNullOrEmpty() -> onSelectUser(rawAuthor)
                                         gif.subreddit != null -> onSelectSubreddit(gif.subreddit!!)
@@ -2570,6 +2572,7 @@ fun PostMoreSheet(
                                 }
                                 gif.isRule34VideoPost -> { /* no-op for rule34video.com */ }
                                 gif.isRule34Post -> onSelectRule34Tag(if (!u.equals("rule34", true) && !u.equals("rule34video.com", true)) "user:$u" else "")
+                                gif.id.startsWith("lv_er_") || gif.subreddit.equals("Erome", true) -> onSelectUser("erome:$u")
                                 !gif.isLongVideoPost -> onSelectUser(u)
                                 else -> {}
                             }

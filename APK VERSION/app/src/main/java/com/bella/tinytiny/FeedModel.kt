@@ -134,6 +134,7 @@ sealed class FeedSource {
     data class OFSearch(val query: String) : FeedSource()
     data class LongVideos(val site: LongVideoSite) : FeedSource()
     data class LongSearch(val site: LongVideoSite, val query: String) : FeedSource()
+    data class EromeUser(val username: String) : FeedSource()
     data class PixivSub(val subTab: PixivSubTab) : FeedSource()
     data class PixivSearch(val query: String) : FeedSource()
     data class PixivUser(val userId: String, val displayName: String? = null) : FeedSource()
@@ -209,6 +210,7 @@ sealed class FeedSource {
             is OFSearch -> "OF: $query"
             is LongVideos -> if (site == LongVideoSite.ALL) "Long Videos" else site.displayTitle
             is LongSearch -> if (site == LongVideoSite.ALL) "Long: $query" else "${site.displayTitle}: $query"
+            is EromeUser -> "@$username"
             is PixivSub -> if (subTab == PixivSubTab.FANBOX) "Pixiv FANBOX" else "Pixiv · ${subTab.label}"
             is PixivSearch -> "Pixiv: $query"
             is PixivUser -> displayName?.takeIf { it.isNotBlank() }?.let { "Pixiv · $it" } ?: "Pixiv #$userId"
@@ -245,6 +247,7 @@ sealed class FeedSource {
             is OFSearch -> "ofsearch" to query
             is LongVideos -> "longvideos" to site.rawValue
             is LongSearch -> "longsearch" to "${site.rawValue}:$query"
+            is EromeUser -> "eromeuser" to username
             is PixivSub -> "pixiv" to subTab.key
             is PixivSearch -> "pixivsearch" to query
             is PixivUser -> "pixivuser" to userId
@@ -372,7 +375,7 @@ class FeedModel(
         is FeedSource.RedditSaved, is FeedSource.RedditUpvoted,
         is FeedSource.OFCreator, is FeedSource.OFSearch,
         is FeedSource.PixivSearch, is FeedSource.PixivUser, is FeedSource.FanboxCreator,
-        is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch -> true
+        is FeedSource.User, is FeedSource.Subreddit, is FeedSource.LongSearch, is FeedSource.EromeUser -> true
         is FeedSource.PixivSub -> src.subTab == PixivSubTab.BOOKMARKS
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
@@ -894,6 +897,7 @@ class FeedModel(
         is FeedSource.OFSearch -> OnlyFansAPI.searchPosts(src.query, cursor)
         is FeedSource.LongVideos -> LongVideoAPI.fetchFeed(src.site, s.rawValue, null, cursor)
         is FeedSource.LongSearch -> LongVideoAPI.fetchFeed(src.site, s.rawValue, src.query, cursor)
+        is FeedSource.EromeUser -> LongVideoAPI.fetchEromeUser(src.username, cursor)
         is FeedSource.PixivSub -> PixivAPI.fetchSubTab(src.subTab, after = cursor)
         is FeedSource.PixivSearch -> PixivAPI.search(src.query, after = cursor)
         is FeedSource.PixivUser -> PixivAPI.userWorks(src.userId, after = cursor)

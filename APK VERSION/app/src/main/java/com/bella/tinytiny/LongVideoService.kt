@@ -469,6 +469,56 @@ object LongVideoAPI {
     private val eromeTitleRegex = Regex("""class="album-title"[^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
     private val eromeUserRegex = Regex("""class="album-user"[^>]*>([^<]+)<""", RegexOption.IGNORE_CASE)
 
+    suspend fun fetchEromeUser(username: String, after: String? = null): GoonedFeedResponse = withContext(Dispatchers.IO) {
+        val cleanUser = username.trim().removePrefix("@")
+        if (cleanUser.isEmpty()) return@withContext GoonedFeedResponse()
+        val page = after?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val enc = URLEncoder.encode(cleanUser, "UTF-8").replace("+", "%20")
+        val profileUrl = "https://www.erome.com/$enc?page=$page"
+        val html = fetchString(profileUrl, desktop = true, referer = "https://www.erome.com/")
+        val out = mutableListOf<Gif>()
+        val seen = mutableSetOf<String>()
+        if (!html.isNullOrEmpty()) {
+            val blocks = html.split(Regex("""id="album-\d+"""")).drop(1)
+            for (block in blocks) {
+                if (out.size >= 24) break
+                val m = eromeCardRegex.find(block) ?: continue
+                val rel = m.groupValues[1]
+                val code = m.groupValues[2]
+                val rawAlt = m.groupValues[3]
+                val thumb = m.groupValues[4]
+                val id = "lv_er_$code"
+                if (!seen.add(id)) continue
+                val parsedTitle = eromeTitleRegex.find(block)?.groupValues?.getOrNull(1)?.let { decodeHtml(it).trim() }.orEmpty()
+                val altTitle = decodeHtml(rawAlt.replace(Regex("""\s*#[A-Za-z0-9_]+\s*$"""), "").trim())
+                val parsedUser = eromeUserRegex.find(block)?.groupValues?.getOrNull(1)?.let { decodeHtml(it).trim() }.orEmpty()
+                val fullUrl = "https://www.erome.com$rel"
+                out.add(
+                    Gif(
+                        id = id,
+                        title = parsedTitle.ifEmpty { altTitle }.ifEmpty { "Erome Album" },
+                        author = parsedUser.ifEmpty { cleanUser },
+                        subreddit = "Erome",
+                        width = 720,
+                        height = 1280,
+                        mediaType = "video",
+                        posterUrl = thumb,
+                        thumbnailUrl = thumb,
+                        sourceUrl = fullUrl,
+                        permalink = fullUrl
+                    )
+                )
+            }
+        }
+        // Fallback if Erome blocks direct profile page: search Erome for this username
+        if (out.isEmpty()) {
+            val searched = fetchErome(cleanUser, "new", page)
+            val exactUser = searched.filter { it.author.equals(cleanUser, ignoreCase = true) }
+            out.addAll(if (exactUser.isNotEmpty()) exactUser else searched)
+        }
+        GoonedFeedResponse(posts = out, after = if (out.size >= 6) (page + 1).toString() else null)
+    }
+
     private suspend fun fetchErome(query: String, sort: String, page: Int): List<Gif> {
         val url = if (query.isEmpty()) {
             val path = if (sort == "new") "explore/new" else "explore"

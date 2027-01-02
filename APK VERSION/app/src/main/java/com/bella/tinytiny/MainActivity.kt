@@ -428,7 +428,7 @@ private class MainShellState {
     }
 
     fun isCreatorProfile(src: FeedSource): Boolean = when (src) {
-        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit, is FeedSource.PixivUser, is FeedSource.FanboxCreator -> true
+        is FeedSource.User, is FeedSource.XUser, is FeedSource.OFCreator, is FeedSource.Subreddit, is FeedSource.PixivUser, is FeedSource.FanboxCreator, is FeedSource.EromeUser -> true
         is FeedSource.Rule34 -> src.tag.trim().isNotEmpty()
         else -> false
     }
@@ -797,7 +797,10 @@ private fun MainShellFeedHost(
                 onCurrentPostChanged = { shell.slotPostIDs[shell.activeChannel] = it },
                 onOpenCategories = { shell.activeTab = GoonedDockTab.BROWSE },
                 onSelectSubreddit = { shell.selectFeed(FeedSource.Subreddit(it), scope) },
-                onSelectUser = { shell.selectFeed(FeedSource.User(it), scope) },
+                onSelectUser = { u ->
+                    if (u.startsWith("erome:")) shell.selectFeed(FeedSource.EromeUser(u.removePrefix("erome:")), scope)
+                    else shell.selectFeed(FeedSource.User(u), scope)
+                },
                 onSelectXUser = { shell.selectXOrLogin(FeedSource.XUser(it), scope) },
                 onSelectRule34Tag = { shell.selectFeed(FeedSource.Rule34(it), scope) },
                 onSelectOFCreator = { id, h -> shell.selectFeed(FeedSource.OFCreator(id, h, null), scope) },
