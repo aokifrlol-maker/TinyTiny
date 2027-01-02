@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import * as cheerio from "cheerio";
 
 const WORKER_BASE = "https://tinytiny-license.aokifrlol.workers.dev";
 const ART_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -870,7 +871,305 @@ function detectDominantGalleryPrefix(html, baseUrl) {
   return ranked.length > 0 && ranked[0][1] >= 4 ? `/${ranked[0][0]}/` : "";
 }
 
+async function fastFetchWithMeta(url, headers = {}, warpFetch = null, timeoutMs = 12000) {
+  const h = { "User-Agent": ART_UA, "Accept-Language": "en-US,en;q=0.9", Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", ...headers };
+  let lastStatus = 0;
+  try {
+    const r = await fetch(url, { headers: h, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
+    lastStatus = r.status;
+    if (r.ok) return { ok: true, status: r.status, finalUrl: r.url || url, text: await r.text() };
+  } catch {}
+  if (typeof warpFetch === "function") {
+    try {
+      const r2 = await warpFetch(url, { headers: h, timeoutMs });
+      if (r2) {
+        lastStatus = r2.status || lastStatus;
+        if (r2.ok) return { ok: true, status: r2.status, finalUrl: r2.url || url, text: await r2.text() };
+      }
+    } catch {}
+  }
+  return { ok: false, status: lastStatus, finalUrl: url, text: "" };
+}
+
+// ============================================================================
+// 6A. OFFICIAL API-FIRST ADAPTER: MANGADEX (api.mangadex.org)
+// ============================================================================
+async function browseMangaDex(bp, page = 1, sort = "latest", lang = "all", query = "") {
+  const limit = 24;
+  const offset = Math.max(0, (page - 1) * limit);
+  const qs = new URLSearchParams();
+  qs.set("limit", String(limit));
+  qs.set("offset", String(offset));
+  qs.append("contentRating[]", "erotica");
+  qs.append("contentRating[]", "pornographic");
+  qs.append("includes[]", "cover_art");
+  qs.append("includes[]", "author");
+  qs.append("includes[]", "artist");
+  qs.set("hasAvailableChapters", "true");
+  if (query) {
+    qs.set("title", query);
+  }
+  if (lang && lang !== "all") {
+    qs.append("availableTranslatedLanguage[]", lang);
+  }
+  if (sort === "popular") {
+    qs.set("order[followedCount]", "desc");
+  } else {
+    qs.set("order[latestUploadedChapter]", "desc");
+  }
+  try {
+    const r = await fetch(`https://api.mangadex.org/manga?${qs.toString()}`, {
+      headers: { "User-Agent": "FeedFap/3.2 (https://tinytiny-license.aokifrlol.workers.dev)" },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!r.ok) return [];
+    const data = await r.json();
+    const list = Array.isArray(data?.data) ? data.data : [];
+    return list.map((m) => {
+      const id = m.id;
+      const attrs = m.attributes || {};
+      const titleObj = attrs.title || {};
+      const title = titleObj.en || titleObj["ja-ro"] || Object.values(titleObj)[0] || `MangaDex #${id.slice(0, 8)}`;
+      const rels = Array.isArray(m.relationships) ? m.relationships : [];
+      const coverRel = rels.find((x) => x.type === "cover_art");
+      const coverFile = coverRel?.attributes?.fileName;
+      const rawCover = coverFile ? `https://uploads.mangadex.org/covers/${id}/${coverFile}.256.jpg` : "";
+      const artistRel = rels.find((x) => x.type === "artist") || rels.find((x) => x.type === "author");
+      const artist = artistRel?.attributes?.name || "";
+      const tags = (Array.isArray(attrs.tags) ? attrs.tags : [])
+        .map((t) => String(t?.attributes?.name?.en || "").toLowerCase())
+        .filter(Boolean)
+        .slice(0, 16);
+      return {
+        id,
+        source: bp.id,
+        title: String(title).trim(),
+        artist,
+        coverUrl: rawCover ? proxyImg(rawCover, "https://mangadex.org/") : "",
+        pages: 0,
+        language: String(attrs.originalLanguage || "ja").slice(0, 2),
+        tags,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function detailMangaDex(bp, id) {
+  const cleanId = String(id || "").trim();
+  if (!cleanId) return null;
+  const ua = { "User-Agent": "FeedFap/3.2 (https://tinytiny-license.aokifrlol.workers.dev)" };
+  try {
+    const [mResp, chRespEn] = await Promise.all([
+      fetch(`https://api.mangadex.org/manga/${encodeURIComponent(cleanId)}?includes[]=cover_art&includes[]=author&includes[]=artist`, { headers: ua, signal: AbortSignal.timeout(9000) }),
+      fetch(`https://api.mangadex.org/manga/${encodeURIComponent(cleanId)}/feed?limit=5&order[chapter]=asc&translatedLanguage[]=en&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic`, { headers: ua, signal: AbortSignal.timeout(9000) }),
+    ]);
+    if (!mResp.ok) return null;
+    const mData = (await mResp.json())?.data;
+    if (!mData) return null;
+    const attrs = mData.attributes || {};
+    const titleObj = attrs.title || {};
+    const title = titleObj.en || titleObj["ja-ro"] || Object.values(titleObj)[0] || cleanId;
+    const rels = Array.isArray(mData.relationships) ? mData.relationships : [];
+    const coverFile = rels.find((x) => x.type === "cover_art")?.attributes?.fileName;
+    const rawCover = coverFile ? `https://uploads.mangadex.org/covers/${cleanId}/${coverFile}.512.jpg` : "";
+    const artist = (rels.find((x) => x.type === "artist") || rels.find((x) => x.type === "author"))?.attributes?.name || "";
+    const tags = (Array.isArray(attrs.tags) ? attrs.tags : [])
+      .map((t) => String(t?.attributes?.name?.en || "").toLowerCase())
+      .filter(Boolean)
+      .slice(0, 35);
+
+    let chapters = chRespEn.ok ? ((await chRespEn.json())?.data || []) : [];
+    chapters = chapters.filter((c) => !c?.attributes?.externalUrl && Number(c?.attributes?.pages || 0) > 0);
+    if (chapters.length === 0) {
+      const chAll = await fetch(`https://api.mangadex.org/manga/${encodeURIComponent(cleanId)}/feed?limit=8&order[chapter]=asc&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&contentRating[]=pornographic`, { headers: ua, signal: AbortSignal.timeout(9000) });
+      if (chAll.ok) {
+        chapters = ((await chAll.json())?.data || []).filter((c) => !c?.attributes?.externalUrl && Number(c?.attributes?.pages || 0) > 0);
+      }
+    }
+    const pageUrls = [];
+    if (chapters.length > 0) {
+      const chId = chapters[0].id;
+      const ahResp = await fetch(`https://api.mangadex.org/at-home/server/${encodeURIComponent(chId)}`, { headers: ua, signal: AbortSignal.timeout(9000) });
+      if (ahResp.ok) {
+        const ah = await ahResp.json();
+        const base = ah?.baseUrl;
+        const hash = ah?.chapter?.hash;
+        const files = (Array.isArray(ah?.chapter?.dataSaver) && ah.chapter.dataSaver.length > 0)
+          ? { dir: "data-saver", list: ah.chapter.dataSaver }
+          : { dir: "data", list: Array.isArray(ah?.chapter?.data) ? ah.chapter.data : [] };
+        if (base && hash) {
+          for (const fname of files.list.slice(0, 120)) {
+            pageUrls.push(proxyImg(`${base}/${files.dir}/${hash}/${fname}`, "https://mangadex.org/"));
+          }
+        }
+      }
+    }
+    return {
+      id: cleanId,
+      source: bp.id,
+      title: String(title).trim(),
+      artist,
+      coverUrl: rawCover ? proxyImg(rawCover, "https://mangadex.org/") : (pageUrls[0] || ""),
+      pagesCount: pageUrls.length,
+      language: String(chapters[0]?.attributes?.translatedLanguage || attrs.originalLanguage || "en").slice(0, 2),
+      tags: [...new Set(tags)],
+      pageUrls,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
+// 6B. SMART CHEERIO DOM CARD EXTRACTOR + SPLASH ENTRY FOLLOWER
+// ============================================================================
+function extractImgFromElement($, el, baseUrl) {
+  const $el = $(el);
+  const pickUrl = (raw) => {
+    if (!raw) return "";
+    const s = String(raw).trim();
+    if (!s || s.startsWith("data:") || s.startsWith("blob:")) return "";
+    const u = resolveUrl(s, baseUrl);
+    if (!u || CHROME_IMG_RE.test(u)) return "";
+    return u;
+  };
+  const imgs = $el.is("img") ? $el : $el.find("img");
+  for (let i = 0; i < imgs.length; i++) {
+    const img = $(imgs[i]);
+    for (const attr of ["data-lazy-src", "data-src", "data-original", "data-echo", "data-url", "src"]) {
+      const u = pickUrl(img.attr(attr));
+      if (u) return u;
+    }
+    const srcset = img.attr("data-srcset") || img.attr("srcset");
+    if (srcset) {
+      const first = srcset.split(",")[0]?.trim().split(/\s+/)[0];
+      const u = pickUrl(first);
+      if (u) return u;
+    }
+  }
+  // Check <picture><source srcset>
+  const sources = $el.find("picture source");
+  for (let i = 0; i < sources.length; i++) {
+    const ss = $(sources[i]).attr("data-srcset") || $(sources[i]).attr("srcset");
+    if (ss) {
+      const first = ss.split(",")[0]?.trim().split(/\s+/)[0];
+      const u = pickUrl(first);
+      if (u) return u;
+    }
+  }
+  // Check inline background-image: url(...)
+  const bgNodes = $el.find("[style*='background']").addBack("[style*='background']");
+  for (let i = 0; i < bgNodes.length; i++) {
+    const style = $(bgNodes[i]).attr("style") || "";
+    const m = style.match(/url\(\s*['"]?([^'")]+)['"]?\s*\)/i);
+    if (m) {
+      const u = pickUrl(m[1]);
+      if (u) return u;
+    }
+  }
+  return "";
+}
+
+function discoverSplashEntryUrls(html, baseUrl) {
+  const $ = cheerio.load(html);
+  const origin = new URL(baseUrl).origin;
+  const scored = [];
+  const seen = new Set([baseUrl]);
+  $("a[href]").each((_, el) => {
+    const rawHref = $(el).attr("href") || "";
+    const abs = resolveUrl(rawHref, baseUrl);
+    if (!abs || !abs.startsWith(origin) || seen.has(abs)) return;
+    const p = new URL(abs).pathname.toLowerCase().replace(/\/+$/, "");
+    const text = decodeHtml($(el).text()).toLowerCase();
+    const cls = String($(el).attr("class") || "").toLowerCase();
+    let score = 0;
+    if (/^\/(go|home|browse|latest|gallery|galleries|manga|hentai|doujinshi|doujin|comics|read)$/.test(p)) score += 60;
+    if (/(enter|18\+|older|doujinshi|browse|latest|start reading|view all|home)/.test(text)) score += 40;
+    if (/(btn|button|cta|enter|primary)/.test(cls)) score += 20;
+    if (score >= 40) {
+      seen.add(abs);
+      scored.push({ url: abs, score });
+    }
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 4).map((x) => x.url);
+}
+
+function extractCardsWithDom(html, bp) {
+  const $ = cheerio.load(html);
+  const origin = new URL(bp.baseUrl).origin;
+  const prefix = (bp.galleryPrefix || "").toLowerCase();
+  const referer = bp.useReferer === false ? "" : bp.baseUrl;
+  const out = [];
+  const seen = new Set();
+
+  $("a[href]").each((_, el) => {
+    if (out.length >= 36) return false;
+    const $a = $(el);
+    const abs = resolveUrl($a.attr("href") || "", bp.browseUrl || bp.baseUrl);
+    if (!abs || !abs.startsWith(origin)) return;
+    let pathname;
+    try { pathname = new URL(abs).pathname; } catch { return; }
+
+    if (prefix) {
+      if (!pathname.toLowerCase().startsWith(prefix)) return;
+      const rest = pathname.slice(prefix.length).replace(/^\/+|\/+$/g, "");
+      if (!rest || rest.includes("/")) return;
+    } else {
+      const segs = pathname.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+      if (segs.length < 2 || NAV_PREFIX_BLOCKLIST.has(segs[0].toLowerCase())) return;
+    }
+
+    const id = pathname.replace(/^\/+|\/+$/g, "");
+    if (seen.has(id)) return;
+
+    // Look for cover inside <a> first, then inside the closest card wrapper
+    let rawCover = extractImgFromElement($, el, bp.browseUrl || bp.baseUrl);
+    const $card = $a.closest("article, li, .gallery, .gallery_item, .thumb, .preview_item, .page-item-detail, .bsx, .item, .card, .book-item, .manga-item");
+    if (!rawCover && $card.length) {
+      rawCover = extractImgFromElement($, $card[0], bp.browseUrl || bp.baseUrl);
+    }
+    if (!rawCover) return;
+
+    const titleAttr = $a.attr("data-title") || $a.attr("aria-label") || $a.attr("title") || "";
+    const altAttr = $a.find("img").first().attr("alt") || ($card.length ? $card.find("img").first().attr("alt") : "") || "";
+    const captionText = $card.length
+      ? decodeHtml($card.find(".caption, .title, .g_title, .post-title, h2, h3, h4, h5").first().text())
+      : "";
+    const ownText = decodeHtml($a.text());
+    let title = decodeHtml(
+      titleAttr ||
+      (captionText.length >= 3 && captionText.length <= 200 ? captionText : "") ||
+      (ownText.length >= 3 && ownText.length <= 180 ? ownText : "") ||
+      altAttr
+    );
+    if (!title || /^(read|view|more|chapter\s*\d+|ch\.?\s*\d+)$/i.test(title)) {
+      title = id.split("/").pop().replace(/[-_]+/g, " ");
+    }
+
+    seen.add(id);
+    const artistM = title.match(/^\[([^\]]+)\]/);
+    out.push({
+      id,
+      source: bp.id,
+      title,
+      artist: artistM ? artistM[1].trim() : "",
+      coverUrl: proxyImg(rawCover, referer),
+      pages: 0,
+      language: /english/i.test(title) ? "en" : /japanese/i.test(title) ? "ja" : "en",
+      tags: [],
+    });
+  });
+
+  return out;
+}
+
 function extractGenericCards(html, bp) {
+  const domCards = extractCardsWithDom(html, bp);
+  if (domCards.length > 0) return domCards;
+  // Regex fallback if DOM structure was unusual
   const origin = new URL(bp.baseUrl).origin;
   const bodyIdx = html.search(/<body/i);
   const body = bodyIdx >= 0 ? html.slice(bodyIdx) : html;
@@ -879,7 +1178,6 @@ function extractGenericCards(html, bp) {
   const prefix = bp.galleryPrefix || "";
   const referer = bp.useReferer === false ? "" : bp.baseUrl;
 
-  // Match anchor tags that either wrap an <img> or sit right next to one in a card container
   const anchorRe = /<a\b[^>]*href=['"]([^'"#?]+)['"][^>]*>([\s\S]{0,2200}?)<\/a>/gi;
   let m;
   while ((m = anchorRe.exec(body)) !== null) {
@@ -890,7 +1188,7 @@ function extractGenericCards(html, bp) {
     if (prefix) {
       if (!pathname.toLowerCase().startsWith(prefix.toLowerCase())) continue;
       const rest = pathname.slice(prefix.length).replace(/^\/+|\/+$/g, "");
-      if (!rest || rest.includes("/")) continue; // Gallery root only, not chapter sub-links
+      if (!rest || rest.includes("/")) continue;
     } else {
       const segs = pathname.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
       if (segs.length < 2 || NAV_PREFIX_BLOCKLIST.has(segs[0].toLowerCase())) continue;
@@ -899,7 +1197,6 @@ function extractGenericCards(html, bp) {
     const id = pathname.replace(/^\/+|\/+$/g, "");
     if (seen.has(id)) continue;
 
-    // Look inside the anchor AND up to 450 chars before/after for cover <img> and title
     const inner = m[2];
     const ctxStart = Math.max(0, m.index - 220);
     const ctxEnd = Math.min(body.length, anchorRe.lastIndex + 450);
@@ -1009,12 +1306,27 @@ function extractPagesByCluster(html, baseUrl) {
 
   if (ranked.length > 0) {
     const best = ranked[0][1];
-    // Sort numerically if filenames contain page numbers, otherwise preserve order
     const numericCount = best.filter((u) => /\/\D*\d+\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(u)).length;
     if (numericCount >= best.length * 0.7) {
       best.sort(naturalPageSort);
     }
     return best.slice(0, 140);
+  }
+
+  // 4. nhentai-clone thumb-to-full expansion (e.g. t1.site.com/galleries/123/1t.jpg -> i1.site.com/galleries/123/1.jpg)
+  const thumbUrls = [];
+  for (const m of html.matchAll(/(?:https?:\\?\/\\?\/|\/\/)[^"'\s<>\\)]+?\/\d+t\.(?:jpg|jpeg|png|webp)/gi)) {
+    const u = resolveUrl(m[0], baseUrl);
+    if (u && !CHROME_IMG_RE.test(u)) thumbUrls.push(u);
+  }
+  const uniqThumbs = [...new Set(thumbUrls)];
+  if (uniqThumbs.length >= 3) {
+    uniqThumbs.sort(naturalPageSort);
+    return uniqThumbs.slice(0, 140).map((u) =>
+      u
+        .replace(/\/\/t(\d*)\./i, "//i$1.")
+        .replace(/\/(\d+)t\.(jpg|jpeg|png|webp)$/i, "/$1.$2")
+    );
   }
   return [];
 }
@@ -1043,8 +1355,11 @@ function findFirstChapterOrReaderUrl(html, galleryUrl) {
 }
 
 async function browseCustomSource(bp, page = 1, sort = "latest", lang = "all", query = "", warpFetch = null) {
+  if (bp.engine === "mangadex_api") {
+    return await browseMangaDex(bp, page, sort, lang, query);
+  }
   const q = String(query || "").trim();
-  let url = bp.baseUrl;
+  let url = bp.browseUrl || bp.baseUrl;
   if (q && bp.searchPattern) {
     url = bp.searchPattern.replace("{q}", encodeURIComponent(q));
     if (page > 1) {
@@ -1053,16 +1368,19 @@ async function browseCustomSource(bp, page = 1, sort = "latest", lang = "all", q
   } else if (page > 1 && bp.paginationPattern) {
     url = bp.paginationPattern.replace("{page}", String(page));
   }
-  const html = await fastFetchText(url, { Referer: bp.baseUrl }, warpFetch);
+  const html = await fastFetchText(url, { Referer: bp.browseUrl || bp.baseUrl }, warpFetch);
   if (!html) return [];
   return extractGenericCards(html, bp);
 }
 
 async function detailCustomSource(bp, id, warpFetch = null) {
+  if (bp.engine === "mangadex_api") {
+    return await detailMangaDex(bp, id);
+  }
   const cleanId = String(id || "").replace(/^\/+/, "");
   if (!cleanId) return null;
   const galleryUrl = resolveUrl(`/${cleanId}/`, bp.baseUrl);
-  const html = await fastFetchText(galleryUrl, { Referer: bp.baseUrl }, warpFetch);
+  const html = await fastFetchText(galleryUrl, { Referer: bp.browseUrl || bp.baseUrl }, warpFetch);
   if (!html) return null;
   const referer = bp.useReferer === false ? "" : bp.baseUrl;
 
@@ -1081,7 +1399,21 @@ async function detailCustomSource(bp, id, warpFetch = null) {
 
   let rawPages = extractPagesByCluster(html, galleryUrl);
   if (rawPages.length === 0) {
-    const chapterUrl = findFirstChapterOrReaderUrl(html, galleryUrl);
+    let chapterUrl = findFirstChapterOrReaderUrl(html, galleryUrl);
+    // Madara AJAX chapter list fallback (POST {galleryUrl}ajax/chapters/)
+    if (!chapterUrl && bp.engine === "wp_madara") {
+      try {
+        const ajaxResp = await fetch(`${galleryUrl.replace(/\/+$/, "")}/ajax/chapters/`, {
+          method: "POST",
+          headers: { "User-Agent": ART_UA, Referer: galleryUrl, "X-Requested-With": "XMLHttpRequest" },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (ajaxResp.ok) {
+          const ajaxHtml = await ajaxResp.text();
+          chapterUrl = findFirstChapterOrReaderUrl(ajaxHtml, galleryUrl);
+        }
+      } catch {}
+    }
     if (chapterUrl) {
       const chHtml = await fastFetchText(chapterUrl, { Referer: galleryUrl }, warpFetch);
       if (chHtml) {
@@ -1128,54 +1460,135 @@ export async function probeAndAddCustomSource(rawUrl, redis, warpFetch) {
     return { ok: false, error: "Invalid URL format. Example: /source https://hentai4free.net/" };
   }
   const baseUrl = `${parsedUrl.origin}/`;
+  const hostClean = parsedUrl.hostname.replace(/^www\./i, "").toLowerCase();
 
-  // 1. Fetch homepage
-  const html = await fastFetchText(baseUrl, { Referer: baseUrl }, warpFetch, 14000);
-  if (!html || html.length < 500) {
-    return { ok: false, error: `Could not reach ${parsedUrl.hostname} (blocked or offline).` };
-  }
-  if (/Just a moment\.\.\.|cf-turnstile|Attention Required! \| Cloudflare/i.test(html) && html.length < 25000) {
-    return { ok: false, error: `${parsedUrl.hostname} is behind an interactive Cloudflare Turnstile wall and cannot be scraped automatically.` };
+  // 0. API-First Official Adapter: MangaDex
+  if (hostClean === "mangadex.org" || hostClean.endsWith(".mangadex.org")) {
+    const candidate = {
+      id: "mangadex",
+      name: "MangaDex",
+      host: "mangadex.org",
+      baseUrl: "https://mangadex.org/",
+      browseUrl: "https://mangadex.org/",
+      version: "v5",
+      languages: ["All", "en", "ja", "zh"],
+      accentHex: "#FF6740",
+      badge: "MD",
+      subtitle: "mangadex.org · Official API",
+      iconUrl: proxyImg("https://mangadex.org/favicon.ico", "https://mangadex.org/"),
+      engine: "mangadex_api",
+      useReferer: true,
+      enabled: true,
+      addedAt: Date.now(),
+    };
+    const items = await browseMangaDex(candidate, 1, "popular", "en", "");
+    if (items.length === 0) {
+      return { ok: false, error: "MangaDex API returned 0 items (API may be temporarily down)." };
+    }
+    let testedDetail = null;
+    for (const s of items.slice(0, 4)) {
+      const det = await detailMangaDex(candidate, s.id);
+      if (det && det.pageUrls && det.pageUrls.length >= 2) { testedDetail = det; break; }
+    }
+    if (!testedDetail) {
+      return { ok: false, error: "MangaDex API reachable, but sample chapters returned 0 readable pages." };
+    }
+    const store = loadCustomStoreSync();
+    store.custom = (store.custom || []).filter((c) => c.id !== candidate.id);
+    store.custom.push(candidate);
+    await saveCustomStore(store);
+    return {
+      ok: true,
+      source: candidate,
+      stats: {
+        galleriesFound: items.length,
+        sampleTitle: testedDetail.title,
+        samplePages: testedDetail.pageUrls.length,
+        engine: "mangadex_api",
+        useReferer: true,
+        hasLogo: true,
+      },
+    };
   }
 
-  // 2. Extract site metadata, logo, and structural patterns
+  // 1. Fetch homepage with status diagnostics
+  const homeRes = await fastFetchWithMeta(baseUrl, { Referer: baseUrl }, warpFetch, 14000);
+  if (!homeRes.ok || !homeRes.text || homeRes.text.length < 400) {
+    const statusHint = homeRes.status ? ` (HTTP ${homeRes.status})` : " (network timeout / unreachable)";
+    return { ok: false, error: `Could not reach ${parsedUrl.hostname}${statusHint}.` };
+  }
+  let html = homeRes.text;
+  let browseUrl = homeRes.finalUrl || baseUrl;
+
+  if (/Just a moment\.\.\.|cf-turnstile|Attention Required! \| Cloudflare/i.test(html) && html.length < 30000) {
+    return { ok: false, error: `${parsedUrl.hostname} is protected by an interactive Cloudflare Turnstile / anti-bot challenge and cannot be added automatically.` };
+  }
+
+  // 2. Extract site metadata & logo from homepage
   const meta = extractSiteMeta(html, baseUrl);
   const rawLogo = extractBestLogo(html, baseUrl);
-  const galleryPrefix = detectDominantGalleryPrefix(html, baseUrl);
-  const searchPattern = detectSearchPattern(html, baseUrl);
-  const paginationPattern = detectPaginationPattern(html, baseUrl);
-  const engine = /wp-manga|page-item-detail/i.test(html)
-    ? "wp_madara"
-    : /ts_reader\.run/i.test(html)
-      ? "wp_themesia"
-      : /g_th\s*=|load_dir/i.test(html)
-        ? "nhentai_clone"
-        : "smart_generic";
 
-  const candidate = {
-    id: meta.id,
-    name: meta.name,
-    host: meta.host,
-    baseUrl,
-    version: "v1",
-    languages: ["All", "en"],
-    accentHex: meta.accentHex,
-    badge: meta.badge,
-    subtitle: `${meta.host} · Auto`,
-    iconUrl: rawLogo ? proxyImg(rawLogo, baseUrl) : "",
-    engine,
-    galleryPrefix,
-    searchPattern,
-    paginationPattern,
-    useReferer: true,
-    enabled: true,
-    addedAt: Date.now(),
+  const buildCandidate = (pageHtml, pageUrl) => {
+    const galleryPrefix = detectDominantGalleryPrefix(pageHtml, pageUrl);
+    const searchPattern = detectSearchPattern(pageHtml, pageUrl);
+    const paginationPattern = detectPaginationPattern(pageHtml, pageUrl);
+    const engine = /wp-manga|page-item-detail/i.test(pageHtml)
+      ? "wp_madara"
+      : /ts_reader\.run/i.test(pageHtml)
+        ? "wp_themesia"
+        : /g_th\s*=|load_dir|\/g\/\d+\//i.test(pageHtml)
+          ? "nhentai_clone"
+          : "smart_generic";
+    return {
+      id: meta.id,
+      name: meta.name,
+      host: meta.host,
+      baseUrl,
+      browseUrl: pageUrl,
+      version: "v1",
+      languages: ["All", "en"],
+      accentHex: meta.accentHex,
+      badge: meta.badge,
+      subtitle: `${meta.host} · Auto`,
+      iconUrl: rawLogo ? proxyImg(rawLogo, baseUrl) : "",
+      engine,
+      galleryPrefix,
+      searchPattern,
+      paginationPattern,
+      useReferer: true,
+      enabled: true,
+      addedAt: Date.now(),
+    };
   };
 
-  // 3. Live Self-Test: Browse -> Detail -> Page 1 image 200 OK
-  const items = extractGenericCards(html, candidate);
+  let candidate = buildCandidate(html, browseUrl);
+  let items = extractGenericCards(html, candidate);
+
+  // 2b. Splash / Landing-Page Auto-Follower (handles sites like nhentai.to/go, nhentai.website/go, /home, /browse!)
   if (items.length === 0) {
-    return { ok: false, error: `Reached ${meta.host}, but could not detect gallery cards on the homepage (engine: ${engine}).` };
+    const entryUrls = discoverSplashEntryUrls(html, baseUrl);
+    for (const entryUrl of entryUrls) {
+      const entryRes = await fastFetchWithMeta(entryUrl, { Referer: baseUrl }, warpFetch, 12000);
+      if (!entryRes.ok || !entryRes.text || entryRes.text.length < 500) continue;
+      if (/Just a moment\.\.\.|cf-turnstile/i.test(entryRes.text) && entryRes.text.length < 30000) continue;
+      const tryCand = buildCandidate(entryRes.text, entryRes.finalUrl || entryUrl);
+      const tryItems = extractGenericCards(entryRes.text, tryCand);
+      if (tryItems.length > 0) {
+        html = entryRes.text;
+        browseUrl = entryRes.finalUrl || entryUrl;
+        candidate = tryCand;
+        items = tryItems;
+        break;
+      }
+    }
+  }
+
+  if (items.length === 0) {
+    const isSpa = /__NEXT_DATA__|__NUXT__|<div id="(?:app|root|__nuxt)">\s*<\/div>/i.test(html);
+    const reason = isSpa
+      ? `${meta.host} is a client-side JavaScript SPA with no public API detected.`
+      : `Reached ${meta.host} (HTTP ${homeRes.status}), checked homepage + splash links, but found 0 gallery cards (engine: ${candidate.engine}).`;
+    return { ok: false, error: reason };
   }
 
   // Try up to 3 sample galleries in case the first is a promo/announcement post
@@ -1240,7 +1653,7 @@ export async function probeAndAddCustomSource(rawUrl, redis, warpFetch) {
       galleriesFound: items.length,
       sampleTitle: testedDetail.title,
       samplePages: testedDetail.pageUrls.length,
-      engine,
+      engine: candidate.engine,
       useReferer: imgProbe.useReferer,
       hasLogo: Boolean(candidate.iconUrl),
     },
