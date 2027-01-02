@@ -835,13 +835,43 @@ function detectSearchPattern(html, baseUrl) {
   return `${origin}/search/?q={q}`;
 }
 
+function detectPaginationCandidates(html, browseUrl) {
+  const u = new URL(browseUrl);
+  const origin = u.origin;
+  const cleanBrowse = browseUrl.split("?")[0].replace(/\/+$/, "");
+  const cands = [];
+  const add = (p) => { if (p && !cands.includes(p)) cands.push(p); };
+
+  // 1. Extract actual page-2 link from the live DOM via cheerio
+  try {
+    const $ = cheerio.load(html);
+    $("a[href]").each((_, el) => {
+      const href = $(el).attr("href") || "";
+      const txt = decodeHtml($(el).text()).trim();
+      const rel = String($(el).attr("rel") || "").toLowerCase();
+      const abs = resolveUrl(href, browseUrl);
+      if (!abs || !abs.startsWith(origin)) return;
+      if (txt === "2" || rel === "next" || /next|›|»/i.test(txt) || /[?&]page=2(?:&|$)|\/(?:page|pag)\/2\/?$/i.test(abs)) {
+        if (/[?&]page=2(?:&|$)/i.test(abs)) {
+          add(abs.replace(/([?&]page=)2(?=&|$)/i, "$1{page}"));
+        } else if (/\/(page|pag)\/2\/?/i.test(abs)) {
+          add(abs.replace(/\/(page|pag)\/2(\/?)/i, "/$1/{page}$2"));
+        }
+      }
+    });
+  } catch {}
+
+  // 2. Smart fallbacks preserving browseUrl path (e.g. /go?page=2, /porncomic/page/2/)
+  add(`${cleanBrowse}/page/{page}/`);
+  add(`${cleanBrowse}?page={page}`);
+  add(`${origin}/page/{page}/`);
+  add(`${origin}/?page={page}`);
+  add(`${origin}/pag/{page}/`);
+  return cands;
+}
+
 function detectPaginationPattern(html, baseUrl) {
-  const origin = new URL(baseUrl).origin;
-  if (/href=['"][^'"]*\/page\/2\/?['"]/i.test(html)) return `${origin}/page/{page}/`;
-  if (/href=['"][^'"]*\/pag\/2\/?['"]/i.test(html)) return `${origin}/pag/{page}/`;
-  if (/href=['"][^'"]*[?&]page=2(?:&|['"])/i.test(html)) return `${origin}/?page={page}`;
-  if (/wp-content|wp-manga/i.test(html)) return `${origin}/page/{page}/`;
-  return `${origin}/?page={page}`;
+  return detectPaginationCandidates(html, baseUrl)[0] || `${new URL(baseUrl).origin}/?page={page}`;
 }
 
 function detectDominantGalleryPrefix(html, baseUrl) {
@@ -1629,6 +1659,21 @@ export async function probeAndAddCustomSource(rawUrl, redis, warpFetch) {
     const testHtml = await fastFetchText(pat.replace("{q}", "big"), { Referer: baseUrl }, warpFetch, 8000);
     if (testHtml && extractGenericCards(testHtml, candidate).length > 0) {
       candidate.searchPattern = pat;
+      break;
+    }
+  }
+
+  // 4c. Auto-verify & pick the exact Page-2 pagination URL that returns NEW galleries (guarantees infinite scroll!)
+  const p1Ids = new Set(items.map((x) => x.id));
+  const pagCandidates = detectPaginationCandidates(html, browseUrl);
+  for (const pat of pagCandidates.slice(0, 5)) {
+    const p2Url = pat.replace("{page}", "2");
+    const p2Html = await fastFetchText(p2Url, { Referer: browseUrl }, warpFetch, 8000);
+    if (!p2Html) continue;
+    const p2Items = extractGenericCards(p2Html, candidate);
+    const freshCount = p2Items.filter((x) => !p1Ids.has(x.id)).length;
+    if (freshCount >= 3) {
+      candidate.paginationPattern = pat;
       break;
     }
   }
