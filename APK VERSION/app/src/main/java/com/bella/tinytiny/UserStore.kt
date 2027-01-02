@@ -353,6 +353,7 @@ class UserStore private constructor() {
             data.value = cur.copy(liked = next, removedLikedIDs = nextRemoved)
             markSeen(gif)
             recordAlgorithmSignal(gif, 5.0)
+            AlgoV3Engine.shared.recordSignal(gif, AlgoV3SignalType.LIKE)
         }
         scheduleSave()
         LicenseManager.scheduleCloudSync()
@@ -367,7 +368,10 @@ class UserStore private constructor() {
         val nextRemDl = cur.removedDownloadedIDs.toMutableMap().apply { remove(gif.id) }
         localAddedTimestamps["dl:${gif.id}"] = now
         data.value = cur.copy(downloaded = next, removedDownloadedIDs = nextRemDl)
-        if (!existed) recordAlgorithmSignal(gif, 6.5)
+        if (!existed) {
+            recordAlgorithmSignal(gif, 6.5)
+            AlgoV3Engine.shared.recordSignal(gif, AlgoV3SignalType.DOWNLOAD_SAVE)
+        }
         scheduleSave()
         LicenseManager.scheduleCloudSync()
     }
@@ -811,6 +815,7 @@ class UserStore private constructor() {
     // A1: Explicit Follow (+6.0) / Unfollow (-4.0) / Share (+5.5) / Profile Visit (+2.5) / Unmute (+1.5)
     fun recordFollowSignal(post: Gif, followed: Boolean) {
         recordAlgorithmSignal(post, if (followed) 6.0 else -4.0)
+        if (followed) AlgoV3Engine.shared.recordSignal(post, AlgoV3SignalType.FOLLOW_CREATOR)
     }
 
     fun recordShareSignal(post: Gif) {
@@ -819,14 +824,17 @@ class UserStore private constructor() {
 
     fun recordProfileVisitSignal(post: Gif) {
         recordAlgorithmSignal(post, 2.5)
+        AlgoV3Engine.shared.recordSignal(post, AlgoV3SignalType.PROFILE_TAP)
     }
 
     fun recordUnmuteSignal(post: Gif) {
         recordAlgorithmSignal(post, 1.5)
+        AlgoV3Engine.shared.recordSignal(post, AlgoV3SignalType.UNMUTE)
     }
 
     fun recordSearchSignal(query: String) {
         if (!data.value.settings.algorithmEnabled) return
+        AlgoV3Engine.shared.recordSearchSignal(query)
         val tags = PornTagCatalog.extractRecognizedTagsFromQuery(query)
         if (tags.isEmpty()) return
         val cur = data.value
@@ -840,6 +848,7 @@ class UserStore private constructor() {
         markSeen(post)
         val outcome = SmartTasteEngine.shared.recordDislike(post, categories.value)
         recordAlgorithmSignal(post, -8.0)
+        AlgoV3Engine.shared.recordSignal(post, AlgoV3SignalType.NOT_INTERESTED)
         sanitizeLearnedProfile()
         return outcome
     }
@@ -954,6 +963,7 @@ class UserStore private constructor() {
         updateAlgorithm { AlgorithmProfile() }
         data.update { it.copy(coldStartDismissed = false) }
         SmartTasteEngine.shared.reset()
+        AlgoV3Engine.shared.reset()
     }
 
     fun scorePost(post: Gif): Double {
@@ -1197,7 +1207,10 @@ class UserStore private constructor() {
             seenList.clear()
             seenSet.clear()
         }
-        if (!options.keepAlgorithm) SmartTasteEngine.shared.reset()
+        if (!options.keepAlgorithm) {
+            SmartTasteEngine.shared.reset()
+            AlgoV3Engine.shared.reset()
+        }
         data.value = fresh
         MediaRoutingPrefs.syncFrom(fresh.settings)
         Theme.syncAccentFromHex(fresh.settings.accentColorHex)

@@ -315,6 +315,7 @@ final class UserStore: ObservableObject {
     }
 
     var recentSeenIDs: [String] { Array(_seenIDs.suffix(240)) }
+    var allSeenKeysForBloom: [String] { Array(_seenIDs.suffix(3000)) }
 
     func markSeenBulk(_ ids: [String]) {
         var addedAny = false
@@ -390,6 +391,7 @@ final class UserStore: ObservableObject {
 
         if !options.keepAlgorithm {
             SmartTasteEngine.shared.reset()
+            Task { await AlgoV3Engine.shared.reset() }
         }
         if !options.keepOfflineVault {
             OfflineManager.shared.clearAllDownloads()
@@ -462,6 +464,9 @@ final class UserStore: ObservableObject {
         markSeen(post.id)
         markSeen(post.canonicalDedupeKey)
         SmartTasteEngine.shared.markSeenSimilarity(post)
+        if post.clipVec != nil || post.dhash != nil {
+            Task { await AlgoV3Engine.shared.recordSeenVisual(for: post) }
+        }
     }
 
     func markSeen(_ id: String) {
@@ -481,6 +486,7 @@ final class UserStore: ObservableObject {
         markSeen(post)
         let outcome = SmartTasteEngine.shared.recordDislike(post, categories: categories)
         recordAlgorithmSignal(for: post, weight: -8.0)
+        emitAlgoV3(.notInterested, post: post)
         // Immediately purge any disliked offending tags & newly suppressed tags from learned tagWeights
         let rawTags = SmartTasteEngine.extractExtendedTags(from: post, categories: categories).map { $0.lowercased() }
         let offendingSet = SmartTasteEngine.mascMaleOnlyTags.union(SmartTasteEngine.dickFocusTags)
@@ -558,6 +564,7 @@ final class UserStore: ObservableObject {
             data.removedLikedIDs.removeValue(forKey: g.id)
             localAddedTimestamps["like:\(g.id)"] = now
             recordAlgorithmSignal(for: g, weight: 5.0, isExplicit: true)
+            emitAlgoV3(.like, post: g)
         }
         LicenseManager.shared.scheduleCloudSync()
     }
@@ -573,6 +580,7 @@ final class UserStore: ObservableObject {
         } else {
             data.downloaded.insert(g, at: 0)
             recordAlgorithmSignal(for: g, weight: 6.5, isExplicit: true)
+            emitAlgoV3(.download, post: g)
         }
         data.removedDownloadedIDs.removeValue(forKey: g.id)
         localAddedTimestamps["dl:\(g.id)"] = now
@@ -758,6 +766,9 @@ final class UserStore: ObservableObject {
             return
         }
         recordAlgorithmSignal(for: post, weight: didFollow ? 6.0 : -4.0)
+        if didFollow {
+            emitAlgoV3(.follow, post: post)
+        }
     }
 
     func updateXSession(_ session: XAccountSession) {
@@ -1063,15 +1074,145 @@ final class UserStore: ObservableObject {
 
     func recordProfileVisitSignal(for post: Gif) {
         recordAlgorithmSignal(for: post, weight: 2.5)
+        emitAlgoV3(.profileTap, post: post)
     }
 
     func recordUnmuteSignal(for post: Gif) {
         recordAlgorithmSignal(for: post, weight: 1.5)
+        emitAlgoV3(.unmute, post: post)
     }
 
     /// U1: "More like this" explicit boost
     func recordMoreLikeThisSignal(for post: Gif) {
         recordAlgorithmSignal(for: post, weight: 6.5, isExplicit: true)
+        emitAlgoV3(.moreLikeThis, post: post)
+    }
+
+    // MARK: - Algorithm v3 Signal Helpers
+
+    private func emitAlgoV3(_ signal: AlgoV3Signal, post: Gif, isAutoScroll: Bool = false) {
+        guard data.settings.algorithmEnabled, !SmartTasteEngine.shared.isIncognito else { return }
+        let tags = SmartTasteEngine.extractExtendedTags(from: post, categories: categories)
+        let isCarousel = MediaMetaRegistry.albumItems(for: post.id).count > 1
+        Task {
+            await AlgoV3Engine.shared.recordSignal(
+                signal,
+                post: post,
+                tags: tags,
+                isCarousel: isCarousel,
+                isAutoScroll: isAutoScroll
+            )
+        }
+    }
+
+    func recordSwipeBackSignal(for post: Gif) {
+        emitAlgoV3(.swipeBack, post: post)
+    }
+
+    func recordScrubRewindSignal(for post: Gif) {
+        emitAlgoV3(.scrubRewind, post: post)
+    }
+
+    func recordLongPressDescriptionSignal(for post: Gif) {
+        emitAlgoV3(.longPressDescription, post: post)
+    }
+
+    func recordCarouselCompletedSignal(for post: Gif) {
+        emitAlgoV3(.carouselCompleted, post: post)
+    }
+
+    func recordPinchZoomSignal(for post: Gif) {
+        emitAlgoV3(.pinchZoom, post: post)
+    }
+
+    func recordLeftAppEarlySignal(for post: Gif) {
+        emitAlgoV3(.leftAppEarly, post: post)
+    }
+
+    func recordLoopV3(for post: Gif, loopCount: Int) {
+        if !data.settings.autoScroll {
+            recordLoopSignal(for: post)
+        }
+        if loopCount >= 3 {
+            emitAlgoV3(.loop3Plus, post: post, isAutoScroll: data.settings.autoScroll)
+        } else if loopCount == 2 {
+            emitAlgoV3(.loop2, post: post, isAutoScroll: data.settings.autoScroll)
+        }
+    }
+
+    func recordStallCorrectedDwell(
+        for post: Gif,
+        effectiveWatch: TimeInterval,
+        firstFrameRendered: Bool,
+        failedLoad: Bool,
+        isAutoScroll: Bool
+    ) {
+        guard data.settings.algorithmEnabled, !SmartTasteEngine.shared.isIncognito else { return }
+        // Failed media or unrendered first frame = strictly neutral (NEVER fast-skip!)
+        if failedLoad || !firstFrameRendered {
+            emitAlgoV3(.dwellNeutral, post: post, isAutoScroll: isAutoScroll)
+            return
+        }
+        if !isAutoScroll {
+            recordDwellSignal(for: post, secondsWatched: effectiveWatch)
+        }
+        let norm = AlgoV3DwellSession.normalizedWatchScore(effectiveWatch: effectiveWatch, duration: post.duration)
+        if effectiveWatch < 0.6 {
+            emitAlgoV3(.instantSkip, post: post, isAutoScroll: isAutoScroll)
+        } else if effectiveWatch < 1.5 {
+            emitAlgoV3(.fastSkip, post: post, isAutoScroll: isAutoScroll)
+        } else if effectiveWatch < 3.0 && norm < 0.90 {
+            emitAlgoV3(.mildSkip, post: post, isAutoScroll: isAutoScroll)
+        } else if norm >= 0.90 || (post.isImage && effectiveWatch >= 4.0) {
+            emitAlgoV3(.fullWatch(normalized: norm), post: post, isAutoScroll: isAutoScroll)
+        }
+    }
+
+    func buildAlgoV3Context(
+        for posts: [Gif],
+        isSessionStart: Bool,
+        sessionPositionOffset: Int
+    ) -> (candidates: [AlgoV3CandidateInput], context: AlgoV3RankingContext) {
+        let cats = categories
+        let taste = SmartTasteEngine.shared
+        var visualFallback: [String: Double] = [:]
+        var cands: [AlgoV3CandidateInput] = []
+        cands.reserveCapacity(posts.count)
+        for p in posts {
+            let tags = SmartTasteEngine.extractExtendedTags(from: p, categories: cats)
+            let isCar = MediaMetaRegistry.albumItems(for: p.id).count > 1
+            cands.append(AlgoV3CandidateInput(post: p, tags: tags, isCarousel: isCar))
+            if let vs = taste.cachedVisualScore(for: p.id) {
+                visualFallback[p.id] = vs
+            }
+        }
+        var followedCreators = Set<String>()
+        for u in data.followedUsers { followedCreators.insert(u.lowercased()) }
+        for x in data.followedXUsers { followedCreators.insert(x.lowercased()) }
+        for of in data.followedOFCreators {
+            followedCreators.insert(of.id.lowercased())
+            followedCreators.insert(of.name.lowercased())
+        }
+        let followedSubs = Set(data.followedSubreddits.map { $0.lowercased() })
+        let ss = taste.state.sourceSettings
+        var enabled = Set<String>()
+        if ss.includeReddit { enabled.insert("reddit") }
+        if ss.includeX { enabled.insert("x") }
+        if ss.includeOnlyFans { enabled.insert("onlyfans") }
+        if ss.includeRule34 { enabled.insert("r34"); enabled.insert("r34video") }
+        if ss.includeLongVideos { enabled.insert("long"); enabled.insert("erome") }
+
+        let ctx = AlgoV3RankingContext(
+            pinnedTags: data.algorithm.boostedTags,
+            blockedTags: data.algorithm.blockedTags + taste.state.suppressedTags,
+            followedCreators: followedCreators,
+            followedSubreddits: followedSubs,
+            enabledSources: enabled,
+            visualFallbackScores: visualFallback,
+            isSessionStart: isSessionStart,
+            sessionPositionOffset: sessionPositionOffset
+        )
+        return (cands, ctx)
     }
 
     func recordSearchSignal(_ rawQuery: String) {
@@ -1083,9 +1224,11 @@ final class UserStore: ObservableObject {
         }
         guard !matched.isEmpty else { return }
         data.algorithm.totalSignals += 1
+        let dummyPost = Gif(id: "search_\(rawQuery)")
         for tag in matched where !MediaMetaRegistry.isStopTag(tag) {
             let cur = data.algorithm.tagWeights[tag] ?? 0
             data.algorithm.tagWeights[tag] = min(max(cur + 4.5, -12), 45)
+            emitAlgoV3(.searchTerm(tag), post: dummyPost)
         }
     }
 
@@ -1504,6 +1647,7 @@ final class UserStore: ObservableObject {
     func resetAlgorithm() {
         data.algorithm = AlgorithmProfile()
         SmartTasteEngine.shared.reset()
+        Task { await AlgoV3Engine.shared.reset() }
     }
 
     var seenCount: Int { seenSet.count }
@@ -1515,6 +1659,7 @@ final class UserStore: ObservableObject {
         _seenIDs.removeAll()
         _savedCursors.removeAll()
         SmartTasteEngine.shared.reset()
+        Task { await AlgoV3Engine.shared.reset() }
         OfflineManager.shared.clearAllDownloads()
         var fresh = UserData()
         fresh.r34Credentials.resetToDefault()

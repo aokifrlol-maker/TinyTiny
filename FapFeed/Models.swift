@@ -137,7 +137,7 @@ struct Lossy<T: Decodable>: Decodable {
 }
 
 /// Unified post model supporting `api.gooned.app`, Personal X.com, Rule34.xxx, Pixiv, and Offline Vault.
-struct Gif: Codable, Identifiable, Hashable {
+struct Gif: Codable, Identifiable, Hashable, Sendable {
     let id: String
     var title: String?
     var author: String?
@@ -156,6 +156,10 @@ struct Gif: Codable, Identifiable, Hashable {
     var sourceUrl: String?
     var permalink: String?
     var createdUtc: String?
+    var clipVec: String? = nil
+    var dhash: String? = nil
+    var styleTags: [String]? = nil
+    var retrievalChannel: String? = nil
 
     static func == (a: Gif, b: Gif) -> Bool { a.id == b.id }
     func hash(into h: inout Hasher) { h.combine(id) }
@@ -543,7 +547,7 @@ struct Gif: Codable, Identifiable, Hashable {
     }
 }
 
-struct GoonedFeedResponse: Decodable {
+struct GoonedFeedResponse: Decodable, Sendable {
     var posts: [Gif]
     var after: String?
 

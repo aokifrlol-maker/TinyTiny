@@ -13,7 +13,8 @@ import express from "express";
 import Redis from "ioredis";
 import sharp from "sharp";
 import { SocksProxyAgent } from "socks-proxy-agent";
-import { warmUpAI, getAIStatus, rankBatchWithAI, scoreNsfwImage, waitForClipReady } from "./ai-engine.js";
+import { warmUpAI, getAIStatus, rankBatchWithAI, scoreNsfwImage, waitForClipReady, extractClipEmbeddingAndStyle } from "./ai-engine.js";
+import { handleForYouV2, getForYouPoolStats, startForYouPoolCrawler } from "./foryou-engine.js";
 import {
   resolveMediaUrl,
   faststartMedia,
@@ -2467,6 +2468,30 @@ app.post("/vps/fanbox/feed", async (req, res) => {
   res.status(out.ok ? 200 : (out.status || 502)).json(out);
 });
 
+// Algorithm v3 (Phase 2/3): Personal 6-Channel ForYou Retrieval + Rolling Pool Stats
+app.post("/vps/foryou/v2", async (req, res) => {
+  try {
+    const out = await handleForYouV2(req.body || {}, redis, {
+      warpFetch,
+      isSafePublicUrl,
+      extractClipEmbeddingAndStyle,
+      parseEromeHtmlToPosts,
+    });
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
+app.get("/vps/foryou/stats", async (_req, res) => {
+  try {
+    const out = await getForYouPoolStats(redis);
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err?.message || err).slice(0, 160) });
+  }
+});
+
 await fsp.mkdir(RAM_DIR, { recursive: true }).catch(() => {});
 await fsp.mkdir(WATCHIT_DIR, { recursive: true }).catch(() => {});
 
@@ -2474,4 +2499,12 @@ app.listen(PORT, "127.0.0.1", () => {
   console.log(`tinytiny-vps listening on 127.0.0.1:${PORT}`);
   warmUpAI();
   startFanboxNsfwPoolRefresher(redis, warpFetch, scoreNsfwImage, isSafePublicUrl, waitForClipReady);
+  setTimeout(() => {
+    startForYouPoolCrawler(redis, {
+      warpFetch,
+      isSafePublicUrl,
+      extractClipEmbeddingAndStyle,
+      parseEromeHtmlToPosts,
+    });
+  }, 15_000);
 });

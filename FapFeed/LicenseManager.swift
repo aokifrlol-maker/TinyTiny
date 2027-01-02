@@ -5,11 +5,47 @@ import Security
 import CryptoKit
 import WebKit
 
+struct AlgoV3RemoteConfig: Codable, Equatable, Sendable {
+    var enabled: Bool = true
+    var explorationRate: Double = 0.12
+    var sessionWeight: Double = 0.35
+    var moodShiftWeight: Double = 0.60
+    var creatorSpacing: Int = 8
+    var maxSameSourceRun: Int = 4
+
+    init(
+        enabled: Bool = true,
+        explorationRate: Double = 0.12,
+        sessionWeight: Double = 0.35,
+        moodShiftWeight: Double = 0.60,
+        creatorSpacing: Int = 8,
+        maxSameSourceRun: Int = 4
+    ) {
+        self.enabled = enabled
+        self.explorationRate = explorationRate
+        self.sessionWeight = sessionWeight
+        self.moodShiftWeight = moodShiftWeight
+        self.creatorSpacing = creatorSpacing
+        self.maxSameSourceRun = maxSameSourceRun
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? true
+        explorationRate = (try? c.decodeIfPresent(Double.self, forKey: .explorationRate)) ?? 0.12
+        sessionWeight = (try? c.decodeIfPresent(Double.self, forKey: .sessionWeight)) ?? 0.35
+        moodShiftWeight = (try? c.decodeIfPresent(Double.self, forKey: .moodShiftWeight)) ?? 0.60
+        creatorSpacing = (try? c.decodeIfPresent(Int.self, forKey: .creatorSpacing)) ?? 8
+        maxSameSourceRun = (try? c.decodeIfPresent(Int.self, forKey: .maxSameSourceRun)) ?? 4
+    }
+}
+
 struct RemoteAppConfig: Codable, Equatable {
     var announcement: String?
     var announcementId: String?
     var minVersion: String?
     var maintenance: String?
+    var algoConfig: AlgoV3RemoteConfig?
 }
 
 enum DeviceTelemetry {
@@ -116,6 +152,7 @@ final class LicenseManager: ObservableObject {
     private static let statusKeychainAccount = "tinytiny.license.status.v1"
     private static let deviceIdKeychainAccount = "tinytiny.device.id.v1"
     private static let serverURLDefaultsKey = "tinytiny.license.server.url"
+    private static let algoConfigDefaultsKey = "tinytiny.algo_v3.remote_config.v1"
 
     /// Default backend Cloudflare Worker URL (can be updated cleanly after `wrangler deploy` or customized in-app).
     nonisolated static let defaultServerURL = "https://tinytiny-license.aokifrlol.workers.dev"
@@ -126,6 +163,13 @@ final class LicenseManager: ObservableObject {
     @Published var isChecking: Bool = false
     @Published var errorMessage: String?
     @Published var remoteConfig: RemoteAppConfig?
+    @Published var algoConfig: AlgoV3RemoteConfig = {
+        if let raw = UserDefaults.standard.data(forKey: "tinytiny.algo_v3.remote_config.v1"),
+           let decoded = try? JSONDecoder().decode(AlgoV3RemoteConfig.self, from: raw) {
+            return decoded
+        }
+        return AlgoV3RemoteConfig()
+    }()
     @Published var remoteSettingFlags: [String: Bool] = [:]
     @Published var latestAppVersion: String? = nil
     @Published var dismissedAnnouncementId: String = UserDefaults.standard.string(forKey: "tinytiny.dismissed.announcement") ?? ""
@@ -326,19 +370,45 @@ final class LicenseManager: ObservableObject {
         return 0
     }
 
+    private func applyAlgoConfig(from dict: [String: Any]) {
+        guard let rawAlgo = dict["algoConfig"] as? [String: Any],
+              let data = try? JSONSerialization.data(withJSONObject: rawAlgo),
+              let parsed = try? JSONDecoder().decode(AlgoV3RemoteConfig.self, from: data) else {
+            return
+        }
+        algoConfig = parsed
+        if let encoded = try? JSONEncoder().encode(parsed) {
+            UserDefaults.standard.set(encoded, forKey: Self.algoConfigDefaultsKey)
+        }
+        Task {
+            await AlgoV3Engine.shared.updateRemoteConfig(parsed)
+        }
+    }
+
     private func applyRemoteConfig(from json: [String: Any]) {
         if let flags = parseSettingFlags(from: json) {
             remoteSettingFlags = flags
         }
+        applyAlgoConfig(from: json)
         guard let cfgDict = json["config"] as? [String: Any] else { return }
         if let flags = parseSettingFlags(from: cfgDict) {
             remoteSettingFlags = flags
         }
+        applyAlgoConfig(from: cfgDict)
         guard let data = try? JSONSerialization.data(withJSONObject: cfgDict),
               let cfg = try? JSONDecoder().decode(RemoteAppConfig.self, from: data) else {
             return
         }
         remoteConfig = cfg
+        if let nestedAlgo = cfg.algoConfig {
+            algoConfig = nestedAlgo
+            if let encoded = try? JSONEncoder().encode(nestedAlgo) {
+                UserDefaults.standard.set(encoded, forKey: Self.algoConfigDefaultsKey)
+            }
+            Task {
+                await AlgoV3Engine.shared.updateRemoteConfig(nestedAlgo)
+            }
+        }
     }
 
     private func parseSettingFlags(from dict: [String: Any]) -> [String: Bool]? {

@@ -73,7 +73,11 @@ data class Gif(
     var thumbnailUrl: String? = null,
     var sourceUrl: String? = null,
     var permalink: String? = null,
-    var createdUtc: String? = null
+    var createdUtc: String? = null,
+    var clipVec: String? = null,
+    var dhash: String? = null,
+    var styleTags: List<String> = emptyList(),
+    var retrievalChannel: String? = null
 ) {
     override fun equals(other: Any?): Boolean = (other as? Gif)?.id == id
     override fun hashCode(): Int = id.hashCode()

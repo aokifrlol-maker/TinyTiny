@@ -1040,6 +1040,91 @@ function buildEnableSettingsText(flags) {
   ].join("\n");
 }
 
+const ALGO_CONFIG_DEFAULTS = {
+  enabled: true,
+  explorationRate: 0.12,
+  sessionWeight: 0.35,
+  moodShiftWeight: 0.60,
+  creatorSpacing: 8,
+  maxSameSourceRun: 4,
+};
+
+async function getAlgoConfig(env) {
+  const cfg = { ...ALGO_CONFIG_DEFAULTS };
+  try {
+    const raw = await env.LICENSES.get("cfg:algo_v3:v1");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        if (typeof parsed.enabled === "boolean") cfg.enabled = parsed.enabled;
+        if (Number.isFinite(Number(parsed.explorationRate))) {
+          cfg.explorationRate = Math.max(0.05, Math.min(0.30, Number(parsed.explorationRate)));
+        }
+        if (Number.isFinite(Number(parsed.sessionWeight))) {
+          cfg.sessionWeight = Math.max(0.10, Math.min(0.80, Number(parsed.sessionWeight)));
+        }
+        if (Number.isFinite(Number(parsed.moodShiftWeight))) {
+          cfg.moodShiftWeight = Math.max(0.25, Math.min(0.85, Number(parsed.moodShiftWeight)));
+        }
+        if (Number.isFinite(Number(parsed.creatorSpacing))) {
+          cfg.creatorSpacing = Math.max(2, Math.min(20, Math.round(Number(parsed.creatorSpacing))));
+        }
+        if (Number.isFinite(Number(parsed.maxSameSourceRun))) {
+          cfg.maxSameSourceRun = Math.max(2, Math.min(10, Math.round(Number(parsed.maxSameSourceRun))));
+        }
+      }
+    }
+  } catch {}
+  return cfg;
+}
+
+function buildAlgoConfigText(cfg) {
+  return [
+    "<b>🧠 FeedFap Algorithm v3 — Live Tuning</b>",
+    "",
+    `• Engine: <b>${cfg.enabled ? "✅ v3 Enabled" : "❌ Legacy Fallback (Kill Switch)"}</b>`,
+    `• Exploration Rate: <b>${Math.round(cfg.explorationRate * 100)}%</b>`,
+    `• Session Mood Weight: <b>${Math.round(cfg.sessionWeight * 100)}%</b> (mood shift: ${Math.round(cfg.moodShiftWeight * 100)}%)`,
+    `• Creator Spacing: <b>1 per ${cfg.creatorSpacing} posts</b>`,
+    `• Max Same-Source Run: <b>${cfg.maxSameSourceRun}</b>`,
+    "",
+    "Changes take effect <b>instantly</b> for all iOS & Android apps without an app update.",
+  ].join("\n");
+}
+
+function buildAlgoConfigKeyboard(cfg) {
+  const mark = (cond, label) => (cond ? `✅ ${label}` : label);
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: cfg.enabled ? "✅ Use v3 Algorithm: ON" : "❌ Use v3 Algorithm: OFF",
+          callback_data: "algo:toggle",
+        },
+      ],
+      [
+        { text: mark(Math.abs(cfg.explorationRate - 0.08) < 0.005, "Explore 8%"), callback_data: "algo:exp:0.08" },
+        { text: mark(Math.abs(cfg.explorationRate - 0.12) < 0.005, "Explore 12%"), callback_data: "algo:exp:0.12" },
+        { text: mark(Math.abs(cfg.explorationRate - 0.18) < 0.005, "Explore 18%"), callback_data: "algo:exp:0.18" },
+      ],
+      [
+        { text: mark(Math.abs(cfg.sessionWeight - 0.25) < 0.005, "Session 25%"), callback_data: "algo:sess:0.25" },
+        { text: mark(Math.abs(cfg.sessionWeight - 0.35) < 0.005, "Session 35%"), callback_data: "algo:sess:0.35" },
+        { text: mark(Math.abs(cfg.sessionWeight - 0.50) < 0.005, "Session 50%"), callback_data: "algo:sess:0.50" },
+      ],
+      [
+        { text: mark(cfg.creatorSpacing === 5, "Spacing 5"), callback_data: "algo:cspace:5" },
+        { text: mark(cfg.creatorSpacing === 8, "Spacing 8"), callback_data: "algo:cspace:8" },
+        { text: mark(cfg.creatorSpacing === 12, "Spacing 12"), callback_data: "algo:cspace:12" },
+      ],
+      [
+        { text: "♻️ Reset Defaults", callback_data: "algo:reset" },
+        { text: "🏠 Back to Menu", callback_data: "menu:home" },
+      ],
+    ],
+  };
+}
+
 async function fetchAllArtSourcesForAdmin(env) {
   if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return [];
   try {
@@ -1251,6 +1336,30 @@ async function handleTelegramUpdate(env, update) {
       await env.LICENSES.put("cfg:setting_flags:v1", JSON.stringify(flags));
       await editTelegramMessage(env, chatId, msgId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
       await answerCallbackQuery(env, cq.id, "Updated live for all users!");
+      return new Response("ok");
+    }
+
+    if (parts[0] === "algo" && chatId && msgId) {
+      const action = parts[1] || "";
+      const val = parts[2] || "";
+      let cfg = await getAlgoConfig(env);
+      if (action === "toggle") {
+        cfg.enabled = !cfg.enabled;
+      } else if (action === "exp") {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0.05 && n <= 0.30) cfg.explorationRate = n;
+      } else if (action === "sess") {
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0.10 && n <= 0.80) cfg.sessionWeight = n;
+      } else if (action === "cspace") {
+        const n = Math.round(Number(val));
+        if (Number.isFinite(n) && n >= 2 && n <= 20) cfg.creatorSpacing = n;
+      } else if (action === "reset") {
+        cfg = { ...ALGO_CONFIG_DEFAULTS };
+      }
+      await env.LICENSES.put("cfg:algo_v3:v1", JSON.stringify(cfg));
+      await editTelegramMessage(env, chatId, msgId, buildAlgoConfigText(cfg), buildAlgoConfigKeyboard(cfg));
+      await answerCallbackQuery(env, cq.id, cfg.enabled ? "Algorithm v3 updated live!" : "Kill switch active (legacy mode)");
       return new Response("ok");
     }
 
@@ -2158,6 +2267,12 @@ async function handleTelegramUpdate(env, update) {
   if (cmd === "/enable") {
     const flags = await getRemoteSettingFlags(env);
     await sendTelegram(env, chatId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
+    return new Response("ok");
+  }
+
+  if (cmd === "/algo") {
+    const cfg = await getAlgoConfig(env);
+    await sendTelegram(env, chatId, buildAlgoConfigText(cfg), buildAlgoConfigKeyboard(cfg));
     return new Response("ok");
   }
 
@@ -4265,10 +4380,15 @@ export default {
     }
 
     if (request.method === "GET" && path === "/v1/app/config") {
-      const [cfg, settingFlags] = await Promise.all([getRemoteConfig(env), getRemoteSettingFlags(env)]);
+      const [cfg, settingFlags, algoConfig] = await Promise.all([
+        getRemoteConfig(env),
+        getRemoteSettingFlags(env),
+        getAlgoConfig(env),
+      ]);
       return json({
         ok: true,
         settingFlags,
+        algoConfig,
         announcement: cfg.announcement || null,
         maintenance: cfg.maintenance || null,
         minVersion: cfg.minVersion || null,
@@ -4276,12 +4396,17 @@ export default {
     }
 
     if (request.method === "GET" && path === "/v1/app/latest") {
-      const [cfg, settingFlags] = await Promise.all([getRemoteConfig(env), getRemoteSettingFlags(env)]);
+      const [cfg, settingFlags, algoConfig] = await Promise.all([
+        getRemoteConfig(env),
+        getRemoteSettingFlags(env),
+        getAlgoConfig(env),
+      ]);
       return json({
         ok: true,
         latestVersion: "2.4.0",
         minVersion: cfg.minVersion || null,
         settingFlags,
+        algoConfig,
         releaseNotes: "v2.4.0: FeedFap icon & rename, editable accent colors, Zen fullscreen mode, remote Settings flags, Erome & Rule34Video profiles.",
         apkUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.apk",
         ipaUrl: "https://github.com/aokifrlol-maker/TinyTiny/releases/download/latest/FapFeed.ipa",
@@ -4446,6 +4571,41 @@ export default {
       const outHeaders = new Headers(upstream.headers);
       outHeaders.set("Access-Control-Allow-Origin", "*");
       return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+    }
+
+    if (request.method === "POST" && path === "/v1/foryou/v2") {
+      if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) {
+        return json({ ok: false, fallback: true, error: "vps_not_configured" }, 200);
+      }
+      try {
+        const algoConfig = await getAlgoConfig(env);
+        if (!algoConfig.enabled) {
+          return json({ ok: false, fallback: true, reason: "algo_v3_disabled" }, 200);
+        }
+        const rawBody = await request.text();
+        const parsedBody = safeJsonParse(rawBody, {});
+        const forwardPayload = JSON.stringify({
+          ...(parsedBody && typeof parsedBody === "object" ? parsedBody : {}),
+          algoConfig: {
+            ...algoConfig,
+            ...(parsedBody?.algoConfig && typeof parsedBody.algoConfig === "object" ? parsedBody.algoConfig : {}),
+          },
+        });
+        const upstream = await vpsFetch(env, "/vps/foryou/v2", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: forwardPayload,
+          timeoutMs: 2500,
+        });
+        if (!upstream || !upstream.ok) {
+          return json({ ok: false, fallback: true, status: upstream?.status || 503 }, 200);
+        }
+        const outHeaders = new Headers(upstream.headers);
+        outHeaders.set("Access-Control-Allow-Origin", "*");
+        return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
+      } catch {
+        return json({ ok: false, fallback: true }, 200);
+      }
     }
 
     if (request.method === "POST" && path === "/v1/media/resolve") {

@@ -32,6 +32,10 @@ let clipState = {
   error: null,
   classifier: null,
   RawImage: null,
+  visionModel: null,
+  visionProcessor: null,
+  visionLoading: false,
+  visionFailedAt: 0,
 };
 
 async function ensureClipLoaded() {
@@ -451,4 +455,250 @@ export async function scoreNsfwImage(url, redis, isSafePublicUrl) {
   } catch {
     return { ok: false, nsfwScore: 0, sfwScore: 1, sketchScore: 0, isSketch: false, clipUsed: false };
   }
+}
+
+// ============================================================================
+// Algorithm v3 (Phase 3): 512-d CLIP Image Embedding + Expanded Style Tags
+// ============================================================================
+
+const STYLE_PROMPTS = [
+  { key: "2d_anime", text: "a 2d anime illustration, hentai drawing, manga art" },
+  { key: "3d_cgi", text: "a 3d cgi render, sfm animation, blender 3d character model" },
+  { key: "irl", text: "a real life camera photograph of a real person" },
+  { key: "cosplay", text: "a real person wearing an anime or game cosplay costume" },
+  { key: "pov", text: "a first person point of view camera angle looking down" },
+  { key: "solo_female", text: "a solo woman, female model alone" },
+  { key: "couple", text: "a couple of two people together, intimate duo" },
+  { key: "outdoor", text: "an outdoor scene in nature, beach, car, or public street" },
+  { key: "femboy", text: "a feminine femboy or transgender woman in feminine clothes" },
+  { key: "solo_male", text: "a solo shirtless man, muscular male body, masculine man" },
+];
+
+const EMB_CACHE_TTL_SEC = 12 * 3600;
+
+export function quantizeEmbeddingToInt8B64(floatArr) {
+  if (!floatArr || !floatArr.length) return null;
+  let normSq = 0;
+  for (let i = 0; i < floatArr.length; i++) {
+    const v = Number(floatArr[i]) || 0;
+    normSq += v * v;
+  }
+  const norm = Math.sqrt(normSq) || 1;
+  const int8 = new Int8Array(floatArr.length);
+  for (let i = 0; i < floatArr.length; i++) {
+    const scaled = Math.round(((Number(floatArr[i]) || 0) / norm) * 127);
+    int8[i] = Math.max(-127, Math.min(127, scaled));
+  }
+  return Buffer.from(int8.buffer, int8.byteOffset, int8.byteLength).toString("base64");
+}
+
+export function decodeClipVecB64(b64) {
+  if (typeof b64 !== "string" || b64.length < 16) return null;
+  try {
+    const buf = Buffer.from(b64, "base64");
+    if (buf.length < 16) return null;
+    return new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  } catch {
+    return null;
+  }
+}
+
+export function cosineSimilarityInt8(a, b) {
+  if (!a || !b || a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const av = a[i];
+    const bv = b[i];
+    dot += av * bv;
+    na += av * av;
+    nb += bv * bv;
+  }
+  if (na === 0 || nb === 0) return 0;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+}
+
+async function ensureVisionEncoderLoaded() {
+  if (clipState.visionModel && clipState.visionProcessor) return true;
+  if (clipState.visionLoading) return false;
+  if (clipState.visionFailedAt && Date.now() - clipState.visionFailedAt < RETRY_COOLDOWN_MS) return false;
+  clipState.visionLoading = true;
+  try {
+    const mod = await import("@huggingface/transformers");
+    mod.env.cacheDir = "/mnt/tt-ram/hf-cache";
+    mod.env.allowLocalModels = true;
+    if (!clipState.RawImage) clipState.RawImage = mod.RawImage;
+    const [visionModel, visionProcessor] = await Promise.all([
+      mod.CLIPVisionModelWithProjection.from_pretrained("Xenova/clip-vit-base-patch32", { dtype: "q8" }),
+      mod.AutoProcessor.from_pretrained("Xenova/clip-vit-base-patch32"),
+    ]);
+    clipState.visionModel = visionModel;
+    clipState.visionProcessor = visionProcessor;
+    clipState.visionLoading = false;
+    return true;
+  } catch {
+    clipState.visionFailedAt = Date.now();
+    clipState.visionLoading = false;
+    return false;
+  }
+}
+
+async function extractRawClipVector512(rawImg) {
+  // Path 1: Reuse already-loaded zero-shot CLIP pipeline's underlying model + processor
+  if (clipState.ready && clipState.classifier?.model && clipState.classifier?.processor) {
+    try {
+      const model = clipState.classifier.model;
+      const processor = clipState.classifier.processor;
+      const inputs = await processor(rawImg);
+      if (inputs?.pixel_values) {
+        let out = null;
+        if (typeof model.get_image_features === "function") {
+          out = await model.get_image_features({ pixel_values: inputs.pixel_values });
+        } else if (typeof model.vision_model === "function" && typeof model.visual_projection === "function") {
+          const vis = await model.vision_model({ pixel_values: inputs.pixel_values });
+          const pooled = vis?.pooler_output || vis?.last_hidden_state;
+          if (pooled) out = await model.visual_projection(pooled);
+        }
+        const data = out?.data || out?.image_embeds?.data;
+        if (data && data.length >= 256) {
+          return Float32Array.from(data.slice(0, 512));
+        }
+      }
+    } catch {}
+  }
+
+  // Path 2: Lazy-load CLIPVisionModelWithProjection + AutoProcessor
+  if (await ensureVisionEncoderLoaded()) {
+    try {
+      const inputs = await clipState.visionProcessor(rawImg);
+      const out = await clipState.visionModel(inputs);
+      const data = out?.image_embeds?.data || out?.data;
+      if (data && data.length >= 256) {
+        return Float32Array.from(data.slice(0, 512));
+      }
+    } catch {}
+  }
+
+  return null;
+}
+
+async function buildFallback64Vector(buf, styleScores) {
+  // 64-dim compact visual + CLIP-prompt descriptor (always succeeds even if ONNX vision projection is unavailable)
+  const vec = new Float32Array(64);
+  try {
+    const { data } = await sharp(buf)
+      .resize(16, 16, { fit: "cover" })
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    // 48-dim spatial RGB averages across a 4x4 grid (16 cells * 3 channels = 48)
+    for (let gy = 0; gy < 4; gy++) {
+      for (let gx = 0; gx < 4; gx++) {
+        let rSum = 0, gSum = 0, bSum = 0;
+        for (let dy = 0; dy < 4; dy++) {
+          for (let dx = 0; dx < 4; dx++) {
+            const idx = ((gy * 4 + dy) * 16 + (gx * 4 + dx)) * 3;
+            rSum += data[idx];
+            gSum += data[idx + 1];
+            bSum += data[idx + 2];
+          }
+        }
+        const base = (gy * 4 + gx) * 3;
+        vec[base] = (rSum / (16 * 255)) * 2 - 1;
+        vec[base + 1] = (gSum / (16 * 255)) * 2 - 1;
+        vec[base + 2] = (bSum / (16 * 255)) * 2 - 1;
+      }
+    }
+  } catch {}
+
+  // Remaining 16 dims: style prompt scores (10 prompts) + color/contrast moments
+  for (let i = 0; i < STYLE_PROMPTS.length && 48 + i < 64; i++) {
+    vec[48 + i] = Number(styleScores?.[STYLE_PROMPTS[i].key] || 0) * 2 - 0.2;
+  }
+  return vec;
+}
+
+export async function extractClipEmbeddingAndStyle(url, redis, isSafePublicUrl) {
+  if (!url || (typeof isSafePublicUrl === "function" && !isSafePublicUrl(url))) return null;
+  const hash = crypto.createHash("sha256").update(url).digest("hex").slice(0, 24);
+  const cacheKey = `ai:emb:v1:${hash}`;
+
+  try {
+    const cached = await redis?.get?.(cacheKey).catch(() => null);
+    if (cached) return JSON.parse(cached);
+  } catch {}
+
+  const buf = await fetchImageBuffer(url);
+  if (!buf) return null;
+
+  let dhash = null;
+  let jpeg224 = null;
+  try {
+    dhash = await computeDHash(buf);
+    jpeg224 = await sharp(buf).resize(224, 224, { fit: "cover" }).jpeg({ quality: 82 }).toBuffer();
+  } catch {
+    return null;
+  }
+
+  let rawImg = null;
+  const styleScores = {};
+  const styleTags = [];
+  let clipUsed = false;
+
+  if (clipState.ready && clipState.classifier && clipState.RawImage && jpeg224) {
+    try {
+      const blob = new Blob([jpeg224], { type: "image/jpeg" });
+      rawImg = await clipState.RawImage.fromBlob(blob);
+      const labels = STYLE_PROMPTS.map((p) => p.text);
+      const out = await clipState.classifier(rawImg, labels);
+      const byText = new Map((out || []).map((o) => [o.label, Number(o.score || 0)]));
+      for (const p of STYLE_PROMPTS) {
+        styleScores[p.key] = Number((byText.get(p.text) || 0).toFixed(4));
+      }
+      clipUsed = true;
+
+      // Primary visual medium tag (highest among 2d_anime / 3d_cgi / irl / cosplay if >= 0.22)
+      const mediumKeys = ["2d_anime", "3d_cgi", "irl", "cosplay"];
+      mediumKeys.sort((a, b) => (styleScores[b] || 0) - (styleScores[a] || 0));
+      if ((styleScores[mediumKeys[0]] || 0) >= 0.22) styleTags.push(mediumKeys[0]);
+      if ((styleScores.cosplay || 0) >= 0.24 && !styleTags.includes("cosplay")) styleTags.push("cosplay");
+
+      if ((styleScores.pov || 0) >= 0.18) styleTags.push("pov");
+      if ((styleScores.solo_female || 0) >= 0.18) styleTags.push("solo_female");
+      if ((styleScores.couple || 0) >= 0.18) styleTags.push("couple");
+      if ((styleScores.outdoor || 0) >= 0.18) styleTags.push("outdoor");
+      if ((styleScores.femboy || 0) >= 0.20) styleTags.push("femboy");
+      if ((styleScores.solo_male || 0) >= 0.28 && (styleScores.solo_female || 0) < 0.16) {
+        styleTags.push("solo_male");
+      }
+    } catch {}
+  }
+
+  let clipFloat = null;
+  if (rawImg) {
+    clipFloat = await extractRawClipVector512(rawImg);
+  }
+
+  let clipDim = 512;
+  if (!clipFloat) {
+    clipFloat = await buildFallback64Vector(buf, styleScores);
+    clipDim = 64;
+  }
+
+  const clipVec = quantizeEmbeddingToInt8B64(clipFloat);
+  const result = {
+    dhash,
+    clipVec,
+    clipDim,
+    styleTags,
+    styleScores,
+    clipUsed,
+  };
+
+  if (redis?.set && (dhash || clipVec)) {
+    await redis.set(cacheKey, JSON.stringify(result), "EX", EMB_CACHE_TTL_SEC).catch(() => {});
+  }
+  return result;
 }

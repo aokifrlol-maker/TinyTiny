@@ -310,9 +310,28 @@ class FeedModel(
     private val mediaKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val seenSimKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var activeJob: Job? = null
+    private var lastBatchSize: Int = 0
+    private var lastBatchAnchorIndex: Int = 0
 
     val currentCursor: String? get() = afterCursor
     val canLoadMore: Boolean get() = source.value !is FeedSource.CustomList && hasMore
+
+    private fun supportsV3Rerank(src: FeedSource): Boolean = when (src) {
+        is FeedSource.ForYou, is FeedSource.XForYou, is FeedSource.RedditHome,
+        is FeedSource.Rule34, is FeedSource.LongVideos, is FeedSource.OFForYou -> !src.isPixivFeed
+        else -> false
+    }
+
+    fun saveInstantStartSnapshot() {
+        if (source.value !is FeedSource.ForYou) return
+        val cur = items.value
+        if (cur.isEmpty()) return
+        val start = (lastAppearedIndex + 1).coerceIn(0, cur.size)
+        val upcoming = cur.subList(start, minOf(cur.size, start + 8))
+        if (upcoming.isNotEmpty()) {
+            AlgoV3Engine.shared.saveInstantStartSnapshot(upcoming)
+        }
+    }
 
     private fun isAllowedByForYouSources(post: Gif, fy: ForYouSourceSettings): Boolean = when {
         post.isPixivPost -> UserStore.shared.data.value.pixivSession.let { it.isConnected && it.mixIntoForYou }
@@ -327,6 +346,20 @@ class FeedModel(
         if (initialItems.isNotEmpty()) {
             recordDedupKeys(initialItems)
         } else if (!initialSource.isList) {
+            // Phase 2: Instant-Start Snapshot (< 300ms cold start for ForYou while fresh batch loads behind)
+            if (initialSource is FeedSource.ForYou) {
+                val fy = SmartTasteEngine.shared.state.value.sourceSettings
+                val snap = AlgoV3Engine.shared.loadInstantStartSnapshot().filter {
+                    it.hasPlayableMedia &&
+                        !UserStore.shared.isSeen(it) &&
+                        !UserStore.shared.isBlockedByAlgorithm(it) &&
+                        isAllowedByForYouSources(it, fy)
+                }
+                if (snap.isNotEmpty()) {
+                    items.value = snap
+                    recordDedupKeys(snap)
+                }
+            }
             val key = cursorKey(initialSource, sort.value)
             val initGen = loadGen
             scope.launch {
@@ -355,6 +388,107 @@ class FeedModel(
                     if (filtered.size != cur.size) {
                         items.value = filtered
                     }
+                }
+            }
+        }
+        // Phase 1 & 2: Live Queue Re-Ranking with Locked Window (current + 2), Mood Drift Top-Up, and More Like This injection
+        scope.launch {
+            AlgoV3Engine.shared.queueEvents.collect { ev ->
+                val src = source.value
+                if (!supportsV3Rerank(src) || !AlgoV3Engine.shared.isEnabled) return@collect
+                when (ev) {
+                    is AlgoV3QueueEvent.RerankTail -> applyLiveQueueRerankLockedWindow()
+                    is AlgoV3QueueEvent.MoodDriftTopUp -> {
+                        if (src is FeedSource.ForYou) performMoodDriftTopUp(ev.limit)
+                    }
+                    is AlgoV3QueueEvent.InjectMoreLikeThis -> injectMoreLikeThisIntoTail(ev.anchor)
+                }
+            }
+        }
+    }
+
+    private fun applyLiveQueueRerankLockedWindow() {
+        val src = source.value
+        val cur = items.value
+        // Locked window: NEVER touch 0..current+2
+        val lockedEnd = (lastAppearedIndex + 3).coerceIn(0, cur.size)
+        if (cur.size - lockedEnd < 2) return
+        val generation = loadGen
+        val anchorIdx = lastAppearedIndex
+        tailJob?.cancel()
+        tailJob = scope.launch {
+            val head = cur.subList(0, lockedEnd)
+            val tail = cur.subList(lockedEnd, cur.size)
+            val rerankedTail = withContext(Dispatchers.Default) {
+                AlgoV3Engine.shared.rankAndCompose(tail, isForYou = src is FeedSource.ForYou, isLiveRerank = true)
+            }
+            if (generation == loadGen && items.value === cur && anchorIdx == lastAppearedIndex && rerankedTail.isNotEmpty()) {
+                items.value = head + rerankedTail
+                saveInstantStartSnapshot()
+            }
+        }
+    }
+
+    private fun injectMoreLikeThisIntoTail(anchor: Gif) {
+        val src = source.value
+        val cur = items.value
+        val lockedEnd = (lastAppearedIndex + 3).coerceIn(0, cur.size)
+        if (cur.size - lockedEnd >= 2) {
+            val generation = loadGen
+            val anchorIdx = lastAppearedIndex
+            tailJob?.cancel()
+            tailJob = scope.launch {
+                val head = cur.subList(0, lockedEnd)
+                val tail = cur.subList(lockedEnd, cur.size)
+                val reordered = withContext(Dispatchers.Default) {
+                    val closest = AlgoV3Engine.shared.findClosestMatches(anchor, tail, limit = 5)
+                    val closestIds = closest.mapTo(HashSet(closest.size)) { it.id }
+                    val rest = tail.filterNot { it.id in closestIds }
+                    val rankedRest = AlgoV3Engine.shared.rankAndCompose(rest, isForYou = src is FeedSource.ForYou, isLiveRerank = true)
+                    closest + rankedRest
+                }
+                if (generation == loadGen && items.value === cur && anchorIdx == lastAppearedIndex) {
+                    items.value = head + reordered
+                    saveInstantStartSnapshot()
+                }
+            }
+        }
+        if (src is FeedSource.ForYou) {
+            performMoodDriftTopUp(limit = 15)
+        }
+    }
+
+    private fun performMoodDriftTopUp(limit: Int) {
+        val generation = loadGen
+        val src = source.value
+        if (src !is FeedSource.ForYou) return
+        scope.launch(Dispatchers.IO) {
+            val fresh = AlgoV3Engine.shared.fetchForYouV2(limit = limit)
+            if (fresh.isEmpty() || generation != loadGen || source.value !is FeedSource.ForYou) return@launch
+            val fy = SmartTasteEngine.shared.state.value.sourceSettings
+            val clean = fresh.filter { post ->
+                post.hasPlayableMedia &&
+                    isAllowedByForYouSources(post, fy) &&
+                    post.id !in ids &&
+                    post.canonicalDedupeKey !in mediaKeys &&
+                    !UserStore.shared.isSeen(post) &&
+                    !UserStore.shared.isBlockedByAlgorithm(post) &&
+                    !AlgoV3Engine.shared.isCrossSourceVisualDuplicate(post)
+            }
+            if (clean.isEmpty()) return@launch
+            withContext(Dispatchers.Main.immediate) {
+                if (generation != loadGen || source.value !is FeedSource.ForYou) return@withContext
+                val cur = items.value
+                val lockedEnd = (lastAppearedIndex + 3).coerceIn(0, cur.size)
+                val head = cur.subList(0, lockedEnd)
+                val existingTail = cur.subList(lockedEnd, cur.size)
+                val merged = withContext(Dispatchers.Default) {
+                    AlgoV3Engine.shared.rankAndCompose((clean + existingTail).distinctBy { it.id }, isForYou = true, isLiveRerank = true)
+                }
+                if (generation == loadGen && items.value === cur) {
+                    recordDedupKeys(clean)
+                    items.value = head + merged
+                    saveInstantStartSnapshot()
                 }
             }
         }
@@ -488,19 +622,29 @@ class FeedModel(
         } else next
     }
 
-    // A6: Re-rank tail AND fetch fresh candidates when tags change
+    // A6: Re-rank tail AND fetch fresh candidates when tags change (respects locked window current+2)
     fun refreshTailForUpdatedTaste(currentID: String? = null, fetchFresh: Boolean = false) {
+        val src = source.value
+        if (src.isPixivFeed) return
         val cur = items.value
-        if (cur.size >= 3) {
+        if (cur.size >= 4) {
             val idx = currentID?.let { id -> cur.indexOfFirst { it.id == id } } ?: lastAppearedIndex
-            val split = (idx + 1).coerceIn(1, cur.size)
-            val generation = loadGen
-            val index = lastAppearedIndex
-            tailJob?.cancel()
-            tailJob = scope.launch {
-                val tail = withContext(Dispatchers.Default) { UserStore.shared.rankWithAlgorithm(cur.subList(split, cur.size)) }
-                if (generation == loadGen && items.value === cur && index == lastAppearedIndex) {
-                    items.value = cur.take(split) + tail
+            val split = (idx + 3).coerceIn(1, cur.size)
+            if (split < cur.size) {
+                val generation = loadGen
+                val index = lastAppearedIndex
+                tailJob?.cancel()
+                tailJob = scope.launch {
+                    val tail = withContext(Dispatchers.Default) {
+                        if (AlgoV3Engine.shared.isEnabled && supportsV3Rerank(src)) {
+                            AlgoV3Engine.shared.rankAndCompose(cur.subList(split, cur.size), isForYou = src is FeedSource.ForYou, isLiveRerank = true)
+                        } else {
+                            UserStore.shared.rankWithAlgorithm(cur.subList(split, cur.size))
+                        }
+                    }
+                    if (generation == loadGen && items.value === cur && index == lastAppearedIndex) {
+                        items.value = cur.take(split) + tail
+                    }
                 }
             }
         }
@@ -605,7 +749,9 @@ class FeedModel(
     }
 
     fun prefetchIfNeeded(idx: Int = lastAppearedIndex, total: Int = items.value.size) {
-        if ((total < 24 || total - idx <= 20) && canLoadMore && !isLoading.value) {
+        val consumedInBatch = (idx - lastBatchAnchorIndex).coerceAtLeast(0)
+        val sixtyPctConsumed = lastBatchSize >= 10 && consumedInBatch >= (lastBatchSize * 0.60).toInt()
+        if ((total < 24 || total - idx <= 20 || sixtyPctConsumed) && canLoadMore && !isLoading.value) {
             scope.launch { loadMore() }
         }
     }
@@ -689,6 +835,7 @@ class FeedModel(
                         if (post.canonicalDedupeKey in mediaKeys || !pendingMedia.add(post.canonicalDedupeKey)) continue
                         val sim = post.contentSimilarityKey
                         if (!profileOrSearch && sim != null && (sim in seenSimKeys || !pendingSimilarity.add(sim))) continue
+                        if (!profileOrSearch && !src.isPixivFeed && AlgoV3Engine.shared.isCrossSourceVisualDuplicate(post)) continue
                         if (!profileOrSearch && UserStore.shared.isSeen(post)) {
                             seenLocal.add(post)
                         } else {
@@ -705,13 +852,21 @@ class FeedModel(
                             SmartTasteEngine.shared.precomputeVisualSimilarity(dedupedBatch) {
                                 scope.launch { if (gen == loadGen) refreshTailForUpdatedTaste() }
                             }
-                            dedupedBatch
+                            if (AlgoV3Engine.shared.isEnabled) {
+                                AlgoV3Engine.shared.rankAndCompose(dedupedBatch, isForYou = true, isLiveRerank = false)
+                            } else {
+                                dedupedBatch
+                            }
                         }
-                        src.isDiscoverySource -> {
+                        src.isDiscoverySource && !src.isPixivFeed -> {
                             SmartTasteEngine.shared.precomputeVisualSimilarity(dedupedBatch) {
                                 scope.launch { refreshTailForUpdatedTaste() }
                             }
-                            UserStore.shared.rankWithAlgorithm(dedupedBatch)
+                            if (AlgoV3Engine.shared.isEnabled && supportsV3Rerank(src)) {
+                                AlgoV3Engine.shared.rankAndCompose(dedupedBatch, isForYou = false, isLiveRerank = false)
+                            } else {
+                                UserStore.shared.rankWithAlgorithm(dedupedBatch)
+                            }
                         }
                         else -> dedupedBatch
                     }
@@ -723,9 +878,12 @@ class FeedModel(
                 fallbackSeen.addAll(seenBatch)
                 if (ranked.isNotEmpty()) {
                     emptyPageStreak = 0
+                    lastBatchAnchorIndex = items.value.size
+                    lastBatchSize = ranked.size
                     items.value = items.value + ranked
                     added += ranked.size
                     saveDiskCache(items.value.takeLast(18), cursorKey(src, curSort))
+                    if (src is FeedSource.ForYou) saveInstantStartSnapshot()
 
                     // Non-blocking background VPSVisualAI filtering on unseen tail (index > currentIndex + 1)
                     if (strictness > 0 && !profileOrSearch && !src.isList) {
@@ -1119,13 +1277,36 @@ class FeedModel(
         }
     }
 
-    // Balanced For You with Deficit Round-Robin (DRR), redditTasteTask, and strict sourceSettings enforcement
+    // Balanced For You: Phase 2 VPS /v1/foryou/v2 personal retrieval with seamless fallback to Deficit Round-Robin (DRR)
     private suspend fun fetchBalancedForYou(s: FeedSort, cursor: String?): GoonedFeedResponse = coroutineScope {
         val generation = loadGen
         val tasteState = SmartTasteEngine.shared.state.value
         val fy = tasteState.sourceSettings
         val d = UserStore.shared.data.value
         val algo = d.algorithm
+
+        // Phase 2: Try VPS personal retrieval (/v1/foryou/v2, 2200ms timeout) when Algo v3 is enabled
+        val v2Def = if (AlgoV3Engine.shared.isEnabled) async {
+            AlgoV3Engine.shared.fetchForYouV2(limit = 70)
+        } else null
+        val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null } }
+        } else null
+        val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null } }
+        } else null
+
+        val v2Posts = v2Def?.await()?.filter { isAllowedByForYouSources(it, fy) } ?: emptyList()
+        if (generation != loadGen) return@coroutineScope GoonedFeedResponse()
+        if (v2Posts.size >= 12) {
+            val pixivResp = pixivDef?.await()
+            val fanboxResp = fanboxDef?.await()
+            pixivResp?.after?.let { mixPixivCursor = it }
+            fanboxResp?.after?.let { mixFanboxCursor = it }
+            val extraPixiv = ((pixivResp?.posts ?: emptyList()) + (fanboxResp?.posts ?: emptyList())).take(8)
+            val combined = (v2Posts + extraPixiv).distinctBy { it.id }
+            return@coroutineScope GoonedFeedResponse(combined, GoonedAPI.randomForYouCursor(Random.nextInt(1, 9) * 25))
+        }
 
         val redditHealthy = SourceHealthRouter.isHealthy("reddit")
         val r34Healthy = SourceHealthRouter.isHealthy("rule34video")
@@ -1164,12 +1345,6 @@ class FeedModel(
         // A4: Wire includeLongVideos in For You
         val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos && epornerHealthy) async {
             withTimeoutOrNull(2800L) { try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null } }
-        } else null
-        val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
-            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null } }
-        } else null
-        val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
-            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null } }
         } else null
 
         val rResp = rDef?.await()
@@ -1217,6 +1392,7 @@ class FeedModel(
 
         val totalW = active.sumOf { it.weight }.coerceAtLeast(0.01)
         val mixed = mutableListOf<Gif>()
+        if (v2Posts.isNotEmpty()) mixed.addAll(v2Posts)
         var guard = 0
         while (mixed.size < 36 && active.any { it.queue.isNotEmpty() } && guard++ < 200) {
             for (b in active) {
@@ -1230,7 +1406,7 @@ class FeedModel(
             }
         }
         val nextCursor = rResp?.after ?: GoonedAPI.randomForYouCursor(Random.nextInt(1, 9) * 25)
-        GoonedFeedResponse(mixed, nextCursor)
+        GoonedFeedResponse(mixed.distinctBy { it.id }, nextCursor)
         }
     }
 

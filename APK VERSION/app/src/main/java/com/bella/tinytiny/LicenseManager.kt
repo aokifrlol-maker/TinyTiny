@@ -70,11 +70,22 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 @Serializable
+data class AlgoRemoteConfig(
+    val enabled: Boolean = true,
+    val explorationRate: Double = 0.12,
+    val sessionWeight: Double = 0.35,
+    val moodShiftWeight: Double = 0.60,
+    val creatorSpacing: Int = 8,
+    val maxSameSourceRun: Int = 4
+)
+
+@Serializable
 data class RemoteAppConfig(
     val announcement: String? = null,
     val announcementId: String? = null,
     val minVersion: String? = null,
-    val maintenance: String? = null
+    val maintenance: String? = null,
+    val algoConfig: AlgoRemoteConfig? = null
 )
 
 @Serializable
@@ -128,6 +139,7 @@ object LicenseManager {
     val errorMessage = MutableStateFlow<String?>(null)
     val remoteConfig = MutableStateFlow<RemoteAppConfig?>(null)
     val remoteSettingFlags = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val algoConfig = MutableStateFlow(AlgoRemoteConfig())
     val dismissedAnnouncementId = MutableStateFlow("")
     private val _latestAppVersion = MutableStateFlow<String?>(null)
     val latestAppVersion: StateFlow<String?> = _latestAppVersion.asStateFlow()
@@ -299,6 +311,13 @@ object LicenseManager {
             }
         }
         dismissedAnnouncementId.value = uiPrefs.getString(DISMISSED_ANN_KEY, "") ?: ""
+        uiPrefs.getString("tinytiny.algo.config.v3", null)?.let { cachedAlgo ->
+            runCatching {
+                val parsed = CryptoBox.json.decodeFromString<AlgoRemoteConfig>(cachedAlgo)
+                algoConfig.value = parsed
+                AlgoV3Engine.shared.updateRemoteConfig(parsed)
+            }
+        }
     }
 
     val normalizedBaseURL: String
@@ -433,6 +452,29 @@ object LicenseManager {
             remoteConfig.value = CryptoBox.json.decodeFromString<RemoteAppConfig>(cfgObj.toString())
         } catch (_: Throwable) {}
         parseSettingFlags(cfgObj.optJSONObject("settingFlags"))
+        parseAlgoConfig(cfgObj.optJSONObject("algoConfig") ?: json.optJSONObject("algoConfig"))
+    }
+
+    private fun parseAlgoConfig(obj: JSONObject?) {
+        if (obj == null) return
+        val parsed = AlgoRemoteConfig(
+            enabled = obj.optBoolean("enabled", true),
+            explorationRate = obj.optDouble("explorationRate", 0.12).takeIf { it.isFinite() }?.coerceIn(0.02, 0.45) ?: 0.12,
+            sessionWeight = obj.optDouble("sessionWeight", 0.35).takeIf { it.isFinite() }?.coerceIn(0.10, 0.85) ?: 0.35,
+            moodShiftWeight = obj.optDouble("moodShiftWeight", 0.60).takeIf { it.isFinite() }?.coerceIn(0.20, 0.90) ?: 0.60,
+            creatorSpacing = obj.optInt("creatorSpacing", 8).coerceIn(2, 20),
+            maxSameSourceRun = obj.optInt("maxSameSourceRun", 4).coerceIn(2, 12)
+        )
+        algoConfig.value = parsed
+        AlgoV3Engine.shared.updateRemoteConfig(parsed)
+        runCatching {
+            val encoded = CryptoBox.json.encodeToString(parsed)
+            FapFeedApplication.instance
+                .getSharedPreferences("tt_ui_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString("tinytiny.algo.config.v3", encoded)
+                .apply()
+        }
     }
 
     private fun parseSettingFlags(flagsObj: JSONObject?) {
@@ -459,6 +501,9 @@ object LicenseManager {
                 val flagsObj = json.optJSONObject("settingFlags")
                     ?: json.optJSONObject("config")?.optJSONObject("settingFlags")
                 parseSettingFlags(flagsObj)
+                val algoObj = json.optJSONObject("algoConfig")
+                    ?: json.optJSONObject("config")?.optJSONObject("algoConfig")
+                parseAlgoConfig(algoObj)
             }
         } catch (_: Throwable) {}
     }

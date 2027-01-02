@@ -263,12 +263,21 @@ final class SmartTasteEngine: ObservableObject {
     @Published var state: TasteV2Data {
         didSet { scheduleSave() }
     }
-    @Published var sessionMode: TasteSessionMode = .balanced
+    @Published var sessionMode: TasteSessionMode = .balanced {
+        didSet {
+            let incog = (sessionMode == .incognito)
+            Task { await AlgoV3Engine.shared.setIncognito(incog) }
+        }
+    }
 
     var isIncognito: Bool { sessionMode == .incognito }
 
     var positiveVisualCount: Int { state.positiveVisualPrints.count }
     var negativeVisualCount: Int { state.negativeVisualPrints.count }
+
+    func cachedVisualScore(for postId: String) -> Double? {
+        visualScoreMirror[postId]
+    }
 
     /// Posted whenever a batch of visual similarity scores finishes computing so FeedModel can re-rank the unviewed queue tail.
     static let visualScoresUpdatedNotification = Notification.Name("FapFeed.VisualScoresUpdated")

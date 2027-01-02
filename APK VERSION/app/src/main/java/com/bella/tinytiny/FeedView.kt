@@ -169,11 +169,14 @@ fun FeedView(
     var activePostRef by remember(src) { mutableStateOf<Gif?>(null) }
     var activeWatchMs by remember(src) { mutableLongStateOf(0L) }
     var activeSegmentStartMs by remember(src) { mutableLongStateOf(0L) }
+    var prevSettledPage by remember(src) { mutableIntStateOf(-1) }
     val autoScrollSnapshot = rememberUpdatedState(userData.settings.autoScroll)
 
-    // A1: Pause dwell timer whenever backgrounded, paused, or sheet/dialog is open
+    // A1 + v3: Pause dwell timer whenever backgrounded, paused, or sheet/dialog is open; persist instant-start snapshot on background
     val isDwellRunning = isVisible && shareTarget == null && dislikeSheetTarget == null && !isCurrentCellPausedOrSheetOpen
     LaunchedEffect(isDwellRunning) {
+        AlgoV3Engine.shared.dwellTracker.onVisibilityChanged(isDwellRunning)
+        if (!isVisible) model.saveInstantStartSnapshot()
         val now = System.currentTimeMillis()
         if (isDwellRunning) {
             if (activePostRef != null && activeSegmentStartMs == 0L) {
@@ -201,12 +204,18 @@ fun FeedView(
         snapshotFlow { pagerState.settledPage to latestItems.value.getOrNull(pagerState.settledPage)?.id }.collect { (page, id) ->
             if (id == activePostRef?.id) return@collect
             val now = System.currentTimeMillis()
-            // Record duration-normalized dwell signal for the post we just scrolled away from
+            val isSwipeBack = prevSettledPage >= 0 && page < prevSettledPage
+            prevSettledPage = page
+            // Record stall-corrected dwell (v3) or legacy dwell for the post we just scrolled away from
             activePostRef?.let { prevGif ->
-                val seg = if (activeSegmentStartMs > 0L) (now - activeSegmentStartMs).coerceAtLeast(0L) else 0L
-                val totalSec = (activeWatchMs + seg) / 1000.0
-                if (totalSec > 0.25) {
-                    UserStore.shared.recordDwellSignal(prevGif, totalSec, isAutoScroll = autoScrollSnapshot.value)
+                if (AlgoV3Engine.shared.isEnabled) {
+                    AlgoV3Engine.shared.dwellTracker.onPostDeparted(prevGif, isAutoScroll = autoScrollSnapshot.value)
+                } else {
+                    val seg = if (activeSegmentStartMs > 0L) (now - activeSegmentStartMs).coerceAtLeast(0L) else 0L
+                    val totalSec = (activeWatchMs + seg) / 1000.0
+                    if (totalSec > 0.25) {
+                        UserStore.shared.recordDwellSignal(prevGif, totalSec, isAutoScroll = autoScrollSnapshot.value)
+                    }
                 }
             }
             activeWatchMs = 0L
@@ -214,6 +223,7 @@ fun FeedView(
             if (current != null) {
                 activePostRef = current
                 activeSegmentStartMs = if (isDwellRunning) now else 0L
+                AlgoV3Engine.shared.dwellTracker.onPostAppeared(current, isImage = current.isImage, isSwipeBack = isSwipeBack)
                 lastReportedPostId = current.id
                 onCurrentPostChanged(current.id)
                 UserStore.shared.markSeen(current)
@@ -558,6 +568,15 @@ fun GoonedReelCell(
 
     LaunchedEffect(state.userPaused, state.showMoreSheet) {
         onPausedOrSheetChanged(state.userPaused || state.showMoreSheet)
+        if (state.showMoreSheet) {
+            AlgoV3Engine.shared.recordSignal(gif, AlgoV3SignalType.LONG_PRESS_INFO)
+        }
+    }
+
+    LaunchedEffect(state.playbackFailed) {
+        if (state.playbackFailed) {
+            AlgoV3Engine.shared.dwellTracker.onMediaError(gif.id)
+        }
     }
 
     val defaultFill = (userData.settings.fillScreen || !userData.settings.videoFitScreen) && (gif.knownAspect?.let { it < 0.68 } ?: true)
@@ -782,6 +801,7 @@ fun GoonedReelCell(
                     onDragEnd = {
                         if (scrubbing && exoPlayer != null) {
                             exoPlayer.seekTo((state.scrubTargetSec * 1000.0).toLong())
+                            AlgoV3Engine.shared.recordSignal(gif, AlgoV3SignalType.SCRUB_REWIND)
                             state.isScrubbing = false
                             state.scrubPreview = null
                         }
@@ -1016,16 +1036,20 @@ private fun ReelPlayerEffects(
                     state.isFirstFrameRendered = true
                     state.isBuffering = false
                     state.playbackFailed = false
+                    AlgoV3Engine.shared.dwellTracker.onFirstFrameRendered(gif.id)
                 }
                 override fun onVideoSizeChanged(videoSize: VideoSize) {
                     if (videoSize.width > 0 && videoSize.height > 0) state.playbackFailed = false
                 }
                 override fun onPlaybackStateChanged(playbackState: Int) {
-                    state.isBuffering = playbackState == Player.STATE_BUFFERING
+                    val buffering = playbackState == Player.STATE_BUFFERING
+                    state.isBuffering = buffering
+                    AlgoV3Engine.shared.dwellTracker.onBufferingChanged(gif.id, buffering)
                     if (playbackState == Player.STATE_READY) state.playbackFailed = false
                     if (playbackState == Player.STATE_ENDED) {
                         if (exoPlayer.repeatMode == Player.REPEAT_MODE_OFF && !latestAutoScroll.value) {
                             UserStore.shared.recordLoopSignal(gif)
+                            AlgoV3Engine.shared.dwellTracker.onLoop(gif)
                         }
                         if (latestIsActive.value && latestAutoScroll.value && latestPlayToEnd.value) {
                             latestOnAutoScrollNext.value()
@@ -1035,6 +1059,7 @@ private fun ReelPlayerEffects(
                 override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                     if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && exoPlayer.repeatMode == Player.REPEAT_MODE_ONE) {
                         UserStore.shared.recordLoopSignal(gif)
+                        AlgoV3Engine.shared.dwellTracker.onLoop(gif)
                     }
                 }
                 override fun onPlayerError(error: PlaybackException) {
@@ -1105,11 +1130,16 @@ private fun BoxScope.ReelMediaLayer(
     // Media Layer: Multi-slide Erome Album, Tall/Normal Image, or Poster + TextureView ExoPlayer
     if (albumItems.size > 1) {
         val hPager = rememberPagerState(pageCount = { albumItems.size })
-        LaunchedEffect(hPager.currentPage) { state.setAlbumSlide(hPager.currentPage) }
+        LaunchedEffect(hPager.currentPage) {
+            state.setAlbumSlide(hPager.currentPage)
+            if (hPager.currentPage == albumItems.lastIndex) {
+                AlgoV3Engine.shared.recordSignal(gif, AlgoV3SignalType.CAROUSEL_COMPLETE)
+            }
+        }
         HorizontalPager(state = hPager, modifier = Modifier.fillMaxSize()) { idx ->
             val item = albumItems[idx]
             if (!item.isVideo) {
-                TallOrNormalImage(urls = listOfNotNull(item.url, item.posterUrl), fill = effectiveFill)
+                TallOrNormalImage(urls = listOfNotNull(item.url, item.posterUrl), fill = effectiveFill, gifForSignal = gif)
             } else if (exoPlayer != null && idx == albumIndex) {
                 val albumPoster = remember(item.posterUrl, gif.posterURL, privacyMediaProxy) {
                     (item.posterUrl ?: gif.posterURL)?.let { MediaRoutingPrefs.routeImageUrl(it) }
@@ -1182,7 +1212,8 @@ private fun BoxScope.ReelMediaLayer(
         TallOrNormalImage(
             urls = imageUrls,
             fill = effectiveFill,
-            knownAspect = gif.knownAspect
+            knownAspect = gif.knownAspect,
+            gifForSignal = gif
         )
     } else {
         val routedPoster = remember(gif.posterURL, privacyMediaProxy) {
@@ -1887,7 +1918,7 @@ private fun BoxScope.ReelActiveOverlay(
 
         // Isolated full-width iOS Hairline PlayerScrubberBar (ZERO white vertical stick!)
         if (!isShowingImage && exoPlayer != null) {
-            PlayerScrubberBar(player = exoPlayer, isActive = isActive)
+            PlayerScrubberBar(player = exoPlayer, isActive = isActive, gifForSignal = gif)
         }
     }
 }
@@ -1996,7 +2027,7 @@ private fun BoxScope.ReelCollapsedOverlay(
             }
         }
         if (!isShowingImage && exoPlayer != null) {
-            PlayerScrubberBar(player = exoPlayer, isActive = isActive)
+            PlayerScrubberBar(player = exoPlayer, isActive = isActive, gifForSignal = gif)
         }
     }
 }
@@ -2006,7 +2037,7 @@ private fun BoxScope.ReelCollapsedOverlay(
  * 2.5dp resting track -> expands to 5dp on drag, subtle buffered fill, ZERO ugly vertical white stick!
  */
 @Composable
-private fun PlayerScrubberBar(player: ExoPlayer, isActive: Boolean) {
+private fun PlayerScrubberBar(player: ExoPlayer, isActive: Boolean, gifForSignal: Gif? = null) {
     var currentSec by remember(player) { mutableDoubleStateOf(0.0) }
     var bufferedSec by remember(player) { mutableDoubleStateOf(0.0) }
     var durationSec by remember(player) { mutableDoubleStateOf(0.0) }
@@ -2062,6 +2093,7 @@ private fun PlayerScrubberBar(player: ExoPlayer, isActive: Boolean) {
                         val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
                         currentSec = frac * durationSec
                         player.seekTo((currentSec * 1000.0).toLong())
+                        gifForSignal?.let { AlgoV3Engine.shared.recordSignal(it, AlgoV3SignalType.SCRUB_REWIND) }
                     }
                 }
                 .pointerInput(player, durationSec) {
@@ -2078,6 +2110,7 @@ private fun PlayerScrubberBar(player: ExoPlayer, isActive: Boolean) {
                         },
                         onDragEnd = {
                             player.seekTo((currentSec * 1000.0).toLong())
+                            gifForSignal?.let { AlgoV3Engine.shared.recordSignal(it, AlgoV3SignalType.SCRUB_REWIND) }
                             isDragging = false
                         },
                         onDragCancel = {
@@ -2262,7 +2295,7 @@ private fun ExoTextureSurface(player: ExoPlayer, fill: Boolean, visible: Boolean
 }
 
 @Composable
-private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Double? = null) {
+private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Double? = null, gifForSignal: Gif? = null) {
     val ctx = LocalContext.current
     val privacyProxy = UserStore.shared.data.collectAsState().value.settings.privacyMediaProxy
     var idx by remember(urls) { mutableIntStateOf(0) }
@@ -2315,7 +2348,23 @@ private fun TallOrNormalImage(urls: List<String>, fill: Boolean, knownAspect: Do
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(gifForSignal?.id) {
+                if (gifForSignal == null) return@pointerInput
+                var reported = false
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        if (!reported && ev.changes.count { it.pressed } >= 2) {
+                            reported = true
+                            AlgoV3Engine.shared.recordSignal(gifForSignal, AlgoV3SignalType.PINCH_ZOOM)
+                        }
+                    }
+                }
+            }
+    ) {
         val overflowsHeight = !fill &&
             knownAspect != null &&
             knownAspect > 0.0 &&
@@ -2533,6 +2582,43 @@ fun PostMoreSheet(
                             Text(chip, color = Theme.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
+                }
+            }
+
+            // Algorithm v3 (§12): Sleek quick feedback pills ("More like this" & "Not interested")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xFF2E7D32).copy(alpha = 0.24f))
+                        .border(0.8.dp, Color(0xFF4ADE80).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .clickable { onMoreLikeThis() }
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Icon(Icons.Default.ThumbUp, contentDescription = null, tint = Color(0xFF86EFAC), modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("More like this", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xFFB91C1C).copy(alpha = 0.22f))
+                        .border(0.8.dp, Color(0xFFFF6B6B).copy(alpha = 0.45f), RoundedCornerShape(999.dp))
+                        .clickable { onDislike() }
+                        .padding(horizontal = 12.dp, vertical = 9.dp)
+                ) {
+                    Icon(Icons.Default.ThumbDown, contentDescription = null, tint = Color(0xFFFF8A8A), modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Not interested", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
 

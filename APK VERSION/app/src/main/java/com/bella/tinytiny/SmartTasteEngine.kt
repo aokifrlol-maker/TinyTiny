@@ -1162,6 +1162,7 @@ class SmartTasteEngine private constructor() {
             sessionContextUpdatedAtMs[t] = nowMs
         }
         captureVisualPrototype(post, isPositive = true)
+        AlgoV3Engine.shared.recordMoreLikeThis(post)
     }
 
     fun blockDislikedTag(tag: String): String {

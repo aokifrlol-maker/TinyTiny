@@ -731,6 +731,7 @@ final class PlayerModel: ObservableObject {
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var sizeObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var stallWatchdogTask: Task<Void, Never>?
     private var candidateEntries: [(url: URL, includeReferer: Bool)] = []
     private var currentURLIndex: Int = 0
@@ -739,6 +740,9 @@ final class PlayerModel: ObservableObject {
     private var hasValidVideoSize = false
     private var layerReadyForDisplay = false
     var onClipEnded: (() -> Void)?
+    var onBufferingChanged: ((Bool) -> Void)?
+    var onFirstFrameRendered: (() -> Void)?
+    var onPlaybackFailed: (() -> Void)?
 
     func prepare(urls: [URL]) {
         guard !prepared, !urls.isEmpty else { return }
@@ -812,6 +816,7 @@ final class PlayerModel: ObservableObject {
             allFailed = false
             stallWatchdogTask?.cancel()
             stallWatchdogTask = nil
+            onFirstFrameRendered?()
         }
     }
 
@@ -855,6 +860,8 @@ final class PlayerModel: ObservableObject {
             loadCandidate(at: currentURLIndex)
         } else {
             allFailed = true
+            onBufferingChanged?(false)
+            onPlaybackFailed?()
         }
     }
 
@@ -892,6 +899,8 @@ final class PlayerModel: ObservableObject {
         statusObservation = nil
         sizeObservation?.invalidate()
         sizeObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
@@ -971,6 +980,16 @@ final class PlayerModel: ObservableObject {
                     self.detectedAspect = Double(sz.width / sz.height)
                     self.hasValidVideoSize = true
                     self.promoteReadyIfRenderable()
+                }
+            }
+
+            self.timeControlObservation = activePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+                let isWaiting = (p.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.teardownGeneration == gen,
+                          self.currentURLIndex == urlIdx else { return }
+                    self.onBufferingChanged?(isWaiting)
                 }
             }
 
@@ -1125,6 +1144,9 @@ final class PlayerModel: ObservableObject {
         layerReadyForDisplay = false
         allFailed = false
         onClipEnded = nil
+        onBufferingChanged = nil
+        onFirstFrameRendered = nil
+        onPlaybackFailed = nil
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
             self.endObserver = nil
@@ -1137,6 +1159,8 @@ final class PlayerModel: ObservableObject {
         statusObservation = nil
         sizeObservation?.invalidate()
         sizeObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         loadItemTask?.cancel()
         loadItemTask = nil
         previewGenerator?.cancelAllCGImageGeneration()
@@ -1181,6 +1205,8 @@ struct FeedView: View {
     @State private var autoScrollTask: Task<Void, Never>?
     @State private var dwellActiveStart: Date? = Date()
     @State private var dwellAccumulated: TimeInterval = 0
+    @State private var dwellSession: AlgoV3DwellSession? = nil
+    @State private var lastVisitedIndex: Int? = nil
     @State private var isCurrentCellPaused: Bool = false
     @State private var shareTarget: Gif?
     @State private var notInterestedTarget: Gif?
@@ -1193,6 +1219,7 @@ struct FeedView: View {
             dwellAccumulated += max(0, Date().timeIntervalSince(start))
             dwellActiveStart = nil
         }
+        dwellSession?.setPaused(true)
     }
 
     private func resumeDwellTimer() {
@@ -1201,15 +1228,32 @@ struct FeedView: View {
         if dwellActiveStart == nil {
             dwellActiveStart = Date()
         }
+        dwellSession?.setPaused(false)
     }
 
-    private func consumeAndResetDwell() -> TimeInterval {
+    private func consumeAndResetDwell(nextPost: Gif?) -> (wallDwell: TimeInterval, effectiveWatch: TimeInterval, firstFrameRendered: Bool, failedLoad: Bool) {
         pauseDwellTimer()
         let total = dwellAccumulated
         dwellAccumulated = 0
         isCurrentCellPaused = false
+
+        var effWatch = total
+        var firstFrame = false
+        var failed = false
+        if var sess = dwellSession {
+            effWatch = sess.finalizeEffectiveWatch()
+            firstFrame = (sess.firstFrameAt != nil)
+            failed = sess.failedLoad
+        }
+        if let nextPost {
+            var nextSess = AlgoV3DwellSession(postId: nextPost.id, isImage: nextPost.isImage, duration: nextPost.duration)
+            if nextPost.isImage { nextSess.markFirstFrame() }
+            dwellSession = nextSess
+        } else {
+            dwellSession = nil
+        }
         resumeDwellTimer()
-        return total
+        return (total, effWatch, firstFrame, failed)
     }
 
     var body: some View {
@@ -1266,12 +1310,42 @@ struct FeedView: View {
                                 onSelectRule34VideoMember(mid, name)
                             },
                             onClipFinished: {
-                                if !store.data.settings.autoScroll {
-                                    store.recordLoopSignal(for: gif)
-                                }
                                 if store.data.settings.autoScroll && store.data.settings.playVideosToEnd {
                                     advanceToNext(from: gif.id)
                                 }
+                            },
+                            onLoopCounted: { loopCount in
+                                store.recordLoopV3(for: gif, loopCount: loopCount)
+                            },
+                            onFirstFrameRendered: {
+                                if currentID == gif.id {
+                                    if dwellSession?.postId != gif.id {
+                                        dwellSession = AlgoV3DwellSession(postId: gif.id, isImage: gif.isImage, duration: gif.duration)
+                                    }
+                                    dwellSession?.markFirstFrame()
+                                }
+                            },
+                            onBufferingChanged: { buffering in
+                                if currentID == gif.id {
+                                    dwellSession?.setBuffering(buffering)
+                                }
+                            },
+                            onPlaybackFailed: {
+                                if currentID == gif.id {
+                                    dwellSession?.markFailedLoad()
+                                }
+                            },
+                            onScrubRewind: {
+                                store.recordScrubRewindSignal(for: gif)
+                            },
+                            onLongPressDescription: {
+                                store.recordLongPressDescriptionSignal(for: gif)
+                            },
+                            onCarouselCompleted: {
+                                store.recordCarouselCompletedSignal(for: gif)
+                            },
+                            onPinchZoom: {
+                                store.recordPinchZoomSignal(for: gif)
                             },
                             onDislike: {
                                 handleDislike(gif)
@@ -1407,7 +1481,23 @@ struct FeedView: View {
             if open { pauseDwellTimer() } else { resumeDwellTimer() }
         }
         .onChange(of: scenePhase) { _, p in
-            if p == .active { resumeDwellTimer() } else { pauseDwellTimer() }
+            if p == .active {
+                dwellSession?.setBackgrounded(false)
+                resumeDwellTimer()
+            } else {
+                // Phase 2: Save Instant-Start Snapshot (next 8 ranked ForYou posts) on background
+                model.saveInstantStartSnapshot(currentID: currentID)
+                // Phase 1: Left the app < 2s after first frame (-1 weak signal)
+                if var sess = dwellSession, sess.firstFrameAt != nil, !sess.failedLoad,
+                   let curID = currentID, let curPost = model.items.first(where: { $0.id == curID }) {
+                    let eff = sess.finalizeEffectiveWatch()
+                    if eff < 2.0 {
+                        store.recordLeftAppEarlySignal(for: curPost)
+                    }
+                }
+                dwellSession?.setBackgrounded(true)
+                pauseDwellTimer()
+            }
         }
         .onChange(of: isVisible) { _, vis in
             if vis { resumeDwellTimer() } else { pauseDwellTimer() }
@@ -1434,8 +1524,13 @@ struct FeedView: View {
         .onChange(of: store.data.settings.autoScrollDelay) { _, _ in scheduleAutoScrollTimer() }
         .onChange(of: store.data.settings.playVideosToEnd) { _, _ in scheduleAutoScrollTimer() }
         .onChange(of: currentID) { old, new in
-            let dwell = consumeAndResetDwell()
+            let newPost = new.flatMap { nid in model.items.first(where: { $0.id == nid }) }
+            let dwellInfo = consumeAndResetDwell(nextPost: newPost)
             let wasAutoScrolling = store.data.settings.autoScroll
+            let prevVisitedIdx = lastVisitedIndex
+            let newIdx = new.flatMap { nid in model.items.firstIndex(where: { $0.id == nid }) }
+            if let newIdx { lastVisitedIndex = newIdx }
+
             preloadUpcoming()
             scheduleAutoScrollTimer()
             model.prefetchIfNeeded(currentID: new)
@@ -1445,17 +1540,25 @@ struct FeedView: View {
                 if let old {
                     if let oldPost = model.items.first(where: { $0.id == old }) {
                         store.markSeen(oldPost)
-                        // A1: Suppress passive dwell during Auto-Scroll
-                        if !wasAutoScrolling {
-                            store.recordDwellSignal(for: oldPost, secondsWatched: dwell)
-                        }
+                        // Phase 1: Stall-corrected dwell (never penalizes failed loads or unrendered black frames)
+                        store.recordStallCorrectedDwell(
+                            for: oldPost,
+                            effectiveWatch: dwellInfo.effectiveWatch,
+                            firstFrameRendered: dwellInfo.firstFrameRendered,
+                            failedLoad: dwellInfo.failedLoad,
+                            isAutoScroll: wasAutoScrolling
+                        )
                     } else {
                         store.markSeen(old)
                     }
                 }
                 if let new {
-                    if let newPost = model.items.first(where: { $0.id == new }) {
+                    if let newPost {
                         store.markSeen(newPost)
+                        // Phase 1: Swipe-Back detection (+7 strongest scroll intent signal!)
+                        if let prevIdx = prevVisitedIdx, let curIdx = newIdx, curIdx < prevIdx {
+                            store.recordSwipeBackSignal(for: newPost)
+                        }
                     } else {
                         store.markSeen(new)
                     }
@@ -1482,7 +1585,11 @@ struct FeedView: View {
 
     private func handleMoreLikeThis(_ gif: Gif) {
         store.recordMoreLikeThisSignal(for: gif)
-        model.refreshTailForUpdatedTaste(currentID: currentID)
+        if LicenseManager.shared.algoConfig.enabled {
+            model.injectMoreLikeThis(anchor: gif, currentID: currentID)
+        } else {
+            model.refreshTailForUpdatedTaste(currentID: currentID)
+        }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
             moreLikeThisToast = true
         }
@@ -1811,6 +1918,14 @@ struct GoonedReelCell: View {
     var onSelectRule34VideoArtist: (String) -> Void = { _ in }
     var onSelectRule34VideoMember: (String, String) -> Void = { _, _ in }
     var onClipFinished: () -> Void
+    var onLoopCounted: (Int) -> Void = { _ in }
+    var onFirstFrameRendered: () -> Void = {}
+    var onBufferingChanged: (Bool) -> Void = { _ in }
+    var onPlaybackFailed: () -> Void = {}
+    var onScrubRewind: () -> Void = {}
+    var onLongPressDescription: () -> Void = {}
+    var onCarouselCompleted: () -> Void = {}
+    var onPinchZoom: () -> Void = {}
     var onDislike: () -> Void = {}
     var onTuneFeed: () -> Void = {}
     var onMoreLikeThis: () -> Void = {}
@@ -1838,6 +1953,11 @@ struct GoonedReelCell: View {
     @State private var albumIndex: Int = 0
     @State private var albumScrollIndex: Int? = 0
     @State private var activateTask: Task<Void, Never>? = nil
+    @State private var cellLoopCount: Int = 0
+    @State private var didEmitScrub: Bool = false
+    @State private var didEmitLongPress: Bool = false
+    @State private var didEmitCarouselDone: Bool = false
+    @State private var didEmitPinchZoom: Bool = false
 
     private var shouldPlay: Bool { isActive && !app.isLocked && !userPaused && !showMoreSheet }
     private var isShowingImage: Bool {
@@ -1963,6 +2083,14 @@ struct GoonedReelCell: View {
                     .simultaneousGesture(
                         TapGesture(count: 2).onEnded {
                             if isShowingImage { triggerDoubleTapLike() }
+                        }
+                    )
+                    .simultaneousGesture(
+                        MagnificationGesture().onEnded { scale in
+                            if isShowingImage && scale > 1.15 && !didEmitPinchZoom {
+                                didEmitPinchZoom = true
+                                onPinchZoom()
+                            }
                         }
                     )
                     .onLongPressGesture(minimumDuration: 0.25, maximumDistance: 24, pressing: { pressing in
@@ -2347,13 +2475,14 @@ struct GoonedReelCell: View {
             .presentationDragIndicator(.visible)
         }
         .onAppear {
-            player.onClipEnded = onClipFinished
+            attachPlayerCallbacks()
             let preloadedAlbum = MediaMetaRegistry.albumItems(for: gif.id)
             if !preloadedAlbum.isEmpty {
                 albumItems = preloadedAlbum
             }
             if isCurrentPage {
                 scheduleActivePrepare()
+                if isShowingImage { onFirstFrameRendered() }
             }
         }
         .onDisappear {
@@ -2367,10 +2496,21 @@ struct GoonedReelCell: View {
             albumItems = []
             albumIndex = 0
             albumScrollIndex = 0
+            cellLoopCount = 0
+            didEmitScrub = false
+            didEmitLongPress = false
+            didEmitCarouselDone = false
+            didEmitPinchZoom = false
         }
         .onChange(of: isCurrentPage) { _, nowCurrent in
             if nowCurrent {
+                cellLoopCount = 0
+                didEmitScrub = false
+                didEmitLongPress = false
+                didEmitCarouselDone = false
+                didEmitPinchZoom = false
                 scheduleActivePrepare()
+                if isShowingImage { onFirstFrameRendered() }
             } else {
                 activateTask?.cancel()
                 activateTask = nil
@@ -2398,7 +2538,22 @@ struct GoonedReelCell: View {
         }
         .onChange(of: showMoreSheet) { _, open in
             onPauseStateChanged(userPaused || open)
+            if open && !didEmitLongPress {
+                didEmitLongPress = true
+                onLongPressDescription()
+            }
         }
+    }
+
+    private func attachPlayerCallbacks() {
+        player.onClipEnded = { [onLoopCounted, onClipFinished] in
+            cellLoopCount += 1
+            onLoopCounted(cellLoopCount)
+            onClipFinished()
+        }
+        player.onFirstFrameRendered = onFirstFrameRendered
+        player.onBufferingChanged = onBufferingChanged
+        player.onPlaybackFailed = onPlaybackFailed
     }
 
     private func scheduleActivePrepare(forceRefresh: Bool = false) {
@@ -2411,7 +2566,7 @@ struct GoonedReelCell: View {
             if forceRefresh {
                 player.teardown()
             }
-            player.onClipEnded = onClipFinished
+            attachPlayerCallbacks()
             player.setMuted(store.data.settings.muted)
             if !gif.isImage {
                 let urls = forceRefresh && (gif.isLongVideoPost || gif.isRule34VideoPost)
@@ -2979,6 +3134,10 @@ struct GoonedReelCell: View {
                 player.seek(toProgress: ratio)
                 player.scrubPreviewImage = nil
                 withAnimation(.easeOut(duration: 0.15)) { isScrubbing = false }
+                if !didEmitScrub {
+                    didEmitScrub = true
+                    onScrubRewind()
+                }
             } : nil,
             onSwipeLeft: albumItems.count > 1 ? {
                 if albumIndex + 1 < albumItems.count {
@@ -3015,6 +3174,10 @@ struct GoonedReelCell: View {
             return
         }
         player.skip(by: Double(seconds))
+        if seconds < 0 && !didEmitScrub {
+            didEmitScrub = true
+            onScrubRewind()
+        }
         withAnimation(.spring(response: 0.22, dampingFraction: 0.7)) { skipIndicator = seconds }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
             withAnimation(.easeOut(duration: 0.18)) { skipIndicator = nil }
@@ -3135,6 +3298,10 @@ struct GoonedReelCell: View {
                         }
                     }
                     guard albumItems.indices.contains(newIdx) else { return }
+                    if albumItems.count > 1 && newIdx == albumItems.count - 1 && !didEmitCarouselDone {
+                        didEmitCarouselDone = true
+                        onCarouselCompleted()
+                    }
                     player.pause()
                     player.player.replaceCurrentItem(with: nil)
                     player.isReady = false
@@ -3198,7 +3365,8 @@ struct GoonedReelCell: View {
                 fill: fill,
                 showSpinnerOnLoad: true,
                 allowTallScroll: true,
-                maxPixelSize: 2048
+                maxPixelSize: 2048,
+                onFailed: { onPlaybackFailed() }
             )
             .frame(width: size.width, height: size.height)
             .clipped()
@@ -3269,7 +3437,13 @@ struct GoonedReelCell: View {
             progressState: player.progressState,
             isScrubbing: $isBarScrubbing,
             isImage: isShowingImage,
-            width: width
+            width: width,
+            onScrubCompleted: {
+                if !didEmitScrub {
+                    didEmitScrub = true
+                    onScrubRewind()
+                }
+            }
         )
     }
 
@@ -3286,6 +3460,7 @@ private struct PlayerScrubberBar: View {
     @Binding var isScrubbing: Bool
     let isImage: Bool
     let width: CGFloat
+    var onScrubCompleted: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 4) {
@@ -3316,6 +3491,7 @@ private struct PlayerScrubberBar: View {
                     }
                     .onEnded { _ in
                         isScrubbing = false
+                        onScrubCompleted()
                     }
             )
         }
@@ -3786,27 +3962,40 @@ struct PostMoreSheet: View {
                             .foregroundStyle(.white.opacity(0.92))
                     }
 
-                    // U1: Quick "More Like This" action
-                    Button {
-                        onMoreLikeThis()
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(Theme.accentBright)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("More Like This")
+                    // Algo v3: Two sleek, non-crowded action buttons (More like this & Not interested)
+                    HStack(spacing: 10) {
+                        Button {
+                            onMoreLikeThis()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
                                     .font(.system(size: 15, weight: .bold))
-                                Text("Boost this vibe & refresh upcoming clips")
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.68))
+                                    .foregroundStyle(Theme.accentBright)
+                                Text("More like this")
+                                    .font(.system(size: 14, weight: .bold))
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .liquidGlassCard(cornerRadius: 16)
                         }
-                        .padding(14)
-                        .liquidGlassCard(cornerRadius: 16)
+                        .buttonStyle(ScalePressButtonStyle())
+
+                        Button {
+                            onDislike()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "hand.thumbsdown.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.orange)
+                                Text("Not interested")
+                                    .font(.system(size: 14, weight: .bold))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .liquidGlassCard(cornerRadius: 16)
+                        }
+                        .buttonStyle(ScalePressButtonStyle())
                     }
-                    .buttonStyle(ScalePressButtonStyle())
 
                     // U2: "Why Am I Seeing This?" Taste Inspector
                     PostTasteInspectorCard(gif: gif)

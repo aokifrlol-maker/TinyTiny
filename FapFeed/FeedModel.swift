@@ -332,12 +332,17 @@ final class FeedModel: ObservableObject {
     private var seenSimKeys = Set<String>()
     private var activeLoadTask: Task<Void, Never>?
     private var rerankTask: Task<Void, Never>?
+    private var liveRerankTask: Task<Void, Never>?
+    private var moodTopUpTask: Task<Void, Never>?
     private var emptyPageStreak = 0
     private var lastAppearedIndex = 0
+    private var lastBatchAppendCount = 30
     private var followingRoundRobin = 0
     private var followingCursors: [String: String] = [:]
     private var tasteCursors: [String: String] = [:]
     private var visualObserver: NSObjectProtocol?
+    private var strongSignalObserver: NSObjectProtocol?
+    private var moodDriftObserver: NSObjectProtocol?
 
     init(source: FeedSource = .forYou, items: [Gif] = []) {
         self.source = source
@@ -358,8 +363,31 @@ final class FeedModel: ObservableObject {
             }
         }
 
+        // Algo v3: Live queue re-ranking (debounced 300ms, locked window current+2)
+        strongSignalObserver = NotificationCenter.default.addObserver(
+            forName: AlgoV3Engine.strongSignalNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.scheduleLiveQueueRerank()
+            }
+        }
+
+        // Algo v3: Mood drift top-up (15 fresh candidates when session vector shifts > 0.25 cosine)
+        moodDriftObserver = NotificationCenter.default.addObserver(
+            forName: AlgoV3Engine.moodDriftNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.triggerMoodDriftTopUp()
+            }
+        }
+
         if items.isEmpty && !source.isList {
             let key = "\(source.swipeKey.kind):\(source.swipeKey.name.lowercased()):\(FeedSort.hot.rawValue)"
+            let isForYou = (source == .forYou)
             let keepSeen: Bool = {
                 switch source {
                 case .xUser, .xBookmarks, .xLikes, .redditSaved, .redditUpvoted, .ofCreator, .user, .pixivUser, .fanboxCreator, .pixivSub(.bookmarks, _), .eromeUser, .rule34VideoMember:
@@ -369,7 +397,14 @@ final class FeedModel: ObservableObject {
                 }
             }()
             Task { @MainActor [weak self] in
-                let rawCached = await Self.loadDiskCacheAsync(for: key)
+                // Phase 2 Instant-Start Snapshot: restore next 8 ranked ForYou posts immediately on cold launch
+                var rawCached: [Gif] = []
+                if isForYou && LicenseManager.shared.algoConfig.enabled {
+                    rawCached = await AlgoV3Engine.shared.loadInstantSnapshot()
+                }
+                if rawCached.isEmpty {
+                    rawCached = await Self.loadDiskCacheAsync(for: key)
+                }
                 guard let self, self.loadGeneration == 0, self.items.isEmpty, !self.isLoading else { return }
                 let cached = rawCached.filter { keepSeen || !UserStore.shared.isSeen($0) }
                 guard !cached.isEmpty else { return }
@@ -384,6 +419,190 @@ final class FeedModel: ObservableObject {
     deinit {
         if let obs = visualObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = strongSignalObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = moodDriftObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private var isAlgoV3EligibleSource: Bool {
+        guard !source.isList, !isProfileOrSavedSource, !source.isPixivFeed else { return false }
+        switch source {
+        case .forYou, .xForYou, .redditHome, .category, .rule34, .rule34Sub, .ofForYou, .ofTrending, .ofLatest, .longVideos:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Phase 1: Live Queue Re-Ranking with Locked Window (`0...(current+2)` untouched), debounced 300ms.
+    func scheduleLiveQueueRerank() {
+        guard isAlgoV3EligibleSource,
+              LicenseManager.shared.algoConfig.enabled,
+              UserStore.shared.data.settings.algorithmEnabled else { return }
+        liveRerankTask?.cancel()
+        let generation = loadGeneration
+        liveRerankTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, self.loadGeneration == generation else { return }
+            let lockedEnd = min(self.items.count, self.lastAppearedIndex + 3)
+            guard self.items.count - lockedEnd >= 4 else { return }
+            let head = Array(self.items.prefix(lockedEnd))
+            let tail = Array(self.items.suffix(from: lockedEnd))
+            let store = UserStore.shared
+            let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) }
+            let built = store.buildAlgoV3Context(
+                for: filteredTail,
+                isSessionStart: false,
+                sessionPositionOffset: lockedEnd
+            )
+            let capturedIdx = self.lastAppearedIndex
+            let recomposed = await AlgoV3Engine.shared.rankAndCompose(
+                candidates: built.candidates,
+                context: built.context
+            )
+            guard !Task.isCancelled,
+                  self.loadGeneration == generation,
+                  self.lastAppearedIndex == capturedIdx,
+                  self.items.count == head.count + tail.count,
+                  self.items.suffix(from: lockedEnd).elementsEqual(tail) else { return }
+            self.items = head + recomposed
+            if self.source == .forYou {
+                self.saveInstantStartSnapshot(currentID: self.items.indices.contains(capturedIdx) ? self.items[capturedIdx].id : nil)
+            }
+        }
+    }
+
+    /// Phase 1/2: Mood Drift Top-Up (fetch 15 fresh candidates tuned to new mood and merge after `current + 2`).
+    func triggerMoodDriftTopUp() {
+        guard source == .forYou,
+              LicenseManager.shared.algoConfig.enabled,
+              UserStore.shared.data.settings.algorithmEnabled else { return }
+        moodTopUpTask?.cancel()
+        let generation = loadGeneration
+        moodTopUpTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let store = UserStore.shared
+            let taste = SmartTasteEngine.shared.state
+            let ss = taste.sourceSettings
+            let enabledMap: [String: Bool] = [
+                "x": ss.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
+                "reddit": ss.includeReddit,
+                "r34": ss.includeRule34,
+                "r34video": ss.includeRule34,
+                "erome": ss.includeLongVideos
+            ]
+            guard let fresh = await AlgoV3Engine.shared.fetchForYouV2(
+                seenKeys: store.allSeenKeysForBloom,
+                pinnedTags: store.data.algorithm.boostedTags,
+                blockedTags: store.data.algorithm.blockedTags + taste.suppressedTags,
+                enabledSources: enabledMap,
+                limit: 15
+            ), !fresh.isEmpty else { return }
+            guard !Task.isCancelled, self.loadGeneration == generation else { return }
+            var added: [Gif] = []
+            for p in fresh where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) {
+                if self.ids.insert(p.id).inserted && self.mediaKeys.insert(p.canonicalDedupeKey).inserted {
+                    added.append(p)
+                }
+            }
+            guard !added.isEmpty else { return }
+            let lockedEnd = min(self.items.count, self.lastAppearedIndex + 3)
+            let head = Array(self.items.prefix(lockedEnd))
+            let tail = Array(self.items.suffix(from: lockedEnd))
+            let mergedPool = added + tail
+            let built = store.buildAlgoV3Context(
+                for: mergedPool,
+                isSessionStart: false,
+                sessionPositionOffset: lockedEnd
+            )
+            let recomposed = await AlgoV3Engine.shared.rankAndCompose(
+                candidates: built.candidates,
+                context: built.context
+            )
+            guard !Task.isCancelled, self.loadGeneration == generation else { return }
+            let currentLocked = min(self.items.count, self.lastAppearedIndex + 3)
+            let currentHead = Array(self.items.prefix(currentLocked))
+            let headIDs = Set(currentHead.map(\.id))
+            let cleanTail = recomposed.filter { !headIDs.contains($0.id) }
+            self.items = currentHead + cleanTail
+        }
+    }
+
+    /// Phase 2: Persist next 8 ranked ForYou posts for instant cold launch (< 300ms).
+    func saveInstantStartSnapshot(currentID: String?) {
+        guard source == .forYou, LicenseManager.shared.algoConfig.enabled, !items.isEmpty else { return }
+        let startIdx: Int
+        if let currentID, let idx = items.firstIndex(where: { $0.id == currentID }) {
+            startIdx = min(items.count, idx + 1)
+        } else {
+            startIdx = 0
+        }
+        let next8 = Array(items.suffix(from: startIdx).prefix(8))
+        guard !next8.isEmpty else { return }
+        Task {
+            await AlgoV3Engine.shared.saveInstantSnapshot(next8)
+        }
+    }
+
+    /// Phase 1: "More like this" — boosts session mood and injects 5 closest tag+visual matches at `current + 3...`.
+    func injectMoreLikeThis(anchor: Gif, currentID: String?) {
+        guard !source.isList, !items.isEmpty else { return }
+        let generation = loadGeneration
+        let store = UserStore.shared
+        let curIdx = currentID.flatMap { id in items.firstIndex(where: { $0.id == id }) } ?? lastAppearedIndex
+        let lockedEnd = min(items.count, curIdx + 3)
+        let anchorTags = SmartTasteEngine.extractExtendedTags(from: anchor, categories: store.categories)
+
+        Task { @MainActor [weak self] in
+            guard let self, self.loadGeneration == generation else { return }
+            let tail = Array(self.items.suffix(from: min(self.items.count, lockedEnd)))
+            var pool = tail
+            // If tail is short, try fetching 15 fresh candidates from /v1/foryou/v2
+            if pool.count < 10 && LicenseManager.shared.algoConfig.enabled {
+                let taste = SmartTasteEngine.shared.state
+                let ss = taste.sourceSettings
+                let enabledMap: [String: Bool] = [
+                    "x": ss.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
+                    "reddit": ss.includeReddit,
+                    "r34": ss.includeRule34,
+                    "r34video": ss.includeRule34,
+                    "erome": ss.includeLongVideos
+                ]
+                if let fetched = await AlgoV3Engine.shared.fetchForYouV2(
+                    seenKeys: store.allSeenKeysForBloom,
+                    pinnedTags: Array(Set(anchorTags.prefix(4) + store.data.algorithm.boostedTags)),
+                    blockedTags: store.data.algorithm.blockedTags + taste.suppressedTags,
+                    enabledSources: enabledMap,
+                    limit: 15
+                ) {
+                    for p in fetched where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) {
+                        if self.ids.insert(p.id).inserted && self.mediaKeys.insert(p.canonicalDedupeKey).inserted {
+                            pool.append(p)
+                        }
+                    }
+                }
+            }
+            guard self.loadGeneration == generation else { return }
+            let built = store.buildAlgoV3Context(for: pool, isSessionStart: false, sessionPositionOffset: lockedEnd)
+            let matches = await AlgoV3Engine.shared.findMoreLikeThisMatches(
+                anchor: anchor,
+                anchorTags: anchorTags,
+                pool: built.candidates,
+                limit: 5
+            )
+            guard self.loadGeneration == generation, !matches.isEmpty else { return }
+            let freshCurIdx = currentID.flatMap { id in self.items.firstIndex(where: { $0.id == id }) } ?? self.lastAppearedIndex
+            let safeLocked = min(self.items.count, freshCurIdx + 3)
+            let head = Array(self.items.prefix(safeLocked))
+            let headIDs = Set(head.map(\.id))
+            let cleanMatches = matches.filter { !headIDs.contains($0.id) }
+            let matchIDs = Set(cleanMatches.map(\.id))
+            let remainder = self.items.suffix(from: safeLocked).filter { !matchIDs.contains($0.id) }
+            self.items = head + cleanMatches + remainder
         }
     }
 
@@ -607,7 +826,10 @@ final class FeedModel: ObservableObject {
             }
             lastAppearedIndex = max(lastAppearedIndex, idx)
             guard !isLoading, canLoadMore else { return }
-            if items.count < 24 || idx >= max(0, items.count - 18) {
+            // Phase 2: Prefetch trigger at 60% buffer consumed (<= 40% remaining or < 18 items)
+            let remainingBuffer = max(0, items.count - 1 - idx)
+            let prefetchThreshold = max(18, Int(Double(lastBatchAppendCount) * 0.40))
+            if items.count < 24 || remainingBuffer <= prefetchThreshold {
                 Task { await loadMore() }
             }
             return
@@ -851,10 +1073,28 @@ final class FeedModel: ObservableObject {
 
                 switch source {
                 case .forYou:
-                    // fetchBalancedForYou already ranks per-bucket + diversity re-ranks; preserve balance!
+                    // fetchBalancedForYou already ranks/composes via Algo v3 or balanced fallback; preserve order!
                     SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(batchUnseen, categories: store.categories)
                     SmartTasteEngine.shared.precomputeVisualSimilarity(for: batchUnseen)
-                case .redditHome, .xForYou, .category, .rule34, .rule34Sub, .pixivSub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                case .redditHome, .xForYou, .category, .rule34, .rule34Sub, .ofForYou, .ofTrending, .ofLatest, .ofDMs, .longVideos:
+                    if LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled {
+                        SmartTasteEngine.shared.ingestPostsIntoCreatorGraph(batchUnseen, categories: store.categories)
+                        SmartTasteEngine.shared.precomputeVisualSimilarity(for: batchUnseen)
+                        let built = store.buildAlgoV3Context(
+                            for: batchUnseen,
+                            isSessionStart: items.isEmpty,
+                            sessionPositionOffset: items.count
+                        )
+                        batchUnseen = await AlgoV3Engine.shared.rankAndCompose(
+                            candidates: built.candidates,
+                            context: built.context
+                        )
+                    } else {
+                        batchUnseen = await store.rankForFeed(batchUnseen)
+                    }
+                    guard generation == loadGeneration, !Task.isCancelled else { return }
+                case .pixivSub:
+                    // Leave FANBOX / Pixiv untouched by Algo v3 (existing behavior preserved)
                     batchUnseen = await store.rankForFeed(batchUnseen)
                     guard generation == loadGeneration, !Task.isCancelled else { return }
                 default:
@@ -864,10 +1104,14 @@ final class FeedModel: ObservableObject {
                 // Stream unseen items into the feed immediately (non-blocking visual AI runs in background)
                 if !batchUnseen.isEmpty {
                     emptyPageStreak = 0
+                    lastBatchAppendCount = max(lastBatchAppendCount, batchUnseen.count)
                     items.append(contentsOf: batchUnseen)
                     totalAddedThisCall += batchUnseen.count
                     isSwitching = false
                     Self.saveDiskCache(isProfileOrSaved ? Array(items.prefix(30)) : Array(items.suffix(18)), for: cursorKey)
+                    if source == .forYou {
+                        saveInstantStartSnapshot(currentID: items.indices.contains(lastAppearedIndex) ? items[lastAppearedIndex].id : nil)
+                    }
 
                     if shouldRunVisualAI {
                         let batchSnapshot = batchUnseen
@@ -1378,6 +1622,44 @@ final class FeedModel: ObservableObject {
         let settings = taste.sourceSettings
         let rawWeights = taste.sourceWeights
 
+        // Phase 2: Try VPS personal retrieval (`POST /v1/foryou/v2`, 2.2s timeout) when Algo v3 is enabled.
+        // On any error / empty response / kill-switch off, silently fall back to the existing pipeline below.
+        if LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled {
+            let enabledMap: [String: Bool] = [
+                "x": settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
+                "reddit": settings.includeReddit,
+                "r34": settings.includeRule34,
+                "r34video": settings.includeRule34,
+                "erome": settings.includeLongVideos
+            ]
+            if let v2Posts = await AlgoV3Engine.shared.fetchForYouV2(
+                seenKeys: store.allSeenKeysForBloom,
+                pinnedTags: store.data.algorithm.boostedTags,
+                blockedTags: store.data.algorithm.blockedTags + taste.suppressedTags,
+                enabledSources: enabledMap,
+                limit: 70
+            ), !v2Posts.isEmpty {
+                guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
+                let filtered = v2Posts.filter { $0.hasPlayableMedia && !store.isBlockedByAlgorithm($0) }
+                if !filtered.isEmpty {
+                    let built = store.buildAlgoV3Context(
+                        for: filtered,
+                        isSessionStart: items.isEmpty,
+                        sessionPositionOffset: items.count
+                    )
+                    let composed = await AlgoV3Engine.shared.rankAndCompose(
+                        candidates: built.candidates,
+                        context: built.context
+                    )
+                    guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
+                    if !composed.isEmpty {
+                        let nextCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
+                        return GoonedFeedResponse(posts: composed, after: nextCursor)
+                    }
+                }
+            }
+        }
+
         let health = SourceHealthRouter.shared
         let wantReddit = settings.includeReddit && health.isHealthy("reddit")
         let wantOF = settings.includeOnlyFans
@@ -1573,8 +1855,21 @@ final class FeedModel: ObservableObject {
             }
         }
 
-        // A2: Enforce sliding-window diversity across the final blended batch
-        let diversified = store.applyDiversityReranker(mixed)
+        // Phase 1/3: Compose fallback batch via Algo v3 Slate Composer when enabled, else legacy diversity reranker
+        let diversified: [Gif]
+        if LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled {
+            let built = store.buildAlgoV3Context(
+                for: mixed,
+                isSessionStart: items.isEmpty,
+                sessionPositionOffset: items.count
+            )
+            diversified = await AlgoV3Engine.shared.rankAndCompose(
+                candidates: built.candidates,
+                context: built.context
+            )
+        } else {
+            diversified = store.applyDiversityReranker(mixed)
+        }
         let nextCursor = rResp?.after ?? GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
         return GoonedFeedResponse(posts: diversified, after: nextCursor)
     }
