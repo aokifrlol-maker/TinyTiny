@@ -161,41 +161,53 @@ async function detailNhentai(id, warpFetch = null) {
   if (!html) return null;
   const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `nhentai #${cleanId}`;
-  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="(https?:\/\/[^"]+)"/i);
-  const rawCover = coverM ? coverM[1] : "";
-  const tags = [...html.matchAll(/href="\/tag\/[^"]+"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/gi)]
-    .map((m) => decodeHtml(m[1]).toLowerCase())
-    .filter(Boolean);
-  const artistM = html.match(/href="\/artist\/[^"]+"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i);
+  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="((?:https?:)?\/\/[^"]+)"/i);
+  const rawCover = coverM ? coverM[1].replace(/^\/\//, "https://") : "";
+
+  // Extract real tag names from nhentai.xxx (<a class="tag_btn" href="/tag/..."><span class="tag_name">...</span>)
+  const tags = [];
+  for (const m of html.matchAll(/href="\/tag\/[^"]+"[^>]*>[\s\S]{0,180}?class="tag_name"[^>]*>([^<]+)</gi)) {
+    const t = decodeHtml(m[1]).toLowerCase();
+    if (t && !/^\d+$/.test(t)) tags.push(t);
+  }
+  const artistM = html.match(/href="\/artist\/[^"]+"[^>]*>[\s\S]{0,180}?class="tag_name"[^>]*>([^<]+)</i);
   const artist = artistM ? decodeHtml(artistM[1]) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
 
-  // Extract gallery pages from thumbnails (convert t.jpg -> .jpg on CDN) or g_th JS object
+  // Extract gallery pages from g_th (note: nhentai.xxx wraps it inside {"fl": {"1": "w,1280,1807", ...}}!)
   const pages = [];
   const gthM = html.match(/g_th\s*=\s*\$\.parseJSON\('([^']+)'\)/i) || html.match(/var\s+g_th\s*=\s*(\{[^;]+\})/i);
   const loadServerM = html.match(/id="load_server"[^>]*value="([^"]+)"/i);
   const loadDirM = html.match(/id="load_dir"[^>]*value="([^"]+)"/i);
   const loadIdM = html.match(/id="load_id"[^>]*value="([^"]+)"/i);
+  const loadPagesM = html.match(/id="load_pages"[^>]*value="(\d+)"/i);
+  const srv = loadServerM ? loadServerM[1] : "5";
+  const host = srv.includes(".") ? srv : `i${srv.replace(/^i/, "")}.nhentaimg.com`;
   if (gthM && loadDirM && loadIdM) {
     try {
-      const thObj = JSON.parse(gthM[1]);
-      const srv = loadServerM ? loadServerM[1] : "i1";
-      const host = srv.includes(".") ? srv : `i${srv.replace(/^i/, "")}.nhentaimg.com`;
+      const parsed = JSON.parse(gthM[1]);
+      const pagesMap = (parsed && typeof parsed.fl === "object" && parsed.fl) ? parsed.fl : parsed;
       const dir = loadDirM[1];
       const lid = loadIdM[1];
       const extMap = { j: "jpg", p: "png", g: "gif", w: "webp" };
-      const nums = Object.keys(thObj).map(Number).filter((n) => !Number.isNaN(n)).sort((a, b) => a - b);
-      for (const n of nums) {
-        const meta = String(thObj[String(n)] || "j");
+      const nums = Object.keys(pagesMap).map(Number).filter((n) => !Number.isNaN(n) && n > 0).sort((a, b) => a - b);
+      for (const n of nums.slice(0, 120)) {
+        const meta = String(pagesMap[String(n)] || "j");
         const ext = extMap[meta[0]] || "jpg";
         pages.push(proxyImg(`https://${host}/${dir}/${lid}/${n}.${ext}`, "https://nhentai.xxx/"));
       }
     } catch {}
   }
+  if (pages.length === 0 && loadDirM && loadIdM && loadPagesM) {
+    const total = Math.min(120, parseInt(loadPagesM[1], 10) || 0);
+    for (let n = 1; n <= total; n++) {
+      pages.push(proxyImg(`https://${host}/${loadDirM[1]}/${loadIdM[1]}/${n}.jpg`, "https://nhentai.xxx/"));
+    }
+  }
   if (pages.length === 0) {
-    const thumbMatches = [...html.matchAll(/data-src="(https?:\/\/[^"]+\/(\d+)t\.(jpg|jpeg|png|webp))"/gi)];
+    const thumbMatches = [...html.matchAll(/data-src="((?:https?:)?\/\/[^"]+\/(\d+)t\.(jpg|jpeg|png|webp))"/gi)];
     const seenP = new Set();
     for (const m of thumbMatches) {
-      const full = m[1].replace(/(\d+)t\.(jpg|jpeg|png|webp)$/i, "$1.$2");
+      const full = m[1].replace(/^\/\//, "https://").replace(/(\d+)t\.(jpg|jpeg|png|webp)$/i, "$1.$2");
       if (!seenP.has(full)) {
         seenP.add(full);
         pages.push(proxyImg(full, "https://nhentai.xxx/"));
@@ -209,8 +221,8 @@ async function detailNhentai(id, warpFetch = null) {
     artist,
     coverUrl: proxyImg(rawCover, "https://nhentai.xxx/"),
     pagesCount: pages.length,
-    language: tags.includes("english") ? "en" : tags.includes("chinese") ? "zh" : "ja",
-    tags: [...new Set(tags)].slice(0, 30),
+    language: tags.includes("english") || /english/i.test(title) ? "en" : tags.includes("chinese") || /chinese/i.test(title) ? "zh" : "ja",
+    tags: [...new Set(tags)].slice(0, 40),
     pageUrls: pages,
   };
 }
@@ -369,8 +381,10 @@ async function browseHitomi(page = 1, sort = "latest", lang = "all", query = "",
     const title = String(g.title || `Hitomi #${g.id}`).trim();
     const artists = Array.isArray(g.artists) ? g.artists.map((a) => a.artist).filter(Boolean) : [];
     const tags = Array.isArray(g.tags) ? g.tags.map((t) => String(t.tag || "").toLowerCase()).filter(Boolean) : [];
-    if (qLower && !title.toLowerCase().includes(qLower) && !artists.some((a) => a.toLowerCase().includes(qLower)) && !tags.some((t) => t.includes(qLower))) {
-      continue;
+    if (qLower) {
+      const tokens = qLower.split(/\s+/).filter(Boolean);
+      const hay = `${title.toLowerCase()} ${artists.join(" ").toLowerCase()} ${tags.join(" ")}`;
+      if (!tokens.every((tok) => hay.includes(tok))) continue;
     }
     const firstFile = Array.isArray(g.files) ? g.files[0] : null;
     const coverRaw = firstFile ? hitomiImageUrl(firstFile.hash, Boolean(firstFile.haswebp), gg) : "";
@@ -507,7 +521,9 @@ function parseAsmHentaiCards(html) {
     const id = idM[1];
     if (seen.has(id)) continue;
     seen.add(id);
-    const imgM = blk.match(/data-src="(https?:\/\/[^"]+)"/i) || blk.match(/src="(https?:\/\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
+    // ASMHentai uses protocol-relative URLs (//images.asmhentai.com/...)!
+    const imgM = blk.match(/data-src="((?:https?:)?\/\/[^"]+)"/i) || blk.match(/src="((?:https?:)?\/\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
+    const rawCover = imgM ? imgM[1].replace(/^\/\//, "https://") : "";
     const titleM = blk.match(/class="caption"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/alt="([^"]+)"/i);
     const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `ASMHentai #${id}`;
     const artistM = title.match(/^\[([^\]]+)\]/);
@@ -516,7 +532,7 @@ function parseAsmHentaiCards(html) {
       source: "asmhentai",
       title,
       artist: artistM ? artistM[1].trim() : "",
-      coverUrl: proxyImg(imgM ? imgM[1] : "", "https://asmhentai.com/"),
+      coverUrl: proxyImg(rawCover, "https://asmhentai.com/"),
       pages: 0,
       language: /english/i.test(title) ? "en" : "ja",
       tags: [],
@@ -542,14 +558,25 @@ async function detailAsmHentai(id, warpFetch = null) {
   if (!html) return null;
   const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `ASMHentai #${cleanId}`;
-  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="(https?:\/\/[^"]+)"/i);
-  const tags = [...html.matchAll(/href="\/tag\/[^"]+"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/gi)].map((m) => decodeHtml(m[1]).toLowerCase()).filter(Boolean);
-  const artistM = html.match(/href="\/artist\/[^"]+"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i);
-  const artist = artistM ? decodeHtml(artistM[1]) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
+  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="((?:https?:)?\/\/[^"]+)"/i);
+  const rawCover = coverM ? coverM[1].replace(/^\/\//, "https://") : "";
+
+  // Strip <span class="gallery_count">(240,801)</span> BEFORE extracting real tag & artist names!
+  const tags = [];
+  for (const m of html.matchAll(/href="\/tag\/[^"]+"[^>]*>([\s\S]{0,200}?)<\/a>/gi)) {
+    const cleanTag = decodeHtml(m[1].replace(/<span[^>]*class="gallery_count"[^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, "")).toLowerCase();
+    if (cleanTag && !/^\(?[\d,]+\)?$/.test(cleanTag)) tags.push(cleanTag);
+  }
+  const artistBlock = html.match(/href="\/artist\/[^"]+"[^>]*>([\s\S]{0,200}?)<\/a>/i);
+  const parsedArtist = artistBlock
+    ? decodeHtml(artistBlock[1].replace(/<span[^>]*class="gallery_count"[^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, ""))
+    : "";
+  const artist = (parsedArtist && !/^\(?[\d,]+\)?$/.test(parsedArtist)) ? parsedArtist : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
+
   const dirM = html.match(/id="load_dir"[^>]*value="([^"]+)"/i);
   const lidM = html.match(/id="load_id"[^>]*value="([^"]+)"/i);
   const pagesM = html.match(/id="t_pages"[^>]*value="(\d+)"/i);
-  const total = pagesM ? Math.min(80, parseInt(pagesM[1], 10)) : 0;
+  const total = pagesM ? Math.min(100, parseInt(pagesM[1], 10)) : 0;
   const pages = [];
   if (dirM && lidM && total > 0) {
     for (let n = 1; n <= total; n++) {
@@ -561,10 +588,10 @@ async function detailAsmHentai(id, warpFetch = null) {
     source: "asmhentai",
     title,
     artist,
-    coverUrl: proxyImg(coverM ? coverM[1] : "", "https://asmhentai.com/"),
+    coverUrl: proxyImg(rawCover, "https://asmhentai.com/"),
     pagesCount: pages.length,
     language: tags.includes("english") ? "en" : "ja",
-    tags: [...new Set(tags)].slice(0, 30),
+    tags: [...new Set(tags)].slice(0, 40),
     pageUrls: pages,
   };
 }
@@ -579,7 +606,7 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
   const lang = String(queryObj?.lang || "all").toLowerCase().trim();
   const q = String(queryObj?.q || "").trim();
 
-  const cacheKey = `art:b:v1:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
+  const cacheKey = `art:b:v2:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 
@@ -626,7 +653,7 @@ export async function handleArtDetail(queryObj, redis, warpFetch) {
   const source = String(queryObj?.source || "nhentai").toLowerCase().trim();
   const id = String(queryObj?.id || "").trim();
   if (!id) return { ok: false, error: "missing_id" };
-  const cacheKey = `art:d:v1:${source}:${id}`;
+  const cacheKey = `art:d:v2:${source}:${id}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 

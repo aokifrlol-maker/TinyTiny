@@ -629,7 +629,7 @@ fun GoonedMainShell() {
             scope = scope
         )
 
-        if (shell.activeTab == GoonedDockTab.HOME && !shell.zenMode && !userData.settings.controlsCollapsed && !isLandscape && !shell.showR34GridMode && shell.creatorGridSource == null) {
+        if (shell.activeTab == GoonedDockTab.HOME && !shell.showArtReader && !shell.zenMode && !userData.settings.controlsCollapsed && !isLandscape && !shell.showR34GridMode && shell.creatorGridSource == null) {
             TopFeedHeader(
                 activeChannel = shell.activeChannel,
                 customTitle = shell.feeds.custom.source.value.displayTitle,
@@ -646,7 +646,7 @@ fun GoonedMainShell() {
             )
         }
 
-        if (shell.showSourceSheet) {
+        if (shell.showSourceSheet && !shell.showArtReader) {
             SourceFilterBottomSheet(
                 activeChannel = shell.activeChannel,
                 isXGroup = shell.isXGroup,
@@ -685,7 +685,7 @@ fun GoonedMainShell() {
             scope = scope
         )
 
-        if (shell.activeTab != GoonedDockTab.BROWSE && !shell.zenMode && !(shell.activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
+        if (shell.activeTab != GoonedDockTab.BROWSE && !shell.showArtReader && !shell.zenMode && !(shell.activeTab == GoonedDockTab.HOME && (userData.settings.controlsCollapsed || isLandscape))) {
             FloatingBottomDock(
                 activeTab = shell.activeTab,
                 tinted = tinted,
@@ -1550,7 +1550,7 @@ private fun SourceFilterBottomSheet(
                 }
             }
 
-            // Full-width Art / Doujinshi Reader Entry Pill stretching across all 3 columns
+            // Full-width Art / Doujinshi Reader Entry Pill matching channel buttons
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,
@@ -1558,8 +1558,8 @@ private fun SourceFilterBottomSheet(
                     .fillMaxWidth()
                     .height(44.dp)
                     .clip(RoundedCornerShape(AppRadii.control))
-                    .background(Theme.interactiveAccent.copy(alpha = 0.14f))
-                    .border(0.75.dp, Theme.interactiveAccent.copy(alpha = 0.42f), RoundedCornerShape(AppRadii.control))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(0.5.dp, Theme.borderSubtle, RoundedCornerShape(AppRadii.control))
                     .clickable {
                         onDismiss()
                         onOpenArtReader()
@@ -1568,15 +1568,15 @@ private fun SourceFilterBottomSheet(
                 Icon(
                     imageVector = Icons.Default.MenuBook,
                     contentDescription = null,
-                    tint = Theme.accentBright,
+                    tint = Theme.textPrimary,
                     modifier = Modifier.size(18.dp)
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = "Art / Doujinshi",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
+                    color = Theme.textPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium
                 )
             }
 
@@ -1606,7 +1606,8 @@ private fun SourceFilterBottomSheet(
                 }
             }
 
-            if (activeChannel == HomeChannel.FOR_YOU) {
+            val remoteFlags by LicenseManager.remoteSettingFlags.collectAsState()
+            if (activeChannel == HomeChannel.FOR_YOU && remoteFlags["feed_vibe"] == true) {
                 HorizontalDivider(color = Theme.separator, thickness = 0.5.dp)
                 Text("Feed Vibe", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 Row(

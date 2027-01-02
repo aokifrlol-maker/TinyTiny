@@ -483,7 +483,7 @@ private enum ArtTab: String, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .library: return "Library"
-        case .browse: return "Browse"
+        case .browse: return "Home"
         case .history: return "History"
         case .settings: return "Settings"
         }
@@ -492,7 +492,7 @@ private enum ArtTab: String, CaseIterable, Identifiable, Sendable {
     var icon: String {
         switch self {
         case .library: return "books.vertical"
-        case .browse: return "globe"
+        case .browse: return "house"
         case .history: return "clock"
         case .settings: return "gearshape"
         }
@@ -501,7 +501,7 @@ private enum ArtTab: String, CaseIterable, Identifiable, Sendable {
     var activeIcon: String {
         switch self {
         case .library: return "books.vertical.fill"
-        case .browse: return "globe"
+        case .browse: return "house.fill"
         case .history: return "clock.fill"
         case .settings: return "gearshape.fill"
         }
@@ -525,55 +525,24 @@ private struct ArtCoverImage: View {
     var aspectRatio: CGFloat = 0.70
     var cornerRadius: CGFloat = 10
 
-    @State private var image: UIImage?
-    @State private var failed = false
-
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color.white.opacity(0.06))
-
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-            } else if failed {
-                Image(systemName: "book.closed")
-                    .font(.system(size: 20, weight: .light))
-                    .foregroundStyle(.white.opacity(0.28))
-            } else {
-                ProgressView()
-                    .tint(.white.opacity(0.35))
-                    .controlSize(.small)
-            }
-        }
-        .aspectRatio(aspectRatio, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
-        )
-        .task(id: urlString) {
-            failed = false
-            guard let url = URL(string: urlString), !urlString.isEmpty else {
-                failed = true
-                return
-            }
-            if let cached = MediaImageLoader.shared.cached(url, maxPixelSize: 640, staticOnly: true) {
-                image = cached
-                return
-            }
-            let loaded = await MediaImageLoader.shared.load(url, maxPixelSize: 640, staticOnly: true)
-            if !Task.isCancelled {
-                if let loaded {
-                    image = loaded
-                } else {
-                    failed = true
-                }
-            }
-        }
+        Color.white.opacity(0.05)
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .overlay(
+                RemoteImageView(
+                    url: URL(string: urlString),
+                    fill: true,
+                    showSpinnerOnLoad: false,
+                    maxPixelSize: 640,
+                    staticOnly: true
+                )
+            )
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+            )
     }
 }
 
@@ -582,76 +551,82 @@ private struct ArtSourceBadgeIcon: View {
     var size: CGFloat = 44
 
     var body: some View {
-        let base = Theme.color(forHex: source.accentHex)
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .fill(
+        let assetName = "art_\(source.id.lowercased())"
+        Group {
+            if UIImage(named: assetName) != nil {
+                Image(assetName)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                let base = Theme.color(forHex: source.accentHex)
+                ZStack {
                     LinearGradient(
                         colors: [base.opacity(0.95), base.opacity(0.65)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
-                )
-            Text(source.badge)
-                .font(.system(size: size * 0.34, weight: .black, design: .rounded))
-                .foregroundStyle(.white)
-                .minimumScaleFactor(0.6)
-                .lineLimit(1)
-                .padding(.horizontal, 4)
+                    Text(source.badge)
+                        .font(.system(size: size * 0.34, weight: .black, design: .rounded))
+                        .foregroundStyle(.white)
+                        .minimumScaleFactor(0.6)
+                        .lineLimit(1)
+                        .padding(.horizontal, 4)
+                }
+            }
         }
         .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.7)
         )
     }
 }
 
 private struct ArtGalleryCoverCard: View {
     let item: ArtGalleryItem
-    var showSourceBadge: Bool = false
 
     @ObservedObject private var artStore = ArtStore.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ZStack(alignment: .topLeading) {
-                ArtCoverImage(urlString: item.coverUrl, aspectRatio: 0.70, cornerRadius: 11)
-
-                if showSourceBadge {
-                    let meta = artStore.sourceMeta(for: item.source)
-                    Text(meta.badge)
-                        .font(.system(size: 9.5, weight: .black, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Theme.color(forHex: meta.accentHex).opacity(0.92), in: Capsule())
-                        .padding(6)
-                }
-
-                if artStore.isBookmarked(item) {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Image(systemName: "bookmark.fill")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(5)
-                                .background(Theme.accent.opacity(0.92), in: Circle())
-                                .padding(6)
-                        }
-                        Spacer()
+            Color.white.opacity(0.05)
+                .aspectRatio(0.70, contentMode: .fit)
+                .overlay(
+                    RemoteImageView(
+                        url: URL(string: item.coverUrl),
+                        fill: true,
+                        showSpinnerOnLoad: false,
+                        maxPixelSize: 640,
+                        staticOnly: true
+                    )
+                )
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+                )
+                .overlay(alignment: .topTrailing) {
+                    if artStore.isBookmarked(item) {
+                        Image(systemName: "bookmark.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(Theme.accent.opacity(0.92), in: Circle())
+                            .padding(6)
                     }
                 }
-            }
 
             Text(item.title)
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(.white.opacity(0.94))
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
-                .frame(height: 32, alignment: .topLeading)
+                .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .topLeading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .clipped()
     }
 }
 
@@ -755,8 +730,8 @@ struct ArtReaderRootView: View {
     }
 
     private var artFloatingDock: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 4) {
+        HStack(spacing: 10) {
+            HStack(spacing: 2) {
                 ForEach(ArtTab.allCases) { tab in
                     let active = selectedTab == tab
                     Button {
@@ -764,15 +739,17 @@ struct ArtReaderRootView: View {
                             selectedTab = tab
                         }
                     } label: {
-                        VStack(spacing: 3) {
+                        VStack(spacing: 2.5) {
                             Image(systemName: active ? tab.activeIcon : tab.icon)
                                 .font(.system(size: 16, weight: active ? .semibold : .regular))
                             Text(tab.title)
-                                .font(.system(size: 10, weight: active ? .semibold : .medium))
+                                .font(.system(size: 9.5, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
                         }
                         .foregroundStyle(active ? Theme.accentBright : .white.opacity(0.68))
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 6.5)
+                        .padding(.horizontal, 4)
                         .background(
                             Capsule()
                                 .fill(active ? Theme.accent.opacity(0.18) : Color.clear)
@@ -781,7 +758,7 @@ struct ArtReaderRootView: View {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(
@@ -799,9 +776,9 @@ struct ArtReaderRootView: View {
                 path.append(.globalSearch(initialQuery: ""))
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 54, height: 54)
+                    .frame(width: 48, height: 48)
                     .background(.ultraThinMaterial, in: Circle())
                     .overlay(
                         Circle()
@@ -928,7 +905,7 @@ private struct ArtLibraryView: View {
                             Button {
                                 onOpenDetail(item)
                             } label: {
-                                ArtGalleryCoverCard(item: item, showSourceBadge: true)
+                                ArtGalleryCoverCard(item: item)
                             }
                             .buttonStyle(ScalePressButtonStyle())
                         }
@@ -979,7 +956,7 @@ private struct ArtBrowseView: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 14) {
                 ArtRootHeader(
-                    title: "Browse",
+                    title: "Home",
                     subtitle: "\(artStore.enabledSources.count) Sources",
                     onBackToFeed: onBackToFeed
                 )
@@ -1008,13 +985,6 @@ private struct ArtBrowseView: View {
                                         Text(src.version)
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                             .foregroundStyle(.white.opacity(0.55))
-
-                                        Text(src.rating)
-                                            .font(.system(size: 10, weight: .black))
-                                            .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.45))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color(red: 0.90, green: 0.12, blue: 0.28).opacity(0.22), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                                     }
 
                                     Text(src.subtitle)
@@ -1076,9 +1046,12 @@ private struct ArtSourceBrowseView: View {
     @State private var lang: ArtLanguageOption = .all
     @State private var query: String = ""
     @State private var items: [ArtGalleryItem] = []
+    @State private var page: Int = 1
     @State private var nextPage: Int? = 1
     @State private var isLoading = false
     @State private var didInit = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var searchNonce: Int = 0
 
     private let columns = [
         GridItem(.flexible(), spacing: 11),
@@ -1242,7 +1215,13 @@ private struct ArtSourceBrowseView: View {
                     }
                 }
                 .refreshable {
-                    await fetchPage(reset: true)
+                    searchTask?.cancel()
+                    searchNonce += 1
+                    let nonce = searchNonce
+                    page = 1
+                    nextPage = 1
+                    isLoading = false
+                    await fetchPage(reset: true, nonce: nonce)
                 }
             }
         }
@@ -1255,18 +1234,34 @@ private struct ArtSourceBrowseView: View {
                 reload()
             }
         }
+        .onDisappear {
+            searchTask?.cancel()
+        }
     }
 
     private func reload() {
-        Task { await fetchPage(reset: true) }
+        searchTask?.cancel()
+        searchNonce += 1
+        let nonce = searchNonce
+        page = 1
+        nextPage = 1
+        items = []
+        isLoading = false
+        searchTask = Task {
+            await fetchPage(reset: true, nonce: nonce)
+        }
     }
 
     private func loadMore() {
-        Task { await fetchPage(reset: false) }
+        guard !isLoading, nextPage != nil else { return }
+        let nonce = searchNonce
+        searchTask = Task {
+            await fetchPage(reset: false, nonce: nonce)
+        }
     }
 
-    private func fetchPage(reset: Bool) async {
-        guard !isLoading else { return }
+    private func fetchPage(reset: Bool, nonce: Int) async {
+        if !reset && isLoading { return }
         let targetPage: Int
         if reset {
             targetPage = 1
@@ -1276,14 +1271,17 @@ private struct ArtSourceBrowseView: View {
             return
         }
         isLoading = true
-        defer { isLoading = false }
+        let activeQuery = query
+        let activeSort = sort
+        let activeLang = lang
         let res = await ArtAPI.browse(
             source: sourceId,
-            sort: sort,
+            sort: activeSort,
             page: targetPage,
-            lang: lang,
-            query: query
+            lang: activeLang,
+            query: activeQuery
         )
+        guard !Task.isCancelled, nonce == searchNonce else { return }
         if reset {
             items = res.items
         } else {
@@ -1291,7 +1289,9 @@ private struct ArtSourceBrowseView: View {
             let fresh = res.items.filter { !existing.contains($0.compositeKey) }
             items.append(contentsOf: fresh)
         }
+        page = targetPage
         nextPage = res.nextPage
+        isLoading = false
     }
 }
 
@@ -1312,6 +1312,8 @@ private struct ArtGlobalSearchView: View {
     @State private var isSearching = false
     @State private var hasSearched = false
     @State private var didInit = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var searchNonce: Int = 0
 
     var body: some View {
         ZStack {
@@ -1341,7 +1343,14 @@ private struct ArtGlobalSearchView: View {
                             .submitLabel(.search)
                             .onSubmit { runSearch() }
                         if !query.isEmpty {
-                            Button { query = "" } label: {
+                            Button {
+                                searchTask?.cancel()
+                                searchNonce += 1
+                                query = ""
+                                groups = []
+                                isSearching = false
+                                hasSearched = false
+                            } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.white.opacity(0.45))
                             }
@@ -1519,17 +1528,25 @@ private struct ArtGlobalSearchView: View {
                 }
             }
         }
+        .onDisappear {
+            searchTask?.cancel()
+        }
     }
 
     private func runSearch() {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
+        searchTask?.cancel()
+        searchNonce += 1
+        let nonce = searchNonce
         let sourcesList = Array(selectedSources)
         let lang = selectedLang
-        Task {
-            isSearching = true
-            hasSearched = true
+        groups = []
+        isSearching = true
+        hasSearched = true
+        searchTask = Task {
             let res = await ArtAPI.search(query: q, sources: sourcesList, lang: lang)
+            guard !Task.isCancelled, nonce == searchNonce else { return }
             groups = res
             isSearching = false
         }
@@ -1537,6 +1554,47 @@ private struct ArtGlobalSearchView: View {
 }
 
 // MARK: - 4. Gallery Detail View (Aidoku-style Hero + Tags + CTA + 1 Chapter)
+
+private struct ArtTagFlowLayout: Layout {
+    var spacing: CGFloat = 7
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : currentX, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
 
 private struct ArtGalleryDetailView: View {
     let item: ArtGalleryItem
@@ -1550,6 +1608,7 @@ private struct ArtGalleryDetailView: View {
     @State private var detail: ArtGalleryDetail?
     @State private var isLoading = true
     @State private var loadError = false
+    @State private var showAllTags = false
 
     private var activeItem: ArtGalleryItem { detail?.asItem ?? item }
     private var meta: ArtSourceInfo { artStore.sourceMeta(for: activeItem.source) }
@@ -1627,13 +1686,6 @@ private struct ArtGalleryDetailView: View {
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3.5)
                                     .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-
-                                Text("NSFW")
-                                    .font(.system(size: 11, weight: .black))
-                                    .foregroundStyle(Color(red: 1.0, green: 0.36, blue: 0.45))
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(Color(red: 0.88, green: 0.12, blue: 0.28).opacity(0.24), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             }
                             .padding(.top, 2)
 
@@ -1659,14 +1711,13 @@ private struct ArtGalleryDetailView: View {
                                 Button {
                                     onTapSource(activeItem.source)
                                 } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "safari")
-                                            .font(.system(size: 14, weight: .semibold))
+                                    HStack(spacing: 6) {
+                                        ArtSourceBadgeIcon(source: meta, size: 18)
                                         Text(meta.name)
                                             .font(.system(size: 12.5, weight: .semibold))
                                     }
                                     .foregroundStyle(.white.opacity(0.88))
-                                    .padding(.horizontal, 12)
+                                    .padding(.horizontal, 10)
                                     .frame(height: 36)
                                     .background(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1700,27 +1751,81 @@ private struct ArtGalleryDetailView: View {
                     }
                     .padding(.horizontal, 16)
 
-                    // Horizontal Scrollable Dark Pill Tags
+                    // Tags: First 5 inline + collapsible "All Tags (N)" dropdown when > 5
                     let tags = detail?.tags.isEmpty == false ? (detail?.tags ?? []) : activeItem.tags
                     if !tags.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 7) {
-                                ForEach(tags, id: \.self) { tag in
-                                    Button {
-                                        onTapTag(tag)
-                                    } label: {
-                                        Text(tag)
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(.white.opacity(0.86))
-                                            .padding(.horizontal, 12)
-                                            .padding(.vertical, 6.5)
-                                            .background(Color.white.opacity(0.09), in: Capsule())
-                                            .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
+                        VStack(alignment: .leading, spacing: 10) {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 7) {
+                                    ForEach(Array(tags.prefix(5)), id: \.self) { tag in
+                                        Button {
+                                            onTapTag(tag)
+                                        } label: {
+                                            Text(tag)
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(.white.opacity(0.86))
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6.5)
+                                                .background(Color.white.opacity(0.09), in: Capsule())
+                                                .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
+                                        }
+                                        .buttonStyle(ScalePressButtonStyle())
                                     }
-                                    .buttonStyle(ScalePressButtonStyle())
+                                }
+                                .padding(.horizontal, 16)
+                            }
+
+                            if tags.count > 5 {
+                                Button {
+                                    withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
+                                        showAllTags.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "tag.fill")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.65))
+                                        Text("All Tags (\(tags.count))")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundStyle(.white.opacity(0.86))
+                                        Spacer()
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 11.5, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.55))
+                                            .rotationEffect(.degrees(showAllTags ? 180 : 0))
+                                    }
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 9)
+                                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 16)
+
+                                if showAllTags {
+                                    ArtTagFlowLayout(spacing: 7) {
+                                        ForEach(tags, id: \.self) { tag in
+                                            Button {
+                                                onTapTag(tag)
+                                            } label: {
+                                                Text(tag)
+                                                    .font(.system(size: 12, weight: .medium))
+                                                    .foregroundStyle(.white.opacity(0.88))
+                                                    .padding(.horizontal, 11)
+                                                    .padding(.vertical, 6)
+                                                    .background(Color.white.opacity(0.09), in: Capsule())
+                                                    .overlay(Capsule().stroke(Color.white.opacity(0.11), lineWidth: 0.6))
+                                            }
+                                            .buttonStyle(ScalePressButtonStyle())
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
                                 }
                             }
-                            .padding(.horizontal, 16)
                         }
                     }
 
@@ -1817,8 +1922,11 @@ private struct ArtGalleryDetailView: View {
         isLoading = true
         loadError = false
         let fetched = await ArtAPI.fetchDetail(source: item.source, id: item.id)
-        if let fetched, !fetched.pageUrls.isEmpty {
+        if let fetched {
             detail = fetched
+            if fetched.pageUrls.isEmpty {
+                loadError = true
+            }
         } else {
             loadError = true
         }
@@ -1828,69 +1936,73 @@ private struct ArtGalleryDetailView: View {
 
 // MARK: - 5. Flagship Reader View (Vertical Long-Strip + Horizontal Paged LTR/RTL + Zoom + Preload)
 
-private struct ArtReaderPageImage: View {
-    let url: URL
+private struct ArtReaderPageView: View {
+    let pageUrl: String
     let fitWidth: Bool
 
-    @State private var image: UIImage?
-    @State private var failed = false
+    @State private var retryKey: Int = 0
+    @State private var failed: Bool = false
     @State private var zoomScale: CGFloat = 1.0
     @State private var lastZoomScale: CGFloat = 1.0
 
     var body: some View {
         Group {
-            if let image {
-                if fitWidth {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity)
-                        .scaleEffect(zoomScale)
-                        .gesture(magnifyGesture)
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                zoomScale = zoomScale > 1.1 ? 1.0 : 2.0
-                                lastZoomScale = zoomScale
-                            }
-                        }
-                } else {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .scaleEffect(zoomScale)
-                        .gesture(magnifyGesture)
-                        .onTapGesture(count: 2) {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
-                                zoomScale = zoomScale > 1.1 ? 1.0 : 2.0
-                                lastZoomScale = zoomScale
-                            }
-                        }
-                }
-            } else if failed {
-                VStack(spacing: 10) {
-                    Image(systemName: "photo.badge.exclamationmark")
-                        .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(.white.opacity(0.4))
-                    Button("Tap to retry") {
-                        failed = false
-                        Task { await loadImage() }
-                    }
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(Theme.accentBright)
-                }
-                .frame(maxWidth: .infinity, minHeight: 360)
+            if fitWidth {
+                Color.black
+                    .aspectRatio(0.70, contentMode: .fit)
+                    .overlay(pageImageContent)
+                    .clipped()
             } else {
-                ZStack {
-                    Color.black
-                    ProgressView()
-                        .tint(Theme.accentBright)
-                }
-                .frame(maxWidth: .infinity, minHeight: fitWidth ? 460 : 300)
+                pageImageContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: url.absoluteString) {
-            await loadImage()
+        .scaleEffect(zoomScale)
+        .gesture(magnifyGesture)
+        .highPriorityGesture(
+            TapGesture(count: 2).onEnded {
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.85)) {
+                    zoomScale = zoomScale > 1.1 ? 1.0 : 2.0
+                    lastZoomScale = zoomScale
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private var pageImageContent: some View {
+        if failed {
+            VStack(spacing: 10) {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .font(.system(size: 26, weight: .light))
+                    .foregroundStyle(.white.opacity(0.45))
+                Button {
+                    failed = false
+                    retryKey += 1
+                } label: {
+                    Text("Tap to retry")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(Theme.accent.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(ScalePressButtonStyle())
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
+        } else {
+            RemoteImageView(
+                url: URL(string: pageUrl),
+                fill: false,
+                showSpinnerOnLoad: true,
+                maxPixelSize: 2200,
+                staticOnly: true,
+                onFailed: {
+                    failed = true
+                }
+            )
+            .id("\(pageUrl)_\(retryKey)")
         }
     }
 
@@ -1908,21 +2020,6 @@ private struct ArtReaderPageImage: View {
                 }
                 lastZoomScale = zoomScale
             }
-    }
-
-    private func loadImage() async {
-        if let cached = MediaImageLoader.shared.cached(url, maxPixelSize: 2200, staticOnly: true) {
-            image = cached
-            return
-        }
-        let loaded = await MediaImageLoader.shared.load(url, maxPixelSize: 2200, staticOnly: true)
-        if !Task.isCancelled {
-            if let loaded {
-                image = loaded
-            } else {
-                failed = true
-            }
-        }
     }
 }
 
@@ -1988,7 +2085,7 @@ private struct ArtGalleryReaderView: View {
             LazyVStack(spacing: 4) {
                 ForEach(Array(urls.enumerated()), id: \.offset) { idx, pageURL in
                     let pageNum = idx + 1
-                    ArtReaderPageImage(url: pageURL, fitWidth: true)
+                    ArtReaderPageView(pageUrl: pageURL.absoluteString, fitWidth: true)
                         .id(pageNum)
                         .onAppear {
                             if currentPage != pageNum {
@@ -2017,7 +2114,7 @@ private struct ArtGalleryReaderView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 0) {
                 ForEach(orderedPages, id: \.page) { entry in
-                    ArtReaderPageImage(url: entry.url, fitWidth: false)
+                    ArtReaderPageView(pageUrl: entry.url.absoluteString, fitWidth: false)
                         .containerRelativeFrame([.horizontal, .vertical])
                         .id(entry.page)
                 }
@@ -2321,7 +2418,7 @@ private struct ArtSettingsView: View {
                                         Text(src.name)
                                             .font(.system(size: 15, weight: .semibold))
                                             .foregroundStyle(.white)
-                                        Text("\(src.version) · \(src.rating)")
+                                        Text(src.version)
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.white.opacity(0.5))
                                     }

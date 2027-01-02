@@ -287,31 +287,23 @@ struct GoonedBrowseOverlay: View {
                 } label: {
                     HStack(spacing: 9) {
                         Image(systemName: "book.closed.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(Theme.accentBright)
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
                         Text("Art / Doujinshi")
-                            .font(.system(size: 14.5, weight: .bold))
+                            .font(.system(size: 13.5, weight: .bold))
                             .foregroundStyle(.white)
                         Spacer()
                         Text("5 Sources")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.65))
+                            .foregroundStyle(.white.opacity(0.55))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 11.5, weight: .bold))
-                            .foregroundStyle(Theme.accentBright.opacity(0.85))
+                            .foregroundStyle(.white.opacity(0.45))
                     }
                     .padding(.horizontal, 15)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Theme.accent.opacity(0.16))
-                    )
                     .liquidGlassCard(cornerRadius: 14, tinted: store.data.settings.tintedGlass)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Theme.accentBright.opacity(0.38), lineWidth: 0.9)
-                    )
                 }
                 .buttonStyle(ScalePressButtonStyle())
 

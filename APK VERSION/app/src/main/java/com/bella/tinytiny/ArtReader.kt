@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,15 +43,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.Coil
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -155,9 +159,35 @@ enum class ArtReaderMode(val key: String, val label: String, val shortLabel: Str
 
 private enum class ArtDockTab(val label: String) {
     LIBRARY("Library"),
-    BROWSE("Browse"),
+    HOME("Home"),
     HISTORY("History"),
     SETTINGS("Settings")
+}
+
+private fun artSourceLogoRes(sourceId: String): Int = when (sourceId.lowercase().replace("-", "")) {
+    "nhentai" -> R.drawable.ic_art_nhentai
+    "ehentai" -> R.drawable.ic_art_ehentai
+    "hitomi" -> R.drawable.ic_art_hitomi
+    "hentaifox" -> R.drawable.ic_art_hentaifox
+    "asmhentai" -> R.drawable.ic_art_asmhentai
+    else -> R.drawable.ic_art_nhentai
+}
+
+@Composable
+private fun ArtSourceLogo(
+    sourceId: String,
+    contentDescription: String,
+    size: Dp,
+    cornerRadius: Dp = 10.dp
+) {
+    Image(
+        painter = painterResource(artSourceLogoRes(sourceId)),
+        contentDescription = contentDescription,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius))
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -591,7 +621,7 @@ object ArtAPI {
 
 @Composable
 fun ArtReaderApp(onExit: () -> Unit) {
-    var activeTab by remember { mutableStateOf(ArtDockTab.BROWSE) }
+    var activeTab by remember { mutableStateOf(ArtDockTab.HOME) }
     var sources by remember { mutableStateOf(ArtAPI.defaultSources) }
     var showGlobalSearch by remember { mutableStateOf(false) }
     var globalSearchSeed by remember { mutableStateOf("") }
@@ -617,6 +647,10 @@ fun ArtReaderApp(onExit: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0A0D))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {}
     ) {
         when {
             readingSession != null -> {
@@ -668,7 +702,7 @@ fun ArtReaderApp(onExit: () -> Unit) {
                         onExitFeed = onExit,
                         onOpenGallery = { openGallery = it }
                     )
-                    ArtDockTab.BROWSE -> ArtBrowseTab(
+                    ArtDockTab.HOME -> ArtHomeTab(
                         sources = sources,
                         onExitFeed = onExit,
                         onSelectSource = { openSource = it to "" }
@@ -770,17 +804,17 @@ private fun ArtFloatingDock(
             horizontalArrangement = Arrangement.SpaceEvenly,
             modifier = Modifier
                 .weight(1f)
-                .height(58.dp)
+                .height(56.dp)
                 .clip(CircleShape)
                 .background(Color(0xE816161C))
                 .border(0.75.dp, Color.White.copy(alpha = 0.12f), CircleShape)
-                .padding(horizontal = 6.dp)
+                .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
             ArtDockButton(Icons.Default.CollectionsBookmark, "Library", activeTab == ArtDockTab.LIBRARY) {
                 onSelectTab(ArtDockTab.LIBRARY)
             }
-            ArtDockButton(Icons.Default.Explore, "Browse", activeTab == ArtDockTab.BROWSE) {
-                onSelectTab(ArtDockTab.BROWSE)
+            ArtDockButton(Icons.Default.Home, "Home", activeTab == ArtDockTab.HOME) {
+                onSelectTab(ArtDockTab.HOME)
             }
             ArtDockButton(Icons.Default.History, "History", activeTab == ArtDockTab.HISTORY) {
                 onSelectTab(ArtDockTab.HISTORY)
@@ -794,7 +828,7 @@ private fun ArtFloatingDock(
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier
-                .size(58.dp)
+                .size(56.dp)
                 .clip(CircleShape)
                 .background(Color(0xE816161C))
                 .border(0.75.dp, Color.White.copy(alpha = 0.14f), CircleShape)
@@ -804,7 +838,7 @@ private fun ArtFloatingDock(
                 imageVector = Icons.Default.Search,
                 contentDescription = "Global Search",
                 tint = Color.White,
-                modifier = Modifier.size(24.dp)
+                modifier = Modifier.size(22.dp)
             )
         }
     }
@@ -824,17 +858,18 @@ private fun RowScope.ArtDockButton(
         modifier = Modifier
             .weight(1f)
             .fillMaxHeight()
-            .padding(vertical = 5.dp)
+            .padding(vertical = 2.dp, horizontal = 2.dp)
             .clip(CircleShape)
             .background(if (active) Color.White.copy(alpha = 0.10f) else Color.Transparent)
             .clickable { onClick() }
     ) {
-        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(20.dp))
-        Spacer(Modifier.height(2.dp))
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.height(1.dp))
         Text(
             text = label,
             color = tint,
-            fontSize = 10.sp,
+            fontSize = 9.5.sp,
+            lineHeight = 11.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1
         )
@@ -849,7 +884,6 @@ private fun ArtCoverCard(
 ) {
     val ctx = LocalContext.current
     val req = remember(item.coverUrl) { ArtAPI.imageRequest(ctx, item.coverUrl) }
-    val srcMeta = remember(item.source) { ArtAPI.sourceMeta(item.source) }
 
     Column(
         modifier = modifier
@@ -879,16 +913,6 @@ private fun ArtCoverCard(
                     .height(64.dp)
                     .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))))
             )
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(6.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(srcMeta.accentColor.copy(alpha = 0.88f))
-                    .padding(horizontal = 5.dp, vertical = 2.dp)
-            ) {
-                Text(srcMeta.badgeText, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.ExtraBold)
-            }
             Text(
                 text = item.title,
                 color = Color.White,
@@ -927,7 +951,7 @@ private fun ArtLibraryTab(
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.CollectionsBookmark, contentDescription = null, tint = Color.White.copy(0.28f), modifier = Modifier.size(44.dp))
                     Text("Your Library is Empty", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Bookmark galleries from Browse or Search to save them here.", color = Theme.textSecondary, fontSize = 13.sp)
+                    Text("Bookmark galleries from Home or Search to save them here.", color = Theme.textSecondary, fontSize = 13.sp)
                 }
             }
         } else {
@@ -947,11 +971,11 @@ private fun ArtLibraryTab(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Browse Tab (Clean Source List)
+// 2. Home Tab (Clean Source List)
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun ArtBrowseTab(
+private fun ArtHomeTab(
     sources: List<ArtSourceInfo>,
     onExitFeed: () -> Unit,
     onSelectSource: (ArtSourceInfo) -> Unit
@@ -962,7 +986,7 @@ private fun ArtBrowseTab(
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        ArtTopBar(title = "Browse", onExitFeed = onExitFeed)
+        ArtTopBar(title = "Home", onExitFeed = onExitFeed)
 
         LazyColumn(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 104.dp),
@@ -1008,30 +1032,12 @@ private fun ArtSourceRow(source: ArtSourceInfo, onClick: () -> Unit) {
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .size(44.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(source.accentColor)
-        ) {
-            Text(source.badgeText, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Black)
-        }
+        ArtSourceLogo(sourceId = source.id, contentDescription = source.name, size = 44.dp, cornerRadius = 12.dp)
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(source.name, color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
                 Text(source.version, color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                if (source.nsfw) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(Color(0xFFDC2626).copy(alpha = 0.24f))
-                            .padding(horizontal = 5.dp, vertical = 1.dp)
-                    ) {
-                        Text("18+", color = Color(0xFFF87171), fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                }
             }
             Text(source.lang, color = Theme.textSecondary, fontSize = 12.sp)
         }
@@ -1059,41 +1065,66 @@ private fun ArtSourceGridScreen(
     var sort by remember { mutableStateOf("latest") }
     var lang by remember(prefLang) { mutableStateOf(prefLang) }
     var queryInput by remember(initialQuery) { mutableStateOf(initialQuery) }
-    var submittedQuery by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var submittedQuery by remember(initialQuery) { mutableStateOf(initialQuery.trim()) }
+    var searchNonce by remember { mutableIntStateOf(0) }
     var items by remember { mutableStateOf<List<ArtGalleryItem>>(emptyList()) }
     var page by remember { mutableIntStateOf(1) }
     var hasMore by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(false) }
+    var pagingJob by remember { mutableStateOf<Job?>(null) }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
 
-    fun loadPage(targetPage: Int, reset: Boolean) {
-        if (loading && !reset) return
-        scope.launch {
-            loading = true
-            val (fetched, more) = ArtAPI.browse(
-                source = source.id,
-                sort = sort,
-                page = targetPage,
-                lang = lang,
-                query = submittedQuery
-            )
-            items = if (reset) fetched else (items + fetched).distinctBy { it.compositeKey }
-            page = targetPage
-            hasMore = more && fetched.isNotEmpty()
-            loading = false
-        }
+    fun submitSearch(raw: String) {
+        pagingJob?.cancel()
+        pagingJob = null
+        submittedQuery = raw.trim()
+        page = 1
+        items = emptyList()
+        hasMore = true
+        searchNonce++
     }
 
-    LaunchedEffect(source.id, sort, lang, submittedQuery) {
-        loadPage(1, reset = true)
+    LaunchedEffect(source.id, sort, lang, submittedQuery, searchNonce) {
+        pagingJob?.cancel()
+        pagingJob = null
+        loading = true
+        page = 1
+        items = emptyList()
+        hasMore = true
+        val (fetched, more) = ArtAPI.browse(
+            source = source.id,
+            sort = sort,
+            page = 1,
+            lang = lang,
+            query = submittedQuery
+        )
+        items = fetched
+        page = 1
+        hasMore = more && fetched.isNotEmpty()
+        loading = false
     }
 
-    LaunchedEffect(gridState, items.size, loading, hasMore) {
+    LaunchedEffect(gridState, items.size, loading, hasMore, searchNonce) {
         snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index }
             .collect { last ->
                 if (last != null && items.isNotEmpty() && last >= items.size - 6 && !loading && hasMore) {
-                    loadPage(page + 1, reset = false)
+                    val nextPage = page + 1
+                    pagingJob?.cancel()
+                    pagingJob = scope.launch {
+                        loading = true
+                        val (fetched, more) = ArtAPI.browse(
+                            source = source.id,
+                            sort = sort,
+                            page = nextPage,
+                            lang = lang,
+                            query = submittedQuery
+                        )
+                        items = (items + fetched).distinctBy { it.compositeKey }
+                        page = nextPage
+                        hasMore = more && fetched.isNotEmpty()
+                        loading = false
+                    }
                 }
             }
     }
@@ -1115,6 +1146,8 @@ private fun ArtSourceGridScreen(
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "Back", tint = Color.White)
             }
             Spacer(Modifier.width(10.dp))
+            ArtSourceLogo(sourceId = source.id, contentDescription = source.name, size = 26.dp, cornerRadius = 7.dp)
+            Spacer(Modifier.width(8.dp))
             Text(source.name, color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             ArtFilterChip(if (sort == "latest") "Latest" else "Popular", active = true) {
                 sort = if (sort == "latest") "popular" else "latest"
@@ -1130,10 +1163,14 @@ private fun ArtSourceGridScreen(
             value = queryInput,
             onValueChange = { queryInput = it },
             placeholder = { Text("Search ${source.name}...", color = Theme.textMuted, fontSize = 13.5.sp) },
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Theme.textSecondary, modifier = Modifier.size(18.dp)) },
+            leadingIcon = {
+                IconButton(onClick = { submitSearch(queryInput) }) {
+                    Icon(Icons.Default.Search, contentDescription = "Search", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
+                }
+            },
             trailingIcon = {
                 if (queryInput.isNotEmpty()) {
-                    IconButton(onClick = { queryInput = ""; submittedQuery = "" }) {
+                    IconButton(onClick = { queryInput = ""; submitSearch("") }) {
                         Icon(Icons.Default.Cancel, contentDescription = "Clear", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
                     }
                 }
@@ -1141,7 +1178,7 @@ private fun ArtSourceGridScreen(
             singleLine = true,
             shape = RoundedCornerShape(14.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { submittedQuery = queryInput.trim() }),
+            keyboardActions = KeyboardActions(onSearch = { submitSearch(queryInput) }),
             colors = OutlinedTextFieldDefaults.colors(
                 focusedTextColor = Color.White,
                 unfocusedTextColor = Color.White,
@@ -1214,27 +1251,31 @@ private fun ArtGlobalSearchScreen(
     val enabledSources = remember(sources, disabled) { sources.filterNot { it.id.lowercase() in disabled } }
 
     var query by remember(initialQuery) { mutableStateOf(initialQuery) }
+    var submittedQuery by remember(initialQuery) { mutableStateOf(initialQuery.trim()) }
+    var searchNonce by remember { mutableIntStateOf(0) }
     var lang by remember(prefLang) { mutableStateOf(prefLang) }
     var selectedSourceId by remember { mutableStateOf<String?>(null) }
     var showLangMenu by remember { mutableStateOf(false) }
     var showSourceMenu by remember { mutableStateOf(false) }
     var searching by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<Map<String, List<ArtGalleryItem>>>(emptyMap()) }
-    val scope = rememberCoroutineScope()
 
-    fun runSearch() {
-        val q = query.trim()
-        if (q.isEmpty()) return
-        val targetSources = if (selectedSourceId != null) listOf(selectedSourceId!!) else enabledSources.map { it.id }
-        scope.launch {
-            searching = true
-            results = ArtAPI.globalSearch(q, targetSources, lang)
-            searching = false
-        }
+    fun triggerSearch(raw: String = query) {
+        submittedQuery = raw.trim()
+        searchNonce++
     }
 
-    LaunchedEffect(initialQuery) {
-        if (initialQuery.isNotBlank()) runSearch()
+    LaunchedEffect(submittedQuery, lang, selectedSourceId, searchNonce) {
+        if (submittedQuery.isBlank()) {
+            results = emptyMap()
+            searching = false
+            return@LaunchedEffect
+        }
+        val targetSources = if (selectedSourceId != null) listOf(selectedSourceId!!) else enabledSources.map { it.id }
+        searching = true
+        results = emptyMap()
+        results = ArtAPI.globalSearch(submittedQuery, targetSources, lang)
+        searching = false
     }
 
     Column(
@@ -1258,10 +1299,14 @@ private fun ArtGlobalSearchScreen(
                 value = query,
                 onValueChange = { query = it },
                 placeholder = { Text("Search all art sources...", color = Theme.textMuted, fontSize = 13.5.sp) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = Theme.textSecondary, modifier = Modifier.size(18.dp)) },
+                leadingIcon = {
+                    IconButton(onClick = { triggerSearch() }) {
+                        Icon(Icons.Default.Search, contentDescription = "Search", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
+                    }
+                },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = ""; results = emptyMap() }) {
+                        IconButton(onClick = { query = ""; triggerSearch("") }) {
                             Icon(Icons.Default.Cancel, contentDescription = "Clear", tint = Theme.textSecondary, modifier = Modifier.size(18.dp))
                         }
                     }
@@ -1269,7 +1314,7 @@ private fun ArtGlobalSearchScreen(
                 singleLine = true,
                 shape = CircleShape,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { runSearch() }),
+                keyboardActions = KeyboardActions(onSearch = { triggerSearch() }),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = Color.White,
                     unfocusedTextColor = Color.White,
@@ -1292,7 +1337,7 @@ private fun ArtGlobalSearchScreen(
                 ArtDropdownChip(langText, active = lang != "all") { showLangMenu = true }
                 DropdownMenu(expanded = showLangMenu, onDismissRequest = { showLangMenu = false }) {
                     listOf("all" to "All Languages", "en" to "English", "ja" to "Japanese", "zh" to "Chinese").forEach { (k, lbl) ->
-                        DropdownMenuItem(text = { Text(lbl) }, onClick = { lang = k; showLangMenu = false; if (query.isNotBlank()) runSearch() })
+                        DropdownMenuItem(text = { Text(lbl) }, onClick = { lang = k; showLangMenu = false; if (query.isNotBlank()) triggerSearch() })
                     }
                 }
             }
@@ -1300,9 +1345,9 @@ private fun ArtGlobalSearchScreen(
                 val srcText = selectedSourceId?.let { ArtAPI.sourceMeta(it).name } ?: "Sources"
                 ArtDropdownChip(srcText, active = selectedSourceId != null) { showSourceMenu = true }
                 DropdownMenu(expanded = showSourceMenu, onDismissRequest = { showSourceMenu = false }) {
-                    DropdownMenuItem(text = { Text("All Enabled Sources") }, onClick = { selectedSourceId = null; showSourceMenu = false; if (query.isNotBlank()) runSearch() })
+                    DropdownMenuItem(text = { Text("All Enabled Sources") }, onClick = { selectedSourceId = null; showSourceMenu = false; if (query.isNotBlank()) triggerSearch() })
                     enabledSources.forEach { s ->
-                        DropdownMenuItem(text = { Text(s.name) }, onClick = { selectedSourceId = s.id; showSourceMenu = false; if (query.isNotBlank()) runSearch() })
+                        DropdownMenuItem(text = { Text(s.name) }, onClick = { selectedSourceId = s.id; showSourceMenu = false; if (query.isNotBlank()) triggerSearch() })
                     }
                 }
             }
@@ -1371,6 +1416,8 @@ private fun ArtSearchSourceCarousel(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
         ) {
+            ArtSourceLogo(sourceId = source.id, contentDescription = source.name, size = 24.dp, cornerRadius = 6.dp)
+            Spacer(Modifier.width(8.dp))
             Text(source.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1527,14 +1574,6 @@ private fun ArtGalleryDetailScreen(
                     ) {
                         Text(detail?.status ?: "Completed", color = Color.White.copy(0.88f), fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color(0xFFDC2626).copy(0.28f))
-                            .padding(horizontal = 7.dp, vertical = 3.dp)
-                    ) {
-                        Text("NSFW", color = Color(0xFFF87171), fontSize = 10.5.sp, fontWeight = FontWeight.ExtraBold)
-                    }
                 }
                 Spacer(Modifier.height(2.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1554,15 +1593,17 @@ private fun ArtGalleryDetailScreen(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    Box(
-                        contentAlignment = Alignment.Center,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                         modifier = Modifier
                             .height(40.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(srcMeta.accentColor.copy(alpha = 0.22f))
-                            .border(0.75.dp, srcMeta.accentColor.copy(alpha = 0.55f), RoundedCornerShape(10.dp))
-                            .padding(horizontal = 12.dp)
+                            .background(Color.White.copy(alpha = 0.08f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp)
                     ) {
+                        ArtSourceLogo(sourceId = srcMeta.id, contentDescription = srcMeta.name, size = 20.dp, cornerRadius = 5.dp)
                         Text(srcMeta.name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     }
                 }
@@ -1580,28 +1621,9 @@ private fun ArtGalleryDetailScreen(
             }
         }
 
-        // Horizontal scrollable dark pill tags
+        // Collapsible Tags Section (top 5 inline + sleek All Tags (N) dropdown)
         if (activeTags.isNotEmpty()) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
-            ) {
-                activeTags.forEach { tag ->
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(Color.White.copy(0.08f))
-                            .border(0.6.dp, Color.White.copy(0.10f), CircleShape)
-                            .clickable { onSearchTag(tag) }
-                            .padding(horizontal = 11.dp, vertical = 6.dp)
-                    ) {
-                        Text(tag, color = Color.White.copy(0.90f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-            }
+            ArtDetailTagsSection(tags = activeTags, onSearchTag = onSearchTag)
         }
 
         // Full-width rounded accent CTA button
@@ -1656,6 +1678,71 @@ private fun ArtGalleryDetailScreen(
                     Text("$pageMeta · ${activeLang.uppercase()}", color = Theme.textSecondary, fontSize = 12.sp)
                 }
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = null, tint = Theme.textMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Collapsible Detail Tags Section
+// ---------------------------------------------------------------------------
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ArtDetailTagsSection(
+    tags: List<String>,
+    onSearchTag: (String) -> Unit
+) {
+    var expanded by remember(tags) { mutableStateOf(false) }
+    val visibleTags = if (expanded || tags.size <= 5) tags else tags.take(5)
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+    ) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            visibleTags.forEach { tag ->
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(0.08f))
+                        .border(0.6.dp, Color.White.copy(0.10f), CircleShape)
+                        .clickable { onSearchTag(tag) }
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Text(tag, color = Color.White.copy(0.90f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            if (tags.size > 5) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.12f))
+                        .border(0.75.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                        .clickable { expanded = !expanded }
+                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = if (expanded) "Hide Tags" else "All Tags (${tags.size})",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
             }
         }
     }
@@ -2032,12 +2119,7 @@ private fun ArtSettingsTab(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)
                         ) {
-                            Box(
-                                contentAlignment = Alignment.Center,
-                                modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(src.accentColor)
-                            ) {
-                                Text(src.badgeText, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black)
-                            }
+                            ArtSourceLogo(sourceId = src.id, contentDescription = src.name, size = 30.dp, cornerRadius = 8.dp)
                             Spacer(Modifier.width(12.dp))
                             Text(src.name, color = Color.White, fontSize = 14.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
                             Switch(

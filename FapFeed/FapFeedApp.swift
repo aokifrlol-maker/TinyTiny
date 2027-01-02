@@ -778,6 +778,15 @@ struct GoonedMainShell: View {
         .task {
             // Channels load lazily on first visit to keep cold launch & scrolling 100% freeze-free
             didPrewarm = true
+            if license.remoteSettingFlags["feed_vibe"] != true && taste.sessionMode != .balanced {
+                taste.sessionMode = .balanced
+            }
+        }
+        .onChange(of: license.remoteSettingFlags["feed_vibe"]) { _, enabled in
+            if enabled != true && taste.sessionMode != .balanced {
+                taste.sessionMode = .balanced
+                forYouModel.rerankUnviewedTail()
+            }
         }
         .sheet(isPresented: $showXLoginSheet) {
             XLoginSheet {
@@ -1231,7 +1240,9 @@ struct GoonedMainShell: View {
             if activeChannel == .following {
                 followingPlatformFilterBar
             } else if activeChannel == .forYou {
-                forYouSessionModeBar
+                if license.remoteSettingFlags["feed_vibe"] == true {
+                    forYouSessionModeBar
+                }
             } else if activeChannel == .rule34 {
                 rule34SubChannelBar
             } else if activeChannel == .pixiv {

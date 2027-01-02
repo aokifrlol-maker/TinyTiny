@@ -995,6 +995,7 @@ const REMOTE_SETTING_CATALOG = [
   { key: "feed_rotation", label: "Feed Rotation / Reset Seen" },
   { key: "r34_api_key", label: "Custom Rule34 API Key" },
   { key: "tinted_glass", label: "Tinted Glass Style" },
+  { key: "feed_vibe", label: "Feed Vibe Modes (Balanced/Deep Dive/Explore/Incognito)" },
 ];
 
 async function getRemoteSettingFlags(env) {
