@@ -1040,6 +1040,47 @@ function buildEnableSettingsText(flags) {
   ].join("\n");
 }
 
+async function fetchAllArtSourcesForAdmin(env) {
+  if (!env.VPS_ORIGIN || !env.VPS_SHARED_SECRET) return [];
+  try {
+    const r = await vpsFetch(env, "/vps/art/sources?all=1", { timeoutMs: 12000 });
+    if (!r.ok) return [];
+    const data = await r.json();
+    return Array.isArray(data?.sources) ? data.sources : [];
+  } catch {
+    return [];
+  }
+}
+
+function buildArtSourcesText(sources) {
+  const active = sources.filter((s) => s.enabled !== false).length;
+  const customCount = sources.filter((s) => s.builtin === false).length;
+  return [
+    "<b>📚 Art / Doujinshi Sources (Live)</b>",
+    `Active: <b>${active} / ${sources.length}</b> (${customCount} custom)`,
+    "",
+    "Tap any source to toggle it live on iOS & Android (zero app update needed).",
+    "To add a new site: <code>/source https://hentai4free.net/</code>",
+  ].join("\n");
+}
+
+function buildArtSourcesKeyboard(sources) {
+  const rows = sources.map((s) => {
+    const isOn = s.enabled !== false;
+    const label = `${isOn ? "✅" : "❌"} ${s.name}${s.builtin === false ? " (Custom)" : ""}`;
+    const row = [{ text: label, callback_data: `artsrc:toggle:${s.id}:${isOn ? "0" : "1"}` }];
+    if (s.builtin === false) {
+      row.push({ text: "🗑", callback_data: `artsrc:del:${s.id}` });
+    }
+    return row;
+  });
+  rows.push([
+    { text: "🔄 Refresh", callback_data: "artsrc:refresh" },
+    { text: "🏠 Menu", callback_data: "menu:home" },
+  ]);
+  return { inline_keyboard: rows };
+}
+
 async function handleTelegramUpdate(env, update) {
   if (update?.callback_query) {
     const cq = update.callback_query;
@@ -1211,6 +1252,40 @@ async function handleTelegramUpdate(env, update) {
       await editTelegramMessage(env, chatId, msgId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
       await answerCallbackQuery(env, cq.id, "Updated live for all users!");
       return new Response("ok");
+    }
+
+    if (parts[0] === "artsrc" && chatId && msgId) {
+      const action = parts[1] || "";
+      const targetId = parts[2] || "";
+      if (action === "toggle" && targetId) {
+        const nextEnabled = parts[3] === "1";
+        await vpsFetch(env, "/vps/art/custom/toggle", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: targetId, enabled: nextEnabled }),
+          timeoutMs: 12000,
+        }).catch(() => null);
+        const sources = await fetchAllArtSourcesForAdmin(env);
+        await editTelegramMessage(env, chatId, msgId, buildArtSourcesText(sources), buildArtSourcesKeyboard(sources));
+        await answerCallbackQuery(env, cq.id, nextEnabled ? "Source enabled live!" : "Source hidden live!");
+        return new Response("ok");
+      }
+      if (action === "del" && targetId) {
+        await vpsFetch(env, `/vps/art/custom/${encodeURIComponent(targetId)}`, {
+          method: "DELETE",
+          timeoutMs: 12000,
+        }).catch(() => null);
+        const sources = await fetchAllArtSourcesForAdmin(env);
+        await editTelegramMessage(env, chatId, msgId, buildArtSourcesText(sources), buildArtSourcesKeyboard(sources));
+        await answerCallbackQuery(env, cq.id, "Custom source removed!");
+        return new Response("ok");
+      }
+      if (action === "refresh") {
+        const sources = await fetchAllArtSourcesForAdmin(env);
+        await editTelegramMessage(env, chatId, msgId, buildArtSourcesText(sources), buildArtSourcesKeyboard(sources));
+        await answerCallbackQuery(env, cq.id, "Refreshed!");
+        return new Response("ok");
+      }
     }
 
     if (parts[0] === "gen" && chatId && msgId) {
@@ -2083,6 +2158,68 @@ async function handleTelegramUpdate(env, update) {
   if (cmd === "/enable") {
     const flags = await getRemoteSettingFlags(env);
     await sendTelegram(env, chatId, buildEnableSettingsText(flags), buildEnableSettingsKeyboard(flags));
+    return new Response("ok");
+  }
+
+  if (cmd === "/sources") {
+    const sources = await fetchAllArtSourcesForAdmin(env);
+    if (!sources.length) {
+      await sendTelegram(env, chatId, "⚠️ Could not reach VPS Art Engine. Check VPS status.");
+      return new Response("ok");
+    }
+    await sendTelegram(env, chatId, buildArtSourcesText(sources), buildArtSourcesKeyboard(sources));
+    return new Response("ok");
+  }
+
+  if (cmd === "/source" || cmd === "/addsource") {
+    const rawUrl = text.replace(/^\/(?:source|addsource)(?:@\w+)?\s*/i, "").trim();
+    if (!rawUrl) {
+      await sendTelegram(
+        env,
+        chatId,
+        "<b>➕ Add Art / Doujinshi Source</b>\n\nSend a website URL and the VPS Auto-Adapter will inspect it, verify pages & search, fetch its logo, and publish it live to iOS & Android:\n\n<code>/source https://hentai4free.net/</code>\n\nUse <code>/sources</code> to manage or remove sources."
+      );
+      return new Response("ok");
+    }
+    await sendTelegram(env, chatId, `🔍 <b>Analyzing</b> <code>${escapeHtmlTg(rawUrl)}</code>...\nChecking galleries, search, page images & logo on VPS...`);
+    try {
+      const r = await vpsFetch(env, "/vps/art/custom/add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl }),
+        timeoutMs: 45000,
+      });
+      const res = await r.json().catch(() => ({ ok: false, error: `VPS HTTP ${r.status}` }));
+      if (!res?.ok) {
+        await sendTelegram(
+          env,
+          chatId,
+          `❌ <b>Could not add source</b>\n<code>${escapeHtmlTg(rawUrl)}</code>\n\n<b>Reason:</b> ${escapeHtmlTg(res?.error || "Unknown error")}`
+        );
+        return new Response("ok");
+      }
+      const s = res.source || {};
+      const st = res.stats || {};
+      const msg = [
+        `✅ <b>Added ${escapeHtmlTg(s.name || s.host)} — Live Now!</b>`,
+        `• <b>URL:</b> ${escapeHtmlTg(s.baseUrl || rawUrl)}`,
+        `• <b>Engine:</b> <code>${escapeHtmlTg(st.engine || s.engine || "auto")}</code>`,
+        `• <b>Verified:</b> ${st.galleriesFound || 0} galleries, ${st.samplePages || 0} pages (200 OK)`,
+        `• <b>Logo:</b> ${st.hasLogo ? "Fetched automatically" : "Badge fallback"}`,
+        "",
+        "Users on <b>iOS & Android</b> will see it immediately on next Art Home load (no app update needed).",
+      ].join("\n");
+      await sendTelegram(env, chatId, msg, {
+        inline_keyboard: [
+          [
+            { text: "📚 Manage All Sources", callback_data: "artsrc:refresh" },
+            { text: "🗑 Remove", callback_data: `artsrc:del:${s.id}` },
+          ],
+        ],
+      });
+    } catch (e) {
+      await sendTelegram(env, chatId, `❌ <b>Auto-Adapter Error:</b> ${escapeHtmlTg(String(e?.message || e))}`);
+    }
     return new Response("ok");
   }
 

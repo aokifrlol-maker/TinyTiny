@@ -23,7 +23,16 @@ import {
   unifiedMultiSearch,
 } from "./media-engine.js";
 import { handlePixivFeed, transcodeUgoiraToMp4, handleFanboxFeed, startFanboxNsfwPoolRefresher } from "./pixiv-engine.js";
-import { ART_SOURCES_CATALOG, handleArtBrowse, handleArtSearch, handleArtDetail } from "./art-engine.js";
+import {
+  ART_SOURCES_CATALOG,
+  getArtSourcesCatalog,
+  handleArtBrowse,
+  handleArtSearch,
+  handleArtDetail,
+  probeAndAddCustomSource,
+  toggleArtSource,
+  removeCustomArtSource,
+} from "./art-engine.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -1552,9 +1561,26 @@ app.get("/vps/erome/user", async (req, res) => {
   }
 });
 
-// Multi-Source Art / Doujinshi Reader Endpoints
-app.get("/vps/art/sources", (_req, res) => {
-  res.json({ ok: true, sources: ART_SOURCES_CATALOG });
+// Multi-Source Art / Doujinshi Reader Endpoints (Built-in + Dynamic /source sites)
+app.get("/vps/art/sources", (req, res) => {
+  const includeAll = req.query.all === "1" || req.query.all === "true";
+  res.json({ ok: true, sources: getArtSourcesCatalog(includeAll) });
+});
+app.post("/vps/art/custom/add", async (req, res) => {
+  const url = String(req.body?.url || req.query?.url || "").trim();
+  if (!url) return res.status(400).json({ ok: false, error: "missing_url" });
+  const out = await probeAndAddCustomSource(url, redis, warpFetch);
+  res.status(out.ok ? 200 : 422).json(out);
+});
+app.post("/vps/art/custom/toggle", async (req, res) => {
+  const id = String(req.body?.id || req.query?.id || "").trim();
+  const enabled = req.body?.enabled !== false && req.body?.enabled !== "0";
+  const out = await toggleArtSource(id, enabled);
+  res.status(out.ok ? 200 : 404).json(out);
+});
+app.delete("/vps/art/custom/:id", async (req, res) => {
+  const out = await removeCustomArtSource(req.params.id);
+  res.status(out.ok ? 200 : 404).json(out);
 });
 app.get("/vps/art/browse", async (req, res) => {
   const out = await handleArtBrowse(req.query, redis, warpFetch);

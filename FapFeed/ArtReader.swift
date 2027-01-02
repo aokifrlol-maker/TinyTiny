@@ -76,6 +76,7 @@ struct ArtSourceInfo: Codable, Identifiable, Hashable, Sendable {
     let accentHex: String
     let badge: String
     let subtitle: String
+    var iconUrl: String? = nil
 
     static let defaults: [ArtSourceInfo] = [
         ArtSourceInfo(id: "nhentai", name: "nhentai", version: "v17", languages: ["All", "en", "ja", "zh"], rating: "18+", accentHex: "#ED2553", badge: "NH", subtitle: "Multi-Language · Doujinshi"),
@@ -552,13 +553,24 @@ private struct ArtSourceBadgeIcon: View {
 
     var body: some View {
         let assetName = "art_\(source.id.lowercased())"
+        let base = Theme.color(forHex: source.accentHex)
         Group {
             if UIImage(named: assetName) != nil {
                 Image(assetName)
                     .resizable()
                     .scaledToFill()
+            } else if let rawIcon = source.iconUrl, !rawIcon.isEmpty, let url = URL(string: rawIcon) {
+                ZStack {
+                    base.opacity(0.22)
+                    RemoteImageView(
+                        url: url,
+                        fill: true,
+                        showSpinnerOnLoad: false,
+                        maxPixelSize: 256,
+                        staticOnly: true
+                    )
+                }
             } else {
-                let base = Theme.color(forHex: source.accentHex)
                 ZStack {
                     LinearGradient(
                         colors: [base.opacity(0.95), base.opacity(0.65)],

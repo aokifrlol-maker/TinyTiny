@@ -80,7 +80,8 @@ data class ArtSourceInfo(
     val lang: String = "Multi-Language",
     val accentColor: Color,
     val badgeText: String,
-    val nsfw: Boolean = true
+    val nsfw: Boolean = true,
+    val iconUrl: String = ""
 )
 
 data class ArtGalleryItem(
@@ -164,13 +165,13 @@ private enum class ArtDockTab(val label: String) {
     SETTINGS("Settings")
 }
 
-private fun artSourceLogoRes(sourceId: String): Int = when (sourceId.lowercase().replace("-", "")) {
+private fun artSourceLogoResOrNull(sourceId: String): Int? = when (sourceId.lowercase().replace("-", "")) {
     "nhentai" -> R.drawable.ic_art_nhentai
     "ehentai" -> R.drawable.ic_art_ehentai
     "hitomi" -> R.drawable.ic_art_hitomi
     "hentaifox" -> R.drawable.ic_art_hentaifox
     "asmhentai" -> R.drawable.ic_art_asmhentai
-    else -> R.drawable.ic_art_nhentai
+    else -> null
 }
 
 @Composable
@@ -178,16 +179,56 @@ private fun ArtSourceLogo(
     sourceId: String,
     contentDescription: String,
     size: Dp,
-    cornerRadius: Dp = 10.dp
+    cornerRadius: Dp = 10.dp,
+    iconUrl: String = ""
 ) {
-    Image(
-        painter = painterResource(artSourceLogoRes(sourceId)),
-        contentDescription = contentDescription,
-        contentScale = ContentScale.Crop,
-        modifier = Modifier
-            .size(size)
-            .clip(RoundedCornerShape(cornerRadius))
-    )
+    val localRes = artSourceLogoResOrNull(sourceId)
+    if (localRes != null) {
+        Image(
+            painter = painterResource(localRes),
+            contentDescription = contentDescription,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(cornerRadius))
+        )
+        return
+    }
+    val meta = remember(sourceId) { ArtAPI.sourceMeta(sourceId) }
+    val resolvedIcon = iconUrl.ifBlank { meta.iconUrl }
+    if (resolvedIcon.isNotBlank()) {
+        val ctx = LocalContext.current
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(meta.accentColor.copy(alpha = 0.22f)),
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = ArtAPI.imageRequest(ctx, resolvedIcon),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(meta.accentColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = meta.badgeText.take(3),
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                fontSize = (size.value * 0.34f).coerceIn(8f, 15f).sp,
+                maxLines = 1
+            )
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -391,9 +432,23 @@ object ArtAPI {
         ArtSourceInfo("asmhentai", "ASMHentai", "v2", "Multi-Language", Color(0xFF10B981), "AS")
     )
 
+    @Volatile
+    private var cachedSources: List<ArtSourceInfo> = defaultSources
+
+    private fun parseHexColor(hex: String, fallback: Color): Color {
+        val clean = hex.trim()
+        if (!clean.startsWith("#")) return fallback
+        return try {
+            Color(android.graphics.Color.parseColor(clean))
+        } catch (_: Throwable) {
+            fallback
+        }
+    }
+
     fun sourceMeta(sourceId: String): ArtSourceInfo {
         val lower = sourceId.lowercase().replace("-", "")
-        return defaultSources.firstOrNull { it.id == lower || it.name.lowercase().replace("-", "") == lower }
+        return cachedSources.firstOrNull { it.id.lowercase().replace("-", "") == lower || it.name.lowercase().replace("-", "") == lower }
+            ?: defaultSources.firstOrNull { it.id == lower || it.name.lowercase().replace("-", "") == lower }
             ?: ArtSourceInfo(sourceId, sourceId, "v1", "Multi-Language", Theme.accentBright, sourceId.take(2).uppercase())
     }
 
@@ -423,7 +478,7 @@ object ArtAPI {
             .takeIf { it != "null" }
             .orEmpty()
         val lang = o.optString("lang").ifBlank { o.optString("language", "en") }.takeIf { it != "null" } ?: "en"
-        val pages = o.optInt("pages", o.optInt("pageCount", o.optInt("numPages", 0)))
+        val pages = o.optInt("pages", o.optInt("pagesCount", o.optInt("pageCount", o.optInt("numPages", 0))))
         val tags = mutableListOf<String>()
         o.optJSONArray("tags")?.let { ta ->
             for (i in 0 until ta.length()) {
@@ -471,23 +526,28 @@ object ArtAPI {
         }
 
     suspend fun fetchSources(): List<ArtSourceInfo> {
-        val json = getJson("/v1/art/sources") ?: return defaultSources
-        val arr = json.optJSONArray("sources") ?: json.optJSONArray("items") ?: return defaultSources
+        val json = getJson("/v1/art/sources") ?: return cachedSources
+        val arr = json.optJSONArray("sources") ?: json.optJSONArray("items") ?: return cachedSources
         val parsed = (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
             val id = o.optString("id").trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
             val fallback = sourceMeta(id)
+            val iconUrl = normalizeImageUrl(o.optString("iconUrl").takeIf { it != "null" }.orEmpty())
+            val accent = parseHexColor(o.optString("accentHex"), fallback.accentColor)
+            val badge = o.optString("badge").ifBlank { fallback.badgeText }
             ArtSourceInfo(
                 id = id,
                 name = o.optString("name").ifBlank { fallback.name },
                 version = o.optString("version").ifBlank { fallback.version }.let { if (it.startsWith("v")) it else "v$it" },
-                lang = o.optString("lang").ifBlank { o.optString("language", fallback.lang) },
-                accentColor = fallback.accentColor,
-                badgeText = fallback.badgeText,
-                nsfw = o.optBoolean("nsfw", true)
+                lang = o.optString("lang").ifBlank { o.optString("subtitle").ifBlank { o.optString("language", fallback.lang) } },
+                accentColor = accent,
+                badgeText = badge,
+                nsfw = o.optBoolean("nsfw", true),
+                iconUrl = iconUrl
             )
         }
-        return parsed.ifEmpty { defaultSources }
+        if (parsed.isNotEmpty()) cachedSources = parsed
+        return parsed.ifEmpty { cachedSources }
     }
 
     suspend fun browse(
@@ -574,7 +634,8 @@ object ArtAPI {
         val root = json.optJSONObject("detail") ?: json.optJSONObject("gallery") ?: json
         val item = parseGalleryItem(root, source) ?: return null
         val urls = mutableListOf<String>()
-        val pagesArr = root.optJSONArray("imageUrls")
+        val pagesArr = root.optJSONArray("pageUrls")
+            ?: root.optJSONArray("imageUrls")
             ?: root.optJSONArray("images")
             ?: root.optJSONArray("pages")
         if (pagesArr != null) {

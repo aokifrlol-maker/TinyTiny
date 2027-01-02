@@ -1,8 +1,14 @@
-// Multi-Source Art / Doujinshi Engine for FeedFap (VPS)
-// Sources: nhentai (nhentai.xxx), E-Hentai (e-hentai.org), Hitomi (hitomi.la), HentaiFox (hentaifox.com), ASMHentai (asmhentai.com)
+// Multi-Source Art / Doujinshi Engine + Smart Auto-Adapter for FeedFap (VPS)
+// Built-in Sources: nhentai (nhentai.xxx), E-Hentai (e-hentai.org), Hitomi (hitomi.la), HentaiFox (hentaifox.com), ASMHentai (asmhentai.com)
+// Dynamic Sources: Admin-added via Telegram /source <url> (persisted in custom_art_sources.json)
+
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
 
 const WORKER_BASE = "https://tinytiny-license.aokifrlol.workers.dev";
 const ART_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CUSTOM_SOURCES_PATH = process.env.ART_CUSTOM_SOURCES_PATH || "/opt/tinytiny-vps/custom_art_sources.json";
 
 function proxyImg(urlStr, referer = "") {
   if (!urlStr) return "";
@@ -21,12 +27,25 @@ function decodeHtml(s) {
     .replace(/&#039;/g, "'")
     .replace(/&#x27;/g, "'")
     .replace(/&#39;/g, "'")
+    .replace(/&#8211;/g, "-")
+    .replace(/&#8217;/g, "'")
     .replace(/&nbsp;/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-export const ART_SOURCES_CATALOG = [
+function resolveUrl(raw, baseUrl) {
+  if (!raw) return "";
+  const cleaned = String(raw).trim().replace(/\\\//g, "/");
+  if (!cleaned || cleaned.startsWith("data:") || cleaned.startsWith("javascript:")) return "";
+  try {
+    return new URL(cleaned.startsWith("//") ? `https:${cleaned}` : cleaned, baseUrl).href;
+  } catch {
+    return "";
+  }
+}
+
+export const BUILTIN_ART_SOURCES = [
   {
     id: "nhentai",
     name: "nhentai",
@@ -36,6 +55,7 @@ export const ART_SOURCES_CATALOG = [
     accentHex: "#ED2553",
     badge: "NH",
     subtitle: "Multi-Language · Doujinshi",
+    builtin: true,
   },
   {
     id: "ehentai",
@@ -46,6 +66,7 @@ export const ART_SOURCES_CATALOG = [
     accentHex: "#B91C1C",
     badge: "E-H",
     subtitle: "Multi-Language · Galleries",
+    builtin: true,
   },
   {
     id: "hitomi",
@@ -56,6 +77,7 @@ export const ART_SOURCES_CATALOG = [
     accentHex: "#4F46E5",
     badge: "H",
     subtitle: "Multi-Language · HD Doujinshi",
+    builtin: true,
   },
   {
     id: "hentaifox",
@@ -66,6 +88,7 @@ export const ART_SOURCES_CATALOG = [
     accentHex: "#EA580C",
     badge: "HF",
     subtitle: "English & JP · Fast CDN",
+    builtin: true,
   },
   {
     id: "asmhentai",
@@ -76,10 +99,82 @@ export const ART_SOURCES_CATALOG = [
     accentHex: "#0EA5E9",
     badge: "ASM",
     subtitle: "Multi-Language · High-Res",
+    builtin: true,
   },
 ];
 
-async function fastFetchText(url, headers = {}, warpFetch = null, timeoutMs = 10000) {
+// Keep backward-compatible export name
+export const ART_SOURCES_CATALOG = BUILTIN_ART_SOURCES;
+
+// ============================================================================
+// CUSTOM SOURCES PERSISTENCE
+// ============================================================================
+let customStoreCache = null;
+
+function defaultCustomStore() {
+  return { custom: [], disabledBuiltins: [] };
+}
+
+function loadCustomStoreSync() {
+  if (customStoreCache) return customStoreCache;
+  try {
+    if (fs.existsSync(CUSTOM_SOURCES_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(CUSTOM_SOURCES_PATH, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        customStoreCache = {
+          custom: Array.isArray(parsed.custom) ? parsed.custom : [],
+          disabledBuiltins: Array.isArray(parsed.disabledBuiltins) ? parsed.disabledBuiltins : [],
+        };
+        return customStoreCache;
+      }
+    }
+  } catch {}
+  customStoreCache = defaultCustomStore();
+  return customStoreCache;
+}
+
+async function saveCustomStore(store) {
+  customStoreCache = store;
+  try {
+    await fsp.mkdir(path.dirname(CUSTOM_SOURCES_PATH), { recursive: true });
+    await fsp.writeFile(CUSTOM_SOURCES_PATH, JSON.stringify(store, null, 2), "utf8");
+  } catch (e) {
+    console.error("[art-engine] Failed to persist custom sources:", e?.message || e);
+  }
+}
+
+export function getArtSourcesCatalog(includeDisabled = false) {
+  const store = loadCustomStoreSync();
+  const disabledSet = new Set(store.disabledBuiltins || []);
+  const builtins = BUILTIN_ART_SOURCES
+    .filter((s) => includeDisabled || !disabledSet.has(s.id))
+    .map((s) => ({ ...s, enabled: !disabledSet.has(s.id), builtin: true }));
+  const customs = (store.custom || [])
+    .filter((c) => includeDisabled || c.enabled !== false)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      version: c.version || "v1",
+      languages: c.languages || ["All", "en"],
+      rating: "18+",
+      accentHex: c.accentHex || "#E11D48",
+      badge: c.badge || c.name.slice(0, 2).toUpperCase(),
+      subtitle: c.subtitle || `${c.host} · Auto`,
+      iconUrl: c.iconUrl || "",
+      baseUrl: c.baseUrl,
+      engine: c.engine,
+      enabled: c.enabled !== false,
+      builtin: false,
+    }));
+  return [...builtins, ...customs];
+}
+
+function findCustomSource(sourceId) {
+  const store = loadCustomStoreSync();
+  return (store.custom || []).find((c) => c.id === sourceId) || null;
+}
+
+async function fastFetchText(url, headers = {}, warpFetch = null, timeoutMs = 11000) {
   const h = { "User-Agent": ART_UA, "Accept-Language": "en-US,en;q=0.9", ...headers };
   try {
     const r = await fetch(url, { headers: h, signal: AbortSignal.timeout(timeoutMs), redirect: "follow" });
@@ -109,15 +204,15 @@ async function fastFetchBuffer(url, headers = {}, timeoutMs = 10000) {
 function parseNhentaiCards(html) {
   const out = [];
   const seen = new Set();
-  const blocks = html.split(/class="gallery_item"/i).slice(1);
+  const blocks = html.split(/class=['"]gallery_item['"]/i).slice(1);
   for (const blk of blocks) {
-    const idM = blk.match(/href="\/g\/(\d+)\//i);
+    const idM = blk.match(/href=['"]\/g\/(\d+)\//i);
     if (!idM) continue;
     const id = idM[1];
     if (seen.has(id)) continue;
     seen.add(id);
-    const imgM = blk.match(/data-src="(https?:\/\/[^"]+)"/i) || blk.match(/src="(https?:\/\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
-    const titleM = blk.match(/class="caption"[^>]*>([\s\S]*?)<\/div>/i) || blk.match(/alt="([^"]+)"/i);
+    const imgM = blk.match(/data-src=['"]((?:https?:)?\/\/[^'"]+)['"]/i) || blk.match(/src=['"]((?:https?:)?\/\/[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]/i);
+    const titleM = blk.match(/class=['"]caption['"][^>]*>([\s\S]*?)<\/div>/i) || blk.match(/alt=['"]([^'"]+)['"]/i);
     const rawCover = imgM ? imgM[1].replace(/^\/\//, "https://") : "";
     const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `nhentai #${id}`;
     const artistM = title.match(/^\[([^\]]+)\]/);
@@ -161,25 +256,25 @@ async function detailNhentai(id, warpFetch = null) {
   if (!html) return null;
   const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `nhentai #${cleanId}`;
-  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="((?:https?:)?\/\/[^"]+)"/i);
+  const coverM = html.match(/class=['"]cover['"][\s\S]{0,400}?(?:data-src|src)=['"]((?:https?:)?\/\/[^'"]+)['"]/i);
   const rawCover = coverM ? coverM[1].replace(/^\/\//, "https://") : "";
 
-  // Extract real tag names from nhentai.xxx (<a class="tag_btn" href="/tag/..."><span class="tag_name">...</span>)
+  // nhentai.xxx uses single quotes: <a class='tag_btn ' href='/tag/sole-female/'><span class='tag_name'>sole female</span>
   const tags = [];
-  for (const m of html.matchAll(/href="\/tag\/[^"]+"[^>]*>[\s\S]{0,180}?class="tag_name"[^>]*>([^<]+)</gi)) {
+  for (const m of html.matchAll(/href=['"]\/tag\/[^'"]+['"][^>]*>[\s\S]{0,200}?class=['"]tag_name['"][^>]*>([^<]+)</gi)) {
     const t = decodeHtml(m[1]).toLowerCase();
     if (t && !/^\d+$/.test(t)) tags.push(t);
   }
-  const artistM = html.match(/href="\/artist\/[^"]+"[^>]*>[\s\S]{0,180}?class="tag_name"[^>]*>([^<]+)</i);
+  const artistM = html.match(/href=['"]\/artist\/[^'"]+['"][^>]*>[\s\S]{0,200}?class=['"]tag_name['"][^>]*>([^<]+)</i);
   const artist = artistM ? decodeHtml(artistM[1]) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
 
-  // Extract gallery pages from g_th (note: nhentai.xxx wraps it inside {"fl": {"1": "w,1280,1807", ...}}!)
+  // Extract gallery pages from g_th (nhentai.xxx wraps it inside {"fl": {"1": "w,1280,1807", ...}})
   const pages = [];
   const gthM = html.match(/g_th\s*=\s*\$\.parseJSON\('([^']+)'\)/i) || html.match(/var\s+g_th\s*=\s*(\{[^;]+\})/i);
-  const loadServerM = html.match(/id="load_server"[^>]*value="([^"]+)"/i);
-  const loadDirM = html.match(/id="load_dir"[^>]*value="([^"]+)"/i);
-  const loadIdM = html.match(/id="load_id"[^>]*value="([^"]+)"/i);
-  const loadPagesM = html.match(/id="load_pages"[^>]*value="(\d+)"/i);
+  const loadServerM = html.match(/id=['"]load_server['"][^>]*value=['"]([^'"]+)['"]/i);
+  const loadDirM = html.match(/id=['"]load_dir['"][^>]*value=['"]([^'"]+)['"]/i);
+  const loadIdM = html.match(/id=['"]load_id['"][^>]*value=['"]([^'"]+)['"]/i);
+  const loadPagesM = html.match(/id=['"]load_pages['"][^>]*value=['"](\d+)['"]/i);
   const srv = loadServerM ? loadServerM[1] : "5";
   const host = srv.includes(".") ? srv : `i${srv.replace(/^i/, "")}.nhentaimg.com`;
   if (gthM && loadDirM && loadIdM) {
@@ -190,7 +285,7 @@ async function detailNhentai(id, warpFetch = null) {
       const lid = loadIdM[1];
       const extMap = { j: "jpg", p: "png", g: "gif", w: "webp" };
       const nums = Object.keys(pagesMap).map(Number).filter((n) => !Number.isNaN(n) && n > 0).sort((a, b) => a - b);
-      for (const n of nums.slice(0, 120)) {
+      for (const n of nums.slice(0, 140)) {
         const meta = String(pagesMap[String(n)] || "j");
         const ext = extMap[meta[0]] || "jpg";
         pages.push(proxyImg(`https://${host}/${dir}/${lid}/${n}.${ext}`, "https://nhentai.xxx/"));
@@ -198,13 +293,13 @@ async function detailNhentai(id, warpFetch = null) {
     } catch {}
   }
   if (pages.length === 0 && loadDirM && loadIdM && loadPagesM) {
-    const total = Math.min(120, parseInt(loadPagesM[1], 10) || 0);
+    const total = Math.min(140, parseInt(loadPagesM[1], 10) || 0);
     for (let n = 1; n <= total; n++) {
       pages.push(proxyImg(`https://${host}/${loadDirM[1]}/${loadIdM[1]}/${n}.jpg`, "https://nhentai.xxx/"));
     }
   }
   if (pages.length === 0) {
-    const thumbMatches = [...html.matchAll(/data-src="((?:https?:)?\/\/[^"]+\/(\d+)t\.(jpg|jpeg|png|webp))"/gi)];
+    const thumbMatches = [...html.matchAll(/data-src=['"]((?:https?:)?\/\/[^'"]+\/(\d+)t\.(jpg|jpeg|png|webp))['"]/gi)];
     const seenP = new Set();
     for (const m of thumbMatches) {
       const full = m[1].replace(/^\/\//, "https://").replace(/(\d+)t\.(jpg|jpeg|png|webp)$/i, "$1.$2");
@@ -292,7 +387,6 @@ async function detailEHentai(gidToken, warpFetch = null) {
   const artistM = html.match(/id="td_artist:([^"]+)"/i);
   const artist = artistM ? decodeHtml(artistM[1].replace(/_/g, " ")) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
 
-  // Collect reader page links (first 28 pages resolved in parallel batches of 6 for speed!)
   const viewerLinks = [...new Set([...html.matchAll(/href="(https:\/\/e-hentai\.org\/s\/[a-f0-9]+\/\d+-\d+)"/gi)].map((m) => m[1]))].slice(0, 28);
   const pageUrls = [];
   for (let i = 0; i < viewerLinks.length; i += 6) {
@@ -323,7 +417,7 @@ async function detailEHentai(gidToken, warpFetch = null) {
 // ============================================================================
 // 3. HITOMI.LA (ltn.gold-usergeneratedcontent.net — 200 OK direct from VPS!)
 // ============================================================================
-let hitomiGgCache = { b: "", o: 0, mMap: new Set(), fetchedAt: 0 };
+let hitomiGgCache = { b: "", oDefault: 0, oAlt: 1, mMap: new Set(), fetchedAt: 0 };
 
 async function getHitomiGg() {
   if (Date.now() - hitomiGgCache.fetchedAt < 10 * 60 * 1000 && hitomiGgCache.b) return hitomiGgCache;
@@ -359,7 +453,7 @@ async function fetchHitomiGalleryMeta(gid) {
   try { return JSON.parse(jsonStr); } catch { return null; }
 }
 
-async function browseHitomi(page = 1, sort = "latest", lang = "all", query = "", redis = null) {
+async function browseHitomi(page = 1, sort = "latest", lang = "all", query = "") {
   const langKey = lang === "ja" ? "japanese" : lang === "zh" ? "chinese" : lang === "en" ? "english" : "all";
   const nozomiUrl = sort === "popular"
     ? `https://ltn.gold-usergeneratedcontent.net/popular/week-${langKey}.nozomi`
@@ -425,20 +519,21 @@ async function detailHitomi(id) {
 }
 
 // ============================================================================
-// 4. HENTAIFOX (hentaifox.com — 200 OK direct from VPS!)
+// 4. HENTAIFOX (hentaifox.com — dynamic CDN host extraction, kills 404s!)
 // ============================================================================
 function parseHentaiFoxCards(html) {
   const out = [];
   const seen = new Set();
-  const blocks = html.split(/class="thumb"/i).slice(1);
+  const blocks = html.split(/class=['"]thumb['"]/i).slice(1);
   for (const blk of blocks) {
-    const idM = blk.match(/href="\/gallery\/(\d+)\//i);
+    const idM = blk.match(/href=['"]\/gallery\/(\d+)\//i);
     if (!idM) continue;
     const id = idM[1];
     if (seen.has(id)) continue;
     seen.add(id);
-    const imgM = blk.match(/data-src="(https?:\/\/[^"]+)"/i) || blk.match(/src="(https?:\/\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
-    const titleM = blk.match(/class="g_title"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/alt="([^"]+)"/i);
+    const imgM = blk.match(/data-src=['"]((?:https?:)?\/\/[^'"]+)['"]/i) || blk.match(/src=['"]((?:https?:)?\/\/[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]/i);
+    const titleM = blk.match(/class=['"]g_title['"][^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/alt=['"]([^'"]+)['"]/i);
+    const rawCover = imgM ? imgM[1].replace(/^\/\//, "https://") : "";
     const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `HentaiFox #${id}`;
     const artistM = title.match(/^\[([^\]]+)\]/);
     out.push({
@@ -446,7 +541,7 @@ function parseHentaiFoxCards(html) {
       source: "hentaifox",
       title,
       artist: artistM ? artistM[1].trim() : "",
-      coverUrl: proxyImg(imgM ? imgM[1] : "", "https://hentaifox.com/"),
+      coverUrl: proxyImg(rawCover, "https://hentaifox.com/"),
       pages: 0,
       language: "en",
       tags: [],
@@ -474,24 +569,40 @@ async function detailHentaiFox(id, warpFetch = null) {
   if (!html) return null;
   const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `HentaiFox #${cleanId}`;
-  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="(https?:\/\/[^"]+)"/i);
-  const tags = [...html.matchAll(/href="\/tag\/[^"]+"[^>]*>([^<]+)</gi)].map((m) => decodeHtml(m[1]).toLowerCase()).filter(Boolean);
-  const artistM = html.match(/href="\/artist\/[^"]+"[^>]*>([^<]+)</i);
-  const artist = artistM ? decodeHtml(artistM[1]) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
+  const coverM = html.match(/class=['"]cover['"][\s\S]{0,400}?(?:data-src|src)=['"]((?:https?:)?\/\/[^'"]+)['"]/i);
+  const rawCover = coverM ? coverM[1].replace(/^\/\//, "https://") : "";
+
+  // HentaiFox uses single quotes & <span class='t_badge'>count</span> inside <a>
+  const tags = [];
+  for (const m of html.matchAll(/href=['"]\/tag\/[^'"]+['"][^>]*>([\s\S]{0,200}?)<\/a>/gi)) {
+    const cleanTag = decodeHtml(m[1].replace(/<span[^>]*class=['"]t_badge['"][^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, "")).toLowerCase();
+    if (cleanTag && !/^\d+$/.test(cleanTag)) tags.push(cleanTag);
+  }
+  const artistBlock = html.match(/href=['"]\/artist\/[^'"]+['"][^>]*>([\s\S]{0,200}?)<\/a>/i);
+  const parsedArtist = artistBlock
+    ? decodeHtml(artistBlock[1].replace(/<span[^>]*class=['"]t_badge['"][^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, ""))
+    : "";
+  const artist = parsedArtist || (title.match(/^\[([^\]]+)\]/)?.[1] || "");
+
+  // Dynamically detect real CDN host from cover/thumb URLs (e.g. i3.hentaifoxcd.com!) so domain changes never cause 404s
+  const cdnMatch =
+    rawCover.match(/https?:\/\/([^/]+)\/\d+\/\d+\//i) ||
+    html.match(/(?:data-src|src)=['"]https?:\/\/([^/'"]+)\/\d+\/\d+\/(?:cover|\d+t)\./i);
+  const cdnHost = cdnMatch ? cdnMatch[1] : "i3.hentaifoxcd.com";
 
   const pages = [];
   const gthM = html.match(/g_th\s*=\s*\$\.parseJSON\('([^']+)'\)/i);
-  const dirM = html.match(/id="load_dir"[^>]*value="([^"]+)"/i);
-  const lidM = html.match(/id="load_id"[^>]*value="([^"]+)"/i);
+  const dirM = html.match(/id=['"]load_dir['"][^>]*value=['"]([^'"]+)['"]/i);
+  const lidM = html.match(/id=['"]load_id['"][^>]*value=['"]([^'"]+)['"]/i);
   if (gthM && dirM && lidM) {
     try {
       const thObj = JSON.parse(gthM[1]);
       const extMap = { j: "jpg", p: "png", g: "gif", w: "webp" };
-      const nums = Object.keys(thObj).map(Number).filter((n) => !Number.isNaN(n)).sort((a, b) => a - b);
-      for (const n of nums) {
+      const nums = Object.keys(thObj).map(Number).filter((n) => !Number.isNaN(n) && n > 0).sort((a, b) => a - b);
+      for (const n of nums.slice(0, 140)) {
         const meta = String(thObj[String(n)] || "j");
         const ext = extMap[meta[0]] || "jpg";
-        pages.push(proxyImg(`https://i2.hentaifox.com/${dirM[1]}/${lidM[1]}/${n}.${ext}`, "https://hentaifox.com/"));
+        pages.push(proxyImg(`https://${cdnHost}/${dirM[1]}/${lidM[1]}/${n}.${ext}`, "https://hentaifox.com/"));
       }
     } catch {}
   }
@@ -500,10 +611,10 @@ async function detailHentaiFox(id, warpFetch = null) {
     source: "hentaifox",
     title,
     artist,
-    coverUrl: proxyImg(coverM ? coverM[1] : "", "https://hentaifox.com/"),
+    coverUrl: proxyImg(rawCover, "https://hentaifox.com/"),
     pagesCount: pages.length,
-    language: "en",
-    tags: [...new Set(tags)].slice(0, 30),
+    language: tags.includes("japanese") ? "ja" : "en",
+    tags: [...new Set(tags)].slice(0, 40),
     pageUrls: pages,
   };
 }
@@ -514,17 +625,16 @@ async function detailHentaiFox(id, warpFetch = null) {
 function parseAsmHentaiCards(html) {
   const out = [];
   const seen = new Set();
-  const blocks = html.split(/class="preview_item"/i).slice(1);
+  const blocks = html.split(/class=['"]preview_item['"]/i).slice(1);
   for (const blk of blocks) {
-    const idM = blk.match(/href="\/g\/(\d+)\//i);
+    const idM = blk.match(/href=['"]\/g\/(\d+)\//i);
     if (!idM) continue;
     const id = idM[1];
     if (seen.has(id)) continue;
     seen.add(id);
-    // ASMHentai uses protocol-relative URLs (//images.asmhentai.com/...)!
-    const imgM = blk.match(/data-src="((?:https?:)?\/\/[^"]+)"/i) || blk.match(/src="((?:https?:)?\/\/[^"]+\.(?:jpg|jpeg|png|webp)[^"]*)"/i);
+    const imgM = blk.match(/data-src=['"]((?:https?:)?\/\/[^'"]+)['"]/i) || blk.match(/src=['"]((?:https?:)?\/\/[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]/i);
     const rawCover = imgM ? imgM[1].replace(/^\/\//, "https://") : "";
-    const titleM = blk.match(/class="caption"[^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/alt="([^"]+)"/i);
+    const titleM = blk.match(/class=['"]caption['"][^>]*>[\s\S]*?<a[^>]*>([\s\S]*?)<\/a>/i) || blk.match(/alt=['"]([^'"]+)['"]/i);
     const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `ASMHentai #${id}`;
     const artistM = title.match(/^\[([^\]]+)\]/);
     out.push({
@@ -558,25 +668,24 @@ async function detailAsmHentai(id, warpFetch = null) {
   if (!html) return null;
   const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || `ASMHentai #${cleanId}`;
-  const coverM = html.match(/class="cover"[\s\S]{0,400}?(?:data-src|src)="((?:https?:)?\/\/[^"]+)"/i);
+  const coverM = html.match(/class=['"]cover['"][\s\S]{0,400}?(?:data-src|src)=['"]((?:https?:)?\/\/[^'"]+)['"]/i);
   const rawCover = coverM ? coverM[1].replace(/^\/\//, "https://") : "";
 
-  // Strip <span class="gallery_count">(240,801)</span> BEFORE extracting real tag & artist names!
   const tags = [];
-  for (const m of html.matchAll(/href="\/tag\/[^"]+"[^>]*>([\s\S]{0,200}?)<\/a>/gi)) {
-    const cleanTag = decodeHtml(m[1].replace(/<span[^>]*class="gallery_count"[^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, "")).toLowerCase();
+  for (const m of html.matchAll(/href=['"]\/tag\/[^'"]+['"][^>]*>([\s\S]{0,200}?)<\/a>/gi)) {
+    const cleanTag = decodeHtml(m[1].replace(/<span[^>]*class=['"]gallery_count['"][^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, "")).toLowerCase();
     if (cleanTag && !/^\(?[\d,]+\)?$/.test(cleanTag)) tags.push(cleanTag);
   }
-  const artistBlock = html.match(/href="\/artist\/[^"]+"[^>]*>([\s\S]{0,200}?)<\/a>/i);
+  const artistBlock = html.match(/href=['"]\/artist\/[^'"]+['"][^>]*>([\s\S]{0,200}?)<\/a>/i);
   const parsedArtist = artistBlock
-    ? decodeHtml(artistBlock[1].replace(/<span[^>]*class="gallery_count"[^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, ""))
+    ? decodeHtml(artistBlock[1].replace(/<span[^>]*class=['"]gallery_count['"][^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, ""))
     : "";
   const artist = (parsedArtist && !/^\(?[\d,]+\)?$/.test(parsedArtist)) ? parsedArtist : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
 
-  const dirM = html.match(/id="load_dir"[^>]*value="([^"]+)"/i);
-  const lidM = html.match(/id="load_id"[^>]*value="([^"]+)"/i);
-  const pagesM = html.match(/id="t_pages"[^>]*value="(\d+)"/i);
-  const total = pagesM ? Math.min(100, parseInt(pagesM[1], 10)) : 0;
+  const dirM = html.match(/id=['"]load_dir['"][^>]*value=['"]([^'"]+)['"]/i);
+  const lidM = html.match(/id=['"]load_id['"][^>]*value=['"]([^'"]+)['"]/i);
+  const pagesM = html.match(/id=['"]t_pages['"][^>]*value=['"](\d+)['"]/i);
+  const total = pagesM ? Math.min(120, parseInt(pagesM[1], 10)) : 0;
   const pages = [];
   if (dirM && lidM && total > 0) {
     for (let n = 1; n <= total; n++) {
@@ -597,6 +706,549 @@ async function detailAsmHentai(id, warpFetch = null) {
 }
 
 // ============================================================================
+// 6. SMART 5-LAYER AUTO-ADAPTER FOR DYNAMIC /source <url> SITES
+// ============================================================================
+const CHROME_IMG_RE = /(?:plugins\/|themes\/|favicon|apple-touch-icon|cropped-icon|\/logo|logo\.|avatar|splash|banner|emoji|smilies|gravatar|\/ads?\/|widget|badge|flag|rating|star|spinner|loader|blank\.|placeholder)/i;
+const PAGE_ONLY_SKIP_RE = /(?:cover-cache|thumb|thumbnail)/i;
+const NAV_PREFIX_BLOCKLIST = new Set([
+  "tag", "tags", "hentai-tag", "genre", "genres", "hentai-genre", "parody", "parodies",
+  "artist", "artists", "author", "authors", "character", "characters", "group", "groups",
+  "language", "languages", "category", "categories", "collection", "collections",
+  "wp-content", "wp-includes", "wp-admin", "wp-json", "search", "login", "register",
+  "account", "profile", "my-library", "library", "bookmarks", "history", "about", "contact",
+  "dmca", "privacy", "terms", "page", "pag", "popular", "latest", "top", "trending",
+  "latest-manga", "trending-this-week", "top-rated", "manga-hub", "manga-genres-index",
+  "hentai-parodies-index", "feed", "comments", "user", "users", "member", "members",
+]);
+
+function extractBestLogo(html, baseUrl) {
+  const candidates = [];
+  for (const m of html.matchAll(/<link[^>]+>/gi)) {
+    const tag = m[0];
+    const relM = tag.match(/rel=['"]([^'"]+)['"]/i);
+    const hrefM = tag.match(/href=['"]([^'"]+)['"]/i);
+    if (!relM || !hrefM) continue;
+    const rel = relM[1].toLowerCase();
+    const href = resolveUrl(hrefM[1], baseUrl);
+    if (!href) continue;
+    let score = 0;
+    if (rel.includes("apple-touch-icon")) score = 100;
+    else if (rel.includes("icon")) {
+      score = 60;
+      const szM = tag.match(/sizes=['"](\d+)x\d+['"]/i);
+      if (szM) score += Math.min(50, Math.floor(parseInt(szM[1], 10) / 4));
+      if (/\.png(?:\?|$)/i.test(href)) score += 10;
+    }
+    if (score > 0) candidates.push({ href, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  if (candidates.length > 0) return candidates[0].href;
+  const ogM = html.match(/<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i);
+  if (ogM) {
+    const u = resolveUrl(ogM[1], baseUrl);
+    if (u) return u;
+  }
+  return resolveUrl("/favicon.ico", baseUrl);
+}
+
+function extractSiteMeta(html, baseUrl) {
+  const u = new URL(baseUrl);
+  const host = u.hostname.replace(/^www\./i, "");
+  const ogName = html.match(/<meta[^>]+property=['"]og:site_name['"][^>]+content=['"]([^'"]+)['"]/i)?.[1];
+  const titleRaw = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1];
+  let name = decodeHtml(ogName || "");
+  if (!name && titleRaw) {
+    const cleaned = decodeHtml(titleRaw);
+    const parts = cleaned.split(/\s*[|\-–—:]\s*/).filter(Boolean);
+    name = (parts[parts.length - 1] && parts[parts.length - 1].length <= 24 ? parts[parts.length - 1] : parts[0]) || "";
+  }
+  if (name && /\.(com|net|org|io|to|la|xxx|tv|me|cc|co)$/i.test(name)) {
+    name = name.replace(/\.(com|net|org|io|to|la|xxx|tv|me|cc|co)$/i, "");
+  }
+  if (!name || name.length > 28) {
+    name = host.split(".")[0].replace(/(^|[-_])([a-z])/g, (_, a, b) => b.toUpperCase());
+  }
+  let themeColor = html.match(/<meta[^>]+name=['"]theme-color['"][^>]+content=['"](#[0-9a-fA-F]{6})['"]/i)?.[1] || "";
+  if (themeColor) {
+    const r = parseInt(themeColor.slice(1, 3), 16);
+    const g = parseInt(themeColor.slice(3, 5), 16);
+    const b = parseInt(themeColor.slice(5, 7), 16);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (lum < 0.22) themeColor = "";
+  }
+  const palette = ["#E11D48", "#8B5CF6", "#0EA5E9", "#EA580C", "#10B981", "#EC4899"];
+  let hash = 0;
+  for (let i = 0; i < host.length; i++) hash = ((hash << 5) - hash + host.charCodeAt(i)) | 0;
+  const accentHex = themeColor || palette[Math.abs(hash) % palette.length];
+  const id = host.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 28);
+  const badge = name.replace(/[^a-zA-Z0-9]/g, "").slice(0, 3).toUpperCase() || "SRC";
+  return { id, host, name, accentHex, badge };
+}
+
+function detectSearchPattern(html, baseUrl) {
+  const origin = new URL(baseUrl).origin;
+  const isWp = /wp-content|wp-includes|wp-manga/i.test(html);
+  const isMadara = /wp-manga|page-item-detail/i.test(html);
+  for (const fm of html.matchAll(/<form[^>]*>[\s\S]{0,1200}?<\/form>/gi)) {
+    const f = fm[0];
+    if (!/search|query|keyword|name=['"][sq]['"]/i.test(f)) continue;
+    const actionM = f.match(/action=['"]([^'"]*)['"]/i);
+    const inputM = f.match(/<input[^>]+(?:type=['"](?:search|text)['"][^>]*name=['"]([^'"]+)['"]|name=['"]([^'"]+)['"][^>]*type=['"](?:search|text)['"])/i);
+    const paramName = inputM ? (inputM[1] || inputM[2]) : "";
+    if (!paramName || /email|pass|user|login/i.test(paramName)) continue;
+    const actionUrl = resolveUrl(actionM ? actionM[1] : "/", baseUrl) || `${origin}/`;
+    const sep = actionUrl.includes("?") ? "&" : "?";
+    const hasPostType = /name=['"]post_type['"][^>]*value=['"]wp-manga['"]/i.test(f);
+    const extra = hasPostType && paramName === "s" ? "&post_type=wp-manga" : "";
+    return `${actionUrl}${sep}${encodeURIComponent(paramName)}={q}${extra}`;
+  }
+  if (isWp) return `${origin}/?s={q}`;
+  return `${origin}/search/?q={q}`;
+}
+
+function detectPaginationPattern(html, baseUrl) {
+  const origin = new URL(baseUrl).origin;
+  if (/href=['"][^'"]*\/page\/2\/?['"]/i.test(html)) return `${origin}/page/{page}/`;
+  if (/href=['"][^'"]*\/pag\/2\/?['"]/i.test(html)) return `${origin}/pag/{page}/`;
+  if (/href=['"][^'"]*[?&]page=2(?:&|['"])/i.test(html)) return `${origin}/?page={page}`;
+  if (/wp-content|wp-manga/i.test(html)) return `${origin}/page/{page}/`;
+  return `${origin}/?page={page}`;
+}
+
+function detectDominantGalleryPrefix(html, baseUrl) {
+  const origin = new URL(baseUrl).origin;
+  const bodyIdx = html.search(/<body/i);
+  const body = bodyIdx >= 0 ? html.slice(bodyIdx) : html;
+  const counts = new Map();
+  const seenUrls = new Set();
+
+  for (const m of body.matchAll(/<a\b[^>]*href=['"]([^'"#?]+)['"][^>]*>([\s\S]{0,2200}?)<\/a>/gi)) {
+    const abs = resolveUrl(m[1], baseUrl);
+    if (!abs || !abs.startsWith(origin)) continue;
+    if (seenUrls.has(abs)) continue;
+    const pathname = new URL(abs).pathname.replace(/^\/+|\/+$/g, "");
+    const segs = pathname.split("/").filter(Boolean);
+    if (segs.length < 2 || segs.length > 3) continue;
+    const prefix = segs[0].toLowerCase();
+    if (NAV_PREFIX_BLOCKLIST.has(prefix)) continue;
+    // Must have an image inside or nearby, or be a clean gallery slug
+    const inner = m[2];
+    const hasImg = /<img\b/i.test(inner);
+    const score = hasImg ? 3 : 1;
+    seenUrls.add(abs);
+    counts.set(prefix, (counts.get(prefix) || 0) + score);
+  }
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  return ranked.length > 0 && ranked[0][1] >= 4 ? `/${ranked[0][0]}/` : "";
+}
+
+function extractGenericCards(html, bp) {
+  const origin = new URL(bp.baseUrl).origin;
+  const bodyIdx = html.search(/<body/i);
+  const body = bodyIdx >= 0 ? html.slice(bodyIdx) : html;
+  const out = [];
+  const seen = new Set();
+  const prefix = bp.galleryPrefix || "";
+  const referer = bp.useReferer === false ? "" : bp.baseUrl;
+
+  // Match anchor tags that either wrap an <img> or sit right next to one in a card container
+  const anchorRe = /<a\b[^>]*href=['"]([^'"#?]+)['"][^>]*>([\s\S]{0,2200}?)<\/a>/gi;
+  let m;
+  while ((m = anchorRe.exec(body)) !== null) {
+    const abs = resolveUrl(m[1], bp.baseUrl);
+    if (!abs || !abs.startsWith(origin)) continue;
+    const u = new URL(abs);
+    const pathname = u.pathname;
+    if (prefix) {
+      if (!pathname.toLowerCase().startsWith(prefix.toLowerCase())) continue;
+      const rest = pathname.slice(prefix.length).replace(/^\/+|\/+$/g, "");
+      if (!rest || rest.includes("/")) continue; // Gallery root only, not chapter sub-links
+    } else {
+      const segs = pathname.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+      if (segs.length < 2 || NAV_PREFIX_BLOCKLIST.has(segs[0].toLowerCase())) continue;
+    }
+
+    const id = pathname.replace(/^\/+|\/+$/g, "");
+    if (seen.has(id)) continue;
+
+    // Look inside the anchor AND up to 450 chars before/after for cover <img> and title
+    const inner = m[2];
+    const ctxStart = Math.max(0, m.index - 220);
+    const ctxEnd = Math.min(body.length, anchorRe.lastIndex + 450);
+    const ctx = body.slice(ctxStart, ctxEnd);
+
+    const imgM =
+      inner.match(/(?:data-lazy-src|data-src|data-original|src)=['"]((?:https?:)?\/\/[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]/i) ||
+      ctx.match(/(?:data-lazy-src|data-src|data-original|src)=['"]((?:https?:)?\/\/[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]/i);
+    const rawCover = imgM ? resolveUrl(imgM[1], bp.baseUrl) : "";
+    if (!rawCover || CHROME_IMG_RE.test(rawCover)) continue;
+
+    const titleAttr =
+      m[0].match(/data-title=['"]([^'"]{3,220})['"]/i)?.[1] ||
+      m[0].match(/aria-label=['"]([^'"]{3,220})['"]/i)?.[1] ||
+      m[0].match(/title=['"]([^'"]{3,220})['"]/i)?.[1] || "";
+    const altAttr = inner.match(/alt=['"]([^'"]{3,220})['"]/i)?.[1] || "";
+    const innerText = decodeHtml(inner.replace(/<[^>]+>/g, ""));
+    let title = decodeHtml(titleAttr || (innerText.length >= 3 && innerText.length <= 180 ? innerText : "") || altAttr);
+    if (!title || title.length < 2) {
+      const hM = ctx.match(/<h[2-5][^>]*>([\s\S]{3,220}?)<\/h[2-5]>/i);
+      if (hM) title = decodeHtml(hM[1].replace(/<[^>]+>/g, ""));
+    }
+    if (!title || /^(read|view|more|chapter\s*\d+|ch\.?\s*\d+)$/i.test(title)) {
+      title = id.split("/").pop().replace(/[-_]+/g, " ");
+    }
+
+    seen.add(id);
+    const artistM = title.match(/^\[([^\]]+)\]/);
+    out.push({
+      id,
+      source: bp.id,
+      title,
+      artist: artistM ? artistM[1].trim() : "",
+      coverUrl: proxyImg(rawCover, referer),
+      pages: 0,
+      language: /english/i.test(title) ? "en" : /japanese/i.test(title) ? "ja" : "en",
+      tags: [],
+    });
+    if (out.length >= 36) break;
+  }
+  return out;
+}
+
+function naturalPageSort(a, b) {
+  const numA = parseInt((a.match(/(\d+)(?:\.[a-z0-9]+)?(?:\?.*)?$/i) || [])[1] || "0", 10);
+  const numB = parseInt((b.match(/(\d+)(?:\.[a-z0-9]+)?(?:\?.*)?$/i) || [])[1] || "0", 10);
+  if (numA !== numB) return numA - numB;
+  return a.localeCompare(b);
+}
+
+// Directory-Cluster Page Extractor: works on HTML, lazy-loaded <img>, WP-manga, ts_reader JSON, and <script> arrays!
+function extractPagesByCluster(html, baseUrl) {
+  // 1. Check for nhentai-clone g_th first
+  const gthM = html.match(/g_th\s*=\s*\$\.parseJSON\('([^']+)'\)/i) || html.match(/var\s+g_th\s*=\s*(\{[^;]+\})/i);
+  const dirM = html.match(/id=['"]load_dir['"][^>]*value=['"]([^'"]+)['"]/i);
+  const lidM = html.match(/id=['"]load_id['"][^>]*value=['"]([^'"]+)['"]/i);
+  if (gthM && dirM && lidM) {
+    const cdnM = html.match(/(?:data-src|src)=['"]((?:https?:)?\/\/[^/'"]+)\/\d+\/\d+\/(?:cover|\d+t)\./i);
+    if (cdnM) {
+      try {
+        const parsed = JSON.parse(gthM[1]);
+        const pagesMap = (parsed && typeof parsed.fl === "object" && parsed.fl) ? parsed.fl : parsed;
+        const extMap = { j: "jpg", p: "png", g: "gif", w: "webp" };
+        const hostBase = cdnM[1].replace(/^\/\//, "https://");
+        const nums = Object.keys(pagesMap).map(Number).filter((n) => !Number.isNaN(n) && n > 0).sort((a, b) => a - b);
+        const out = nums.slice(0, 140).map((n) => {
+          const meta = String(pagesMap[String(n)] || "j");
+          return `${hostBase}/${dirM[1]}/${lidM[1]}/${n}.${extMap[meta[0]] || "jpg"}`;
+        });
+        if (out.length >= 2) return out;
+      } catch {}
+    }
+  }
+
+  // 2. Check for Themesia ts_reader.run({"sources":[{"images":[...]}]})
+  const tsM = html.match(/ts_reader\.run\(\s*(\{[\s\S]{0,60000}?\})\s*\)/i);
+  if (tsM) {
+    try {
+      const obj = JSON.parse(tsM[1]);
+      const imgs = obj?.sources?.[0]?.images;
+      if (Array.isArray(imgs) && imgs.length >= 2) {
+        return imgs.map((u) => resolveUrl(u, baseUrl)).filter(Boolean).slice(0, 140);
+      }
+    } catch {}
+  }
+
+  // 3. Universal Directory-Cluster Extractor across entire document (HTML + inline JSON scripts)
+  const rawUrls = [];
+  for (const m of html.matchAll(/(?:https?:\\?\/\\?\/|\/\/)[^"'\s<>\\)]+?\.(?:jpg|jpeg|png|webp)(?:\?[^"'\s<>\\)]*)?/gi)) {
+    const u = resolveUrl(m[0], baseUrl);
+    if (!u || CHROME_IMG_RE.test(u) || PAGE_ONLY_SKIP_RE.test(u)) continue;
+    // Skip obvious thumbnail variants like -150x150, -300x400, 1t.jpg
+    if (/-\d{2,3}x\d{2,3}\.(?:jpg|jpeg|png|webp)/i.test(u)) continue;
+    if (/\/\d+t\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(u)) continue;
+    rawUrls.push(u);
+  }
+  const unique = [...new Set(rawUrls)];
+  const clusters = new Map();
+  for (const u of unique) {
+    const dir = u.replace(/\/[^/]+$/, "");
+    if (!clusters.has(dir)) clusters.set(dir, []);
+    clusters.get(dir).push(u);
+  }
+  const ranked = [...clusters.entries()]
+    .filter(([, list]) => list.length >= 3)
+    .sort((a, b) => b[1].length - a[1].length);
+
+  if (ranked.length > 0) {
+    const best = ranked[0][1];
+    // Sort numerically if filenames contain page numbers, otherwise preserve order
+    const numericCount = best.filter((u) => /\/\D*\d+\.(?:jpg|jpeg|png|webp)(?:\?|$)/i.test(u)).length;
+    if (numericCount >= best.length * 0.7) {
+      best.sort(naturalPageSort);
+    }
+    return best.slice(0, 140);
+  }
+  return [];
+}
+
+function findFirstChapterOrReaderUrl(html, galleryUrl) {
+  const gUrl = new URL(galleryUrl);
+  const gPath = gUrl.pathname.replace(/\/+$/, "");
+  const bodyIdx = html.search(/<body/i);
+  const body = bodyIdx >= 0 ? html.slice(bodyIdx) : html;
+  const subLinks = [];
+  for (const m of body.matchAll(/href=['"]([^'"#?]+)['"]/gi)) {
+    const abs = resolveUrl(m[1], galleryUrl);
+    if (!abs || !abs.startsWith(gUrl.origin)) continue;
+    const p = new URL(abs).pathname.replace(/\/+$/, "");
+    if (p.startsWith(gPath + "/") && p.length > gPath.length + 1) {
+      const tail = p.slice(gPath.length + 1);
+      if (/^(?:chapter|ch|ep|read|page|1$|\d+$)/i.test(tail) || !tail.includes("/")) {
+        subLinks.push(abs);
+      }
+    }
+  }
+  const unique = [...new Set(subLinks)];
+  // Prefer chapter-1 / ch-1 / /1/ if multiple chapters exist (Madara often lists newest chapter first)
+  const ch1 = unique.find((u) => /(?:chapter[-_]?0*1|ch[-_]?0*1|\/1)\/?$/i.test(u));
+  return ch1 || unique[unique.length - 1] || unique[0] || "";
+}
+
+async function browseCustomSource(bp, page = 1, sort = "latest", lang = "all", query = "", warpFetch = null) {
+  const q = String(query || "").trim();
+  let url = bp.baseUrl;
+  if (q && bp.searchPattern) {
+    url = bp.searchPattern.replace("{q}", encodeURIComponent(q));
+    if (page > 1) {
+      url += (url.includes("?") ? "&" : "?") + `paged=${page}&page=${page}`;
+    }
+  } else if (page > 1 && bp.paginationPattern) {
+    url = bp.paginationPattern.replace("{page}", String(page));
+  }
+  const html = await fastFetchText(url, { Referer: bp.baseUrl }, warpFetch);
+  if (!html) return [];
+  return extractGenericCards(html, bp);
+}
+
+async function detailCustomSource(bp, id, warpFetch = null) {
+  const cleanId = String(id || "").replace(/^\/+/, "");
+  if (!cleanId) return null;
+  const galleryUrl = resolveUrl(`/${cleanId}/`, bp.baseUrl);
+  const html = await fastFetchText(galleryUrl, { Referer: bp.baseUrl }, warpFetch);
+  if (!html) return null;
+  const referer = bp.useReferer === false ? "" : bp.baseUrl;
+
+  const titleM = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || html.match(/<meta[^>]+property=['"]og:title['"][^>]+content=['"]([^'"]+)['"]/i);
+  const title = decodeHtml((titleM ? titleM[1] : "").replace(/<[^>]+>/g, "")) || cleanId.split("/").pop();
+  const coverM = html.match(/<meta[^>]+property=['"]og:image['"][^>]+content=['"]([^'"]+)['"]/i);
+  const rawCover = coverM ? resolveUrl(coverM[1], galleryUrl) : "";
+
+  const tags = [];
+  for (const m of html.matchAll(/<a[^>]+(?:rel=['"]tag['"]|href=['"][^'"]*\/(?:tag|hentai-tag|genre|hentai-genre)\/[^'"]+['"])[^>]*>([\s\S]{0,160}?)<\/a>/gi)) {
+    const t = decodeHtml(m[1].replace(/<span[^>]*>[\s\S]*?<\/span>/gi, "").replace(/<[^>]+>/g, "")).toLowerCase();
+    if (t && t.length <= 32 && !/^\(?[\d,]+\)?$/.test(t)) tags.push(t);
+  }
+  const artistM = html.match(/<a[^>]+href=['"][^'"]*\/(?:artist|author|manga-author)\/[^'"]+['"][^>]*>([\s\S]{0,120}?)<\/a>/i);
+  const artist = artistM ? decodeHtml(artistM[1].replace(/<[^>]+>/g, "")) : (title.match(/^\[([^\]]+)\]/)?.[1] || "");
+
+  let rawPages = extractPagesByCluster(html, galleryUrl);
+  if (rawPages.length === 0) {
+    const chapterUrl = findFirstChapterOrReaderUrl(html, galleryUrl);
+    if (chapterUrl) {
+      const chHtml = await fastFetchText(chapterUrl, { Referer: galleryUrl }, warpFetch);
+      if (chHtml) {
+        rawPages = extractPagesByCluster(chHtml, chapterUrl);
+      }
+    }
+  }
+
+  const pageUrls = rawPages.map((u) => proxyImg(u, referer));
+  return {
+    id: cleanId,
+    source: bp.id,
+    title,
+    artist,
+    coverUrl: proxyImg(rawCover || rawPages[0] || "", referer),
+    pagesCount: pageUrls.length,
+    language: tags.includes("japanese") ? "ja" : "en",
+    tags: [...new Set(tags)].slice(0, 40),
+    pageUrls,
+  };
+}
+
+async function probeImageHeaders(imgUrl, siteBaseUrl) {
+  for (const useReferer of [true, false]) {
+    try {
+      const headers = { "User-Agent": ART_UA };
+      if (useReferer) headers.Referer = siteBaseUrl;
+      const r = await fetch(imgUrl, { headers, signal: AbortSignal.timeout(8000), redirect: "follow" });
+      const ct = (r.headers.get("content-type") || "").toLowerCase();
+      if (r.ok && (ct.startsWith("image/") || ct.includes("octet-stream"))) {
+        return { ok: true, useReferer, status: r.status, contentType: ct };
+      }
+    } catch {}
+  }
+  return { ok: false, useReferer: true, status: 0, contentType: "" };
+}
+
+export async function probeAndAddCustomSource(rawUrl, redis, warpFetch) {
+  let parsedUrl;
+  try {
+    const normalized = /^https?:\/\//i.test(rawUrl) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+    parsedUrl = new URL(normalized);
+  } catch {
+    return { ok: false, error: "Invalid URL format. Example: /source https://hentai4free.net/" };
+  }
+  const baseUrl = `${parsedUrl.origin}/`;
+
+  // 1. Fetch homepage
+  const html = await fastFetchText(baseUrl, { Referer: baseUrl }, warpFetch, 14000);
+  if (!html || html.length < 500) {
+    return { ok: false, error: `Could not reach ${parsedUrl.hostname} (blocked or offline).` };
+  }
+  if (/Just a moment\.\.\.|cf-turnstile|Attention Required! \| Cloudflare/i.test(html) && html.length < 25000) {
+    return { ok: false, error: `${parsedUrl.hostname} is behind an interactive Cloudflare Turnstile wall and cannot be scraped automatically.` };
+  }
+
+  // 2. Extract site metadata, logo, and structural patterns
+  const meta = extractSiteMeta(html, baseUrl);
+  const rawLogo = extractBestLogo(html, baseUrl);
+  const galleryPrefix = detectDominantGalleryPrefix(html, baseUrl);
+  const searchPattern = detectSearchPattern(html, baseUrl);
+  const paginationPattern = detectPaginationPattern(html, baseUrl);
+  const engine = /wp-manga|page-item-detail/i.test(html)
+    ? "wp_madara"
+    : /ts_reader\.run/i.test(html)
+      ? "wp_themesia"
+      : /g_th\s*=|load_dir/i.test(html)
+        ? "nhentai_clone"
+        : "smart_generic";
+
+  const candidate = {
+    id: meta.id,
+    name: meta.name,
+    host: meta.host,
+    baseUrl,
+    version: "v1",
+    languages: ["All", "en"],
+    accentHex: meta.accentHex,
+    badge: meta.badge,
+    subtitle: `${meta.host} · Auto`,
+    iconUrl: rawLogo ? proxyImg(rawLogo, baseUrl) : "",
+    engine,
+    galleryPrefix,
+    searchPattern,
+    paginationPattern,
+    useReferer: true,
+    enabled: true,
+    addedAt: Date.now(),
+  };
+
+  // 3. Live Self-Test: Browse -> Detail -> Page 1 image 200 OK
+  const items = extractGenericCards(html, candidate);
+  if (items.length === 0) {
+    return { ok: false, error: `Reached ${meta.host}, but could not detect gallery cards on the homepage (engine: ${engine}).` };
+  }
+
+  // Try up to 3 sample galleries in case the first is a promo/announcement post
+  let testedDetail = null;
+  let testedRawPage = "";
+  for (const sample of items.slice(0, 3)) {
+    const det = await detailCustomSource(candidate, sample.id, warpFetch);
+    if (det && det.pageUrls && det.pageUrls.length >= 2) {
+      testedDetail = det;
+      // Unwrap proxy URL to probe raw CDN headers
+      const m = det.pageUrls[0].match(/[?&]url=([^&]+)/);
+      testedRawPage = m ? decodeURIComponent(m[1]) : det.pageUrls[0];
+      break;
+    }
+  }
+  if (!testedDetail || !testedRawPage) {
+    return { ok: false, error: `Found ${items.length} galleries on ${meta.host}, but could not extract readable manga pages (may use custom JS/canvas scrambling).` };
+  }
+
+  // 4. Auto-tune CDN Referer header
+  const imgProbe = await probeImageHeaders(testedRawPage, baseUrl);
+  if (!imgProbe.ok) {
+    return { ok: false, error: `Extracted ${testedDetail.pageUrls.length} pages from ${meta.host}, but the image CDN blocked direct proxy downloads.` };
+  }
+  candidate.useReferer = imgProbe.useReferer;
+  if (rawLogo) {
+    candidate.iconUrl = proxyImg(rawLogo, imgProbe.useReferer ? baseUrl : "");
+  }
+
+  // 4b. Auto-verify & self-heal Search URL (e.g. if ?s={q}&post_type=wp-manga 403s, auto-fallback to ?s={q})
+  const searchCandidates = [...new Set([
+    candidate.searchPattern,
+    `${parsedUrl.origin}/?s={q}`,
+    `${parsedUrl.origin}/search/?q={q}`,
+  ].filter(Boolean))];
+  for (const pat of searchCandidates) {
+    const testHtml = await fastFetchText(pat.replace("{q}", "big"), { Referer: baseUrl }, warpFetch, 8000);
+    if (testHtml && extractGenericCards(testHtml, candidate).length > 0) {
+      candidate.searchPattern = pat;
+      break;
+    }
+  }
+
+  // 5. Persist to custom_art_sources.json (replacing existing if same id)
+  const store = loadCustomStoreSync();
+  store.custom = (store.custom || []).filter((c) => c.id !== candidate.id);
+  store.custom.push(candidate);
+  await saveCustomStore(store);
+
+  // Clear any stale cache keys for this source
+  if (redis) {
+    try {
+      const keys = await redis.keys(`art:*:${candidate.id}:*`);
+      if (keys.length > 0) await redis.del(...keys);
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    source: candidate,
+    stats: {
+      galleriesFound: items.length,
+      sampleTitle: testedDetail.title,
+      samplePages: testedDetail.pageUrls.length,
+      engine,
+      useReferer: imgProbe.useReferer,
+      hasLogo: Boolean(candidate.iconUrl),
+    },
+  };
+}
+
+export async function toggleArtSource(sourceId, enabled) {
+  const id = String(sourceId || "").trim().toLowerCase();
+  const store = loadCustomStoreSync();
+  const isBuiltin = BUILTIN_ART_SOURCES.some((s) => s.id === id);
+  if (isBuiltin) {
+    const set = new Set(store.disabledBuiltins || []);
+    if (enabled) set.delete(id);
+    else set.add(id);
+    store.disabledBuiltins = [...set];
+    await saveCustomStore(store);
+    return { ok: true, id, enabled: !set.has(id), builtin: true };
+  }
+  const custom = (store.custom || []).find((c) => c.id === id);
+  if (!custom) return { ok: false, error: "source_not_found" };
+  custom.enabled = Boolean(enabled);
+  await saveCustomStore(store);
+  return { ok: true, id, enabled: custom.enabled, builtin: false };
+}
+
+export async function removeCustomArtSource(sourceId) {
+  const id = String(sourceId || "").trim().toLowerCase();
+  const store = loadCustomStoreSync();
+  const before = (store.custom || []).length;
+  store.custom = (store.custom || []).filter((c) => c.id !== id);
+  if (store.custom.length === before) return { ok: false, error: "source_not_found" };
+  await saveCustomStore(store);
+  return { ok: true, id };
+}
+
+// ============================================================================
 // UNIFIED HANDLERS
 // ============================================================================
 export async function handleArtBrowse(queryObj, redis, warpFetch) {
@@ -606,7 +1258,7 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
   const lang = String(queryObj?.lang || "all").toLowerCase().trim();
   const q = String(queryObj?.q || "").trim();
 
-  const cacheKey = `art:b:v2:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
+  const cacheKey = `art:b:v3:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 
@@ -614,9 +1266,13 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
   try {
     if (source === "nhentai") items = await browseNhentai(page, sort, lang, q, warpFetch);
     else if (source === "ehentai") items = await browseEHentai(page, sort, lang, q, warpFetch);
-    else if (source === "hitomi") items = await browseHitomi(page, sort, lang, q, redis);
+    else if (source === "hitomi") items = await browseHitomi(page, sort, lang, q);
     else if (source === "hentaifox") items = await browseHentaiFox(page, sort, lang, q, warpFetch);
     else if (source === "asmhentai") items = await browseAsmHentai(page, sort, lang, q, warpFetch);
+    else {
+      const custom = findCustomSource(source);
+      if (custom) items = await browseCustomSource(custom, page, sort, lang, q, warpFetch);
+    }
   } catch {}
 
   const out = { ok: true, source, page, items, nextPage: items.length >= 8 ? page + 1 : null };
@@ -627,21 +1283,23 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
 export async function handleArtSearch(queryObj, redis, warpFetch) {
   const q = String(queryObj?.q || "").trim();
   const lang = String(queryObj?.lang || "all").toLowerCase().trim();
-  const rawSources = String(queryObj?.sources || "nhentai,ehentai,hitomi,hentaifox,asmhentai")
+  const catalog = getArtSourcesCatalog(false);
+  const rawSources = String(queryObj?.sources || catalog.map((c) => c.id).join(","))
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter((s) => ART_SOURCES_CATALOG.some((c) => c.id === s));
-  const sources = rawSources.length > 0 ? rawSources : ART_SOURCES_CATALOG.map((c) => c.id);
+    .filter((s) => catalog.some((c) => c.id === s));
+  const sources = rawSources.length > 0 ? rawSources : catalog.map((c) => c.id);
 
   const groups = await Promise.all(
     sources.map(async (srcId) => {
       const res = await handleArtBrowse({ source: srcId, page: 1, sort: q ? "latest" : "popular", lang, q }, redis, warpFetch);
-      const meta = ART_SOURCES_CATALOG.find((c) => c.id === srcId);
+      const meta = catalog.find((c) => c.id === srcId);
       return {
         source: srcId,
         name: meta?.name || srcId,
         badge: meta?.badge || srcId.toUpperCase(),
         accentHex: meta?.accentHex || "#E11D48",
+        iconUrl: meta?.iconUrl || "",
         items: (res.items || []).slice(0, 12),
       };
     })
@@ -653,7 +1311,7 @@ export async function handleArtDetail(queryObj, redis, warpFetch) {
   const source = String(queryObj?.source || "nhentai").toLowerCase().trim();
   const id = String(queryObj?.id || "").trim();
   if (!id) return { ok: false, error: "missing_id" };
-  const cacheKey = `art:d:v2:${source}:${id}`;
+  const cacheKey = `art:d:v3:${source}:${id}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 
@@ -664,6 +1322,10 @@ export async function handleArtDetail(queryObj, redis, warpFetch) {
     else if (source === "hitomi") detail = await detailHitomi(id);
     else if (source === "hentaifox") detail = await detailHentaiFox(id, warpFetch);
     else if (source === "asmhentai") detail = await detailAsmHentai(id, warpFetch);
+    else {
+      const custom = findCustomSource(source);
+      if (custom) detail = await detailCustomSource(custom, id, warpFetch);
+    }
   } catch {}
 
   if (!detail) return { ok: false, error: "not_found" };
