@@ -1595,6 +1595,27 @@ app.get("/vps/art/detail", async (req, res) => {
   const out = await handleArtDetail(req.query, redis, warpFetch);
   res.status(out.ok ? 200 : 404).json(out);
 });
+app.get("/vps/art/img", async (req, res) => {
+  const raw = String(req.query.url || "").trim();
+  if (!raw || !/^https?:\/\//i.test(raw) || !isSafePublicUrl(raw)) {
+    return res.status(400).end();
+  }
+  try {
+    const r = await fetch(raw, {
+      headers: { "User-Agent": "FeedFap/3.2 (https://tinytiny-license.aokifrlol.workers.dev)", Accept: "image/*,*/*;q=0.8" },
+      signal: AbortSignal.timeout(12000),
+      redirect: "follow",
+    });
+    if (!r.ok) return res.status(r.status).end();
+    const ct = r.headers.get("content-type") || "image/jpeg";
+    const buf = Buffer.from(await r.arrayBuffer());
+    res.setHeader("Content-Type", ct);
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.send(buf);
+  } catch {
+    res.status(502).end();
+  }
+});
 
 // Phase 3: Redis-Cached Public Reddit JSON Proxy (supports both r/sub AND u/user!)
 app.get("/vps/cache/reddit", async (req, res) => {

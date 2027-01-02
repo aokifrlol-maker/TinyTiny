@@ -237,7 +237,11 @@ object Rule34API {
             val vQuery = userTags
                 .filterNot { it.startsWith("-") || it.startsWith("score:") || it.startsWith("sort:") || it.startsWith("user:") }
                 .joinToString(" ")
-            val r34vPosts = applyAiClientFilter(Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = sort, page = page + 1), aiFilterMode)
+            var rawR34v = Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = sort, page = page + 1)
+            if (rawR34v.isEmpty() && (page > 0 || sort != "hot")) {
+                rawR34v = Rule34VideoAPI.fetchFeed(query = vQuery.ifEmpty { null }, sort = "hot", page = 1)
+            }
+            val r34vPosts = applyAiClientFilter(rawR34v, aiFilterMode).ifEmpty { rawR34v }
             if (r34vPosts.isNotEmpty()) {
                 val toPre = r34vPosts.take(3)
                 launch(Dispatchers.IO) {

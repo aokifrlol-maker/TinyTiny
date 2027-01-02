@@ -809,6 +809,8 @@ class FeedModel(
         try {
             var added = 0
             var attempts = 0
+            var lastRawCount = 0
+            var lastPlayableCount = 0
             val fallbackSeen = mutableListOf<Gif>()
             while (added < 8 && attempts < maxAttempts && hasMore) {
                 coroutineContext.ensureActive()
@@ -830,12 +832,23 @@ class FeedModel(
                 val pendingMedia = mutableSetOf<String>()
                 val pendingSimilarity = mutableSetOf<String>()
                 val (dedupedBatch, seenBatch) = withContext(Dispatchers.Default) {
-                    val playable = resp.posts.filter { post ->
+                    lastRawCount = resp.posts.size
+                    val strictPlayable = resp.posts.filter { post ->
                         post.hasPlayableMedia &&
                             (profileOrSearch || !SmartTasteEngine.shared.isDisliked(post)) &&
                             !(src.isDiscoverySource && UserStore.shared.isBlockedByAlgorithm(post)) &&
                             (profileOrSearch || UserStore.shared.isEligibleAdultPost(post, src))
                     }
+                    // On dedicated R34Video tab, never let algorithm/tag suppression wipe out all 23 clips
+                    val playable = if (strictPlayable.isEmpty() && resp.posts.isNotEmpty() &&
+                        src is FeedSource.Rule34 && src.subTab == Rule34SubTab.R34_VIDEO
+                    ) {
+                        resp.posts.filter { it.hasPlayableMedia && !SmartTasteEngine.shared.isDisliked(it) }
+                            .ifEmpty { resp.posts.filter { it.hasPlayableMedia } }
+                    } else {
+                        strictPlayable
+                    }
+                    lastPlayableCount = playable.size
                     val batch = mutableListOf<Gif>()
                     val seenLocal = mutableListOf<Gif>()
                     for (post in playable) {
@@ -997,7 +1010,10 @@ class FeedModel(
                     src.isPixivFeed -> "Couldn't load Pixiv — tap Retry."
                     src is FeedSource.Following -> "Follow creators, subreddits, or connect 𝕏 to build your Following feed."
                     else -> {
-                        LicenseManager.reportError(src.displayTitle, "Empty feed load")
+                        LicenseManager.reportError(
+                            src.displayTitle,
+                            "Empty feed load (raw=$lastRawCount playable=$lastPlayableCount seen=${fallbackSeen.size} sort=${curSort.rawValue} cursor=${afterCursor ?: "null"})"
+                        )
                         "Couldn't load ${src.displayTitle} yet. Tap Retry."
                     }
                 }

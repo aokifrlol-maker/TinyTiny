@@ -945,8 +945,8 @@ async function browseMangaDex(bp, page = 1, sort = "latest", lang = "all", query
         source: bp.id,
         title: String(title).trim(),
         artist,
-        // uploads.mangadex.org is public CDN & blocks Cloudflare Worker-to-Worker proxy (returns HTML), so serve directly!
-        coverUrl: rawCover || "",
+        // uploads.mangadex.org requires non-browser UA (FeedFap/3.2) -> stream via VPS /v1/art/img
+        coverUrl: rawCover ? `${WORKER_BASE}/v1/art/img?url=${encodeURIComponent(rawCover)}` : "",
         pages: 0,
         language: String(attrs.originalLanguage || "ja").slice(0, 2),
         tags,
@@ -1012,7 +1012,7 @@ async function detailMangaDex(bp, id) {
       source: bp.id,
       title: String(title).trim(),
       artist,
-      coverUrl: rawCover || (pageUrls[0] || ""),
+      coverUrl: rawCover ? `${WORKER_BASE}/v1/art/img?url=${encodeURIComponent(rawCover)}` : (pageUrls[0] || ""),
       pagesCount: pageUrls.length,
       language: String(chapters[0]?.attributes?.translatedLanguage || attrs.originalLanguage || "en").slice(0, 2),
       tags: [...new Set(tags)],
@@ -1700,7 +1700,7 @@ export async function handleArtBrowse(queryObj, redis, warpFetch) {
   const lang = String(queryObj?.lang || "all").toLowerCase().trim();
   const q = String(queryObj?.q || "").trim();
 
-  const cacheKey = `art:b:v4:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
+  const cacheKey = `art:b:v5:${source}:${sort}:${lang}:${page}:${q.toLowerCase().slice(0, 40)}`;
   const cached = await redis.get(cacheKey).catch(() => null);
   if (cached) return JSON.parse(cached);
 
