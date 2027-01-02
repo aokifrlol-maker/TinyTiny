@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -333,13 +334,19 @@ class FeedModel(
         }
     }
 
-    private fun isAllowedByForYouSources(post: Gif, fy: ForYouSourceSettings): Boolean = when {
-        post.isPixivPost -> UserStore.shared.data.value.pixivSession.let { it.isConnected && it.mixIntoForYou }
-        post.isRule34Post -> fy.includeRule34
-        post.isOnlyFansPost -> fy.includeOnlyFans
-        post.isXPost -> fy.includeX
-        post.isLongVideoPost -> fy.includeLongVideos
-        else -> fy.includeReddit
+    private fun isAllowedByForYouSources(post: Gif, fy: ForYouSourceSettings): Boolean {
+        val pixiv = UserStore.shared.data.value.pixivSession
+        return when {
+            post.isFanboxPost -> fy.includeFanbox && pixiv.isConnected && pixiv.mixIntoForYou && pixiv.fanboxSessId.isNotEmpty()
+            post.isPixivPost -> fy.includePixiv && pixiv.isConnected && pixiv.mixIntoForYou && pixiv.phpSessId.isNotEmpty()
+            post.isEromePost -> fy.includeErome
+            post.isRule34VideoPost -> fy.includeRule34Video
+            post.isRule34Post -> fy.includeRule34
+            post.isLongVideoPost -> fy.includeLongVideos
+            post.isOnlyFansPost -> fy.includeOnlyFans
+            post.isXPost -> fy.includeX
+            else -> fy.includeReddit
+        }
     }
 
     init {
@@ -379,9 +386,10 @@ class FeedModel(
                 }
             }
         }
-        // Live-purge disabled platforms from For You whenever Settings change
+        // Live-purge disabled platforms from For You & clear snapshot whenever Settings change
         scope.launch {
-            SmartTasteEngine.shared.state.map { it.sourceSettings }.distinctUntilChanged().collect { fy ->
+            SmartTasteEngine.shared.state.map { it.sourceSettings }.distinctUntilChanged().drop(1).collect { fy ->
+                AlgoV3Engine.shared.clearInstantStartSnapshot()
                 if (source.value is FeedSource.ForYou) {
                     val cur = items.value
                     val filtered = cur.filter { isAllowedByForYouSources(it, fy) }
@@ -1277,7 +1285,7 @@ class FeedModel(
         }
     }
 
-    // Balanced For You: Phase 2 VPS /v1/foryou/v2 personal retrieval with seamless fallback to Deficit Round-Robin (DRR)
+    // Balanced For You: Run VPS /v1/foryou/v2 in parallel with all enabled live sources & blend via Deficit Round-Robin (DRR)
     private suspend fun fetchBalancedForYou(s: FeedSort, cursor: String?): GoonedFeedResponse = coroutineScope {
         val generation = loadGen
         val tasteState = SmartTasteEngine.shared.state.value
@@ -1285,33 +1293,14 @@ class FeedModel(
         val d = UserStore.shared.data.value
         val algo = d.algorithm
 
-        // Phase 2: Try VPS personal retrieval (/v1/foryou/v2, 2200ms timeout) when Algo v3 is enabled
-        val v2Def = if (AlgoV3Engine.shared.isEnabled) async {
-            AlgoV3Engine.shared.fetchForYouV2(limit = 70)
-        } else null
-        val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
-            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null } }
-        } else null
-        val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
-            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null } }
-        } else null
-
-        val v2Posts = v2Def?.await()?.filter { isAllowedByForYouSources(it, fy) } ?: emptyList()
-        if (generation != loadGen) return@coroutineScope GoonedFeedResponse()
-        if (v2Posts.size >= 12) {
-            val pixivResp = pixivDef?.await()
-            val fanboxResp = fanboxDef?.await()
-            pixivResp?.after?.let { mixPixivCursor = it }
-            fanboxResp?.after?.let { mixFanboxCursor = it }
-            val extraPixiv = ((pixivResp?.posts ?: emptyList()) + (fanboxResp?.posts ?: emptyList())).take(8)
-            val combined = (v2Posts + extraPixiv).distinctBy { it.id }
-            return@coroutineScope GoonedFeedResponse(combined, GoonedAPI.randomForYouCursor(Random.nextInt(1, 9) * 25))
-        }
-
         val redditHealthy = SourceHealthRouter.isHealthy("reddit")
         val r34Healthy = SourceHealthRouter.isHealthy("rule34video")
         val epornerHealthy = SourceHealthRouter.isHealthy("eporner")
 
+        // Phase 2: VPS personal retrieval (/v1/foryou/v2, 2200ms timeout) runs IN PARALLEL with all live sources
+        val v2Def = if (AlgoV3Engine.shared.isEnabled) async {
+            AlgoV3Engine.shared.fetchForYouV2(limit = 70)
+        } else null
         val rDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy) async {
             withTimeoutOrNull(2800L) { try { GoonedAPI.forYou(s.rawValue, after = cursor) } catch (_: Throwable) { null } }
         } else null
@@ -1342,11 +1331,18 @@ class FeedModel(
         val personalRedditDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeReddit && redditHealthy && d.redditSession.isConnected && d.redditSession.mixIntoForYou) async {
             withTimeoutOrNull(2800L) { try { RedditPersonalAPI.homeFeed(mixPersonalRedditCursor) } catch (_: Throwable) { null } }
         } else null
-        // A4: Wire includeLongVideos in For You
-        val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeLongVideos && epornerHealthy) async {
-            withTimeoutOrNull(2800L) { try { LongVideoAPI.fetchFeed(LongVideoSite.ALL, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null } }
+        val longDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if ((fy.includeLongVideos || fy.includeErome) && epornerHealthy) async {
+            val site = if (fy.includeLongVideos) LongVideoSite.ALL else LongVideoSite.EROME
+            withTimeoutOrNull(2800L) { try { LongVideoAPI.fetchFeed(site, s.rawValue, null, mixLongCursor) } catch (_: Throwable) { null } }
+        } else null
+        val pixivDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includePixiv && d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.phpSessId.isNotEmpty()) async {
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FOR_YOU, after = mixPixivCursor) } catch (_: Throwable) { null } }
+        } else null
+        val fanboxDef: kotlinx.coroutines.Deferred<GoonedFeedResponse?>? = if (fy.includeFanbox && d.pixivSession.isConnected && d.pixivSession.mixIntoForYou && d.pixivSession.fanboxSessId.isNotEmpty()) async {
+            withTimeoutOrNull(2800L) { try { PixivAPI.fetchSubTab(PixivSubTab.FANBOX, after = mixFanboxCursor) } catch (_: Throwable) { null } }
         } else null
 
+        val v2Raw = v2Def?.await() ?: emptyList()
         val rResp = rDef?.await()
         val rTaste = rTasteDef?.await() ?: emptyList()
         val ofResp = ofDef?.await()
@@ -1368,45 +1364,52 @@ class FeedModel(
 
         return@coroutineScope withContext(Dispatchers.Default) {
         fun prepBucket(list: List<Gif>?): MutableList<Gif> =
-            UserStore.shared.rankWithAlgorithm((list ?: emptyList()).filter { !UserStore.shared.isBlockedByAlgorithm(it) }).toMutableList()
+            UserStore.shared.rankWithAlgorithm(
+                (list ?: emptyList()).filter { isAllowedByForYouSources(it, fy) && !UserStore.shared.isBlockedByAlgorithm(it) }
+            ).toMutableList()
 
+        val v2Bucket = v2Raw.filter { isAllowedByForYouSources(it, fy) && !UserStore.shared.isBlockedByAlgorithm(it) }.toMutableList()
         val redditBucket = prepBucket(((rResp?.posts ?: emptyList()) + rTaste).distinctBy { it.id })
         val ofBucket = prepBucket(ofResp?.posts)
         val r34Bucket = prepBucket(r34Resp?.posts)
         val xBucket = prepBucket(xResp?.posts)
         val prBucket = prepBucket(prResp?.posts)
         val longBucket = prepBucket(longResp?.posts)
-        val pixivBucket = prepBucket(((pixivResp?.posts ?: emptyList()) + (fanboxResp?.posts ?: emptyList())).distinctBy { it.id })
+        val pixivBucket = prepBucket(pixivResp?.posts)
+        val fanboxBucket = prepBucket(fanboxResp?.posts)
 
         data class DRRBucket(val key: String, val queue: MutableList<Gif>, val weight: Double, var credit: Double = 0.0)
         val sw = tasteState.sourceWeights
         val active = listOf(
+            DRRBucket("v2", v2Bucket, 1.45),
             DRRBucket("reddit", redditBucket, maxOf(0.20, sw["reddit"] ?: 1.0)),
             DRRBucket("onlyfans", ofBucket, maxOf(0.20, sw["onlyfans"] ?: 1.0)),
             DRRBucket("x", xBucket, maxOf(0.20, sw["x"] ?: 1.0)),
             DRRBucket("rule34", r34Bucket, maxOf(0.20, sw["rule34"] ?: 0.90)),
             DRRBucket("long", longBucket, maxOf(0.20, sw["long"] ?: 0.95)),
             DRRBucket("pixiv", pixivBucket, maxOf(0.20, sw["pixiv"] ?: 0.85)),
+            DRRBucket("fanbox", fanboxBucket, maxOf(0.20, sw["pixiv"] ?: 0.80)),
             DRRBucket("reddit_personal", prBucket, 0.55)
         ).filter { it.queue.isNotEmpty() }
 
         val totalW = active.sumOf { it.weight }.coerceAtLeast(0.01)
         val mixed = mutableListOf<Gif>()
-        if (v2Posts.isNotEmpty()) mixed.addAll(v2Posts)
+        val targetCount = 54
         var guard = 0
-        while (mixed.size < 36 && active.any { it.queue.isNotEmpty() } && guard++ < 200) {
+        while (mixed.size < targetCount && active.any { it.queue.isNotEmpty() } && guard++ < 300) {
             for (b in active) {
                 if (b.queue.isEmpty()) continue
                 b.credit += (b.weight / totalW) * 1.24
                 if (b.credit >= 0.24) {
                     b.credit -= 0.24
                     mixed.add(b.queue.removeAt(0))
-                    if (mixed.size >= 36) break
+                    if (mixed.size >= targetCount) break
                 }
             }
         }
+        val finalPosts = mixed.distinctBy { it.id }.filter { isAllowedByForYouSources(it, fy) }
         val nextCursor = rResp?.after ?: GoonedAPI.randomForYouCursor(Random.nextInt(1, 9) * 25)
-        GoonedFeedResponse(mixed.distinctBy { it.id }, nextCursor)
+        GoonedFeedResponse(finalPosts, nextCursor)
         }
     }
 

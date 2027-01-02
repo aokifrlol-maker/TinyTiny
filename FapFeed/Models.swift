@@ -274,11 +274,24 @@ struct Gif: Codable, Identifiable, Hashable, Sendable {
     }
 
     var isRule34Post: Bool {
-        id.hasPrefix("r34") || (subreddit?.lowercased().contains("rule34") == true) || (sourceUrl?.contains("rule34.xxx") == true) || (sourceUrl?.contains("rule34video.com") == true)
+        id.hasPrefix("r34")
+            || id.hasPrefix("gel_")
+            || id.hasPrefix("dan_")
+            || (subreddit?.lowercased().contains("rule34") == true)
+            || (subreddit?.lowercased() == "gelbooru")
+            || (subreddit?.lowercased() == "danbooru")
+            || (sourceUrl?.contains("rule34.xxx") == true)
+            || (sourceUrl?.contains("rule34video.com") == true)
     }
 
     var isRule34VideoPost: Bool {
         id.hasPrefix("r34v_") || (subreddit?.lowercased() == "rule34video.com") || (sourceUrl?.contains("rule34video.com") == true)
+    }
+
+    var isEromePost: Bool {
+        id.hasPrefix("lv_er_")
+            || (subreddit?.lowercased() == "erome")
+            || (sourceUrl?.lowercased().contains("erome.com") == true)
     }
 
     var isOnlyFansPost: Bool {
@@ -287,6 +300,12 @@ struct Gif: Codable, Identifiable, Hashable, Sendable {
 
     var isLongVideoPost: Bool {
         id.hasPrefix("lv_")
+    }
+
+    var isFanboxPost: Bool {
+        id.hasPrefix("fanbox_")
+            || (subreddit?.lowercased() == "fanbox")
+            || (sourceUrl?.lowercased().contains("fanbox.cc") == true)
     }
 
     var isPixivPost: Bool {
@@ -334,7 +353,7 @@ struct Gif: Codable, Identifiable, Hashable, Sendable {
         return !remoteOrLocalVideoURLs(hd: true).isEmpty || imageURL != nil
     }
 
-    private static func isPlayableVideoURLString(_ s: String) -> Bool {
+    static func isPlayableVideoURLString(_ s: String) -> Bool {
         let lower = s.lowercased()
         let pathExt = URL(string: s)?.pathExtension.lowercased() ?? ""
         if ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic"].contains(pathExt) {

@@ -45,7 +45,7 @@ export function decodeClipVecB64(b64) {
 }
 
 export function cosineSimilarityInt8(a, b) {
-  if (!a || !b || a.length !== b.length || a.length === 0) return 0;
+  if (!a || !b || a.length === 0 || b.length === 0 || a.length !== b.length) return 0;
   let dot = 0;
   let na = 0;
   let nb = 0;
@@ -57,7 +57,8 @@ export function cosineSimilarityInt8(a, b) {
     nb += bv * bv;
   }
   if (na === 0 || nb === 0) return 0;
-  return dot / (Math.sqrt(na) * Math.sqrt(nb));
+  const sim = dot / (Math.sqrt(na) * Math.sqrt(nb));
+  return Number.isFinite(sim) ? sim : 0;
 }
 
 // ============================================================================
@@ -98,6 +99,24 @@ const TAG_SCRAPE_LOCK_SEC = 15 * 60;
 
 const CRAWL_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const REDDIT_APP_UA = "android:com.feedfap.app:v3.2 (by /u/feedfap_client)";
+const BOORU_APP_UA = "FeedFap/3.2";
+
+const ALL_VPS_SOURCES = ["r34", "r34video", "reddit", "erome", "redgifs"];
+const SOURCE_ALIAS_MAP = {
+  r34: "r34",
+  rule34: "r34",
+  r34video: "r34video",
+  rule34video: "r34video",
+  reddit: "reddit",
+  redgifs: "redgifs",
+  erome: "erome",
+};
+
+function normalizeSourceKey(raw) {
+  const k = String(raw || "").trim().toLowerCase();
+  return SOURCE_ALIAS_MAP[k] || null;
+}
 
 // In-memory vector index for <10ms Channel D (Visual CLIP Neighbors)
 // Map<id, { id, vec: Int8Array, dhash: string|null, source: string, author: string, tags: string[], createdAt: number }>
@@ -287,8 +306,9 @@ function indexMemVec(post) {
   memVecIndex.set(post.id, {
     id: post.id,
     vec,
+    dim: vec.length,
     dhash: post.dhash || null,
-    source: post.source,
+    source: normalizeSourceKey(post.source) || String(post.source || "").toLowerCase(),
     author: normCreator(post.author),
     tags: [...(post.tags || []), ...(post.styleTags || [])],
     createdAt: post.createdAt || 0,
@@ -393,36 +413,152 @@ const REDDIT_SEED_SUBS = [
   "boobs", "ass", "pawg", "nsfwhardcore", "collegesluts",
 ];
 
-async function crawlRule34(tagQuery, limit, warpFetch) {
+export async function crawlRule34(tagQuery, limit, warpFetch) {
   const items = [];
-  const tagsParam = tagQuery ? encodeURIComponent(tagQuery) : "sort:score:desc";
-  const urls = [
-    `https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=${limit}&tags=${tagsParam}`,
-    `https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=${limit}&tags=${tagsParam}`,
-  ];
-  for (const u of urls) {
+  const safeLimit = clamp(Number(limit) || 20, 1, 50);
+  const cleanQuery = String(tagQuery || "").trim();
+  const tagsParam = cleanQuery ? encodeURIComponent(cleanQuery) : "sort:score:desc";
+
+  // 1. Official Rule34.xxx API if credentials are configured in environment
+  const r34ApiKey = String(process.env.R34_API_KEY || "").trim();
+  const r34UserId = String(process.env.R34_USER_ID || "").trim();
+  if (r34ApiKey && r34UserId) {
     try {
-      const r = await warpFetch(u, {
-        headers: { "User-Agent": CRAWL_UA, Accept: "application/json" },
+      const authUrl = `https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=${safeLimit}&tags=${tagsParam}&api_key=${encodeURIComponent(r34ApiKey)}&user_id=${encodeURIComponent(r34UserId)}`;
+      const r = await warpFetch(authUrl, {
+        headers: { "User-Agent": BOORU_APP_UA, Accept: "application/json" },
+        timeoutMs: 8000,
+      });
+      if (r?.ok) {
+        const data = await r.json();
+        const arr = Array.isArray(data) ? data : Array.isArray(data?.post) ? data.post : [];
+        for (const p of arr) {
+          const fileUrl = String(p.file_url || "").trim();
+          if (!fileUrl) continue;
+          const isVid = /\.(mp4|webm)(\?|$)/i.test(fileUrl);
+          const tagList = String(p.tags || "")
+            .split(/\s+/)
+            .map(normTag)
+            .filter((t) => t.length >= 2)
+            .slice(0, 18);
+          const creator = p.owner || tagList.find((t) => t.startsWith("artist:"))?.slice(7) || null;
+          items.push({
+            id: `r34_${p.id}`,
+            title: tagList.slice(0, 4).join(" ") || "Rule34",
+            url: fileUrl,
+            videoUrl: isVid ? fileUrl : null,
+            posterUrl: p.sample_url || p.preview_url || fileUrl,
+            thumbUrl: p.preview_url || p.sample_url || fileUrl,
+            width: Number(p.width) || 0,
+            height: Number(p.height) || 0,
+            duration: isVid ? 12 : 0,
+            author: creator,
+            subreddit: "Rule34",
+            source: "r34",
+            tags: tagList,
+            score: Number(p.score) || 0,
+            createdAt: Number(p.change) || Math.floor(Date.now() / 1000),
+            mediaType: isVid ? "video" : /\.gif(\?|$)/i.test(fileUrl) ? "gif" : "image",
+          });
+        }
+        if (items.length > 0) return items;
+      }
+    } catch {}
+  }
+
+  // 2. Danbooru public JSON API (no auth required, max 2 tags per anonymous query)
+  try {
+    const danTagTokens = cleanQuery
+      ? cleanQuery.split(/\s+/).map(normTag).filter(Boolean).slice(0, 2)
+      : ["rating:explicit"];
+    const danUrl = `https://danbooru.donmai.us/posts.json?limit=${safeLimit}&tags=${encodeURIComponent(danTagTokens.join(" "))}`;
+    const r = await warpFetch(danUrl, {
+      headers: { "User-Agent": BOORU_APP_UA, Accept: "application/json" },
+      timeoutMs: 8000,
+    });
+    if (r?.ok) {
+      const arr = await r.json();
+      if (Array.isArray(arr)) {
+        for (const p of arr) {
+          const fileUrl = String(p.file_url || p.large_file_url || "").trim();
+          if (!fileUrl || !/^https?:\/\//i.test(fileUrl)) continue;
+          if (/\.zip(\?|$)/i.test(fileUrl) || String(p.file_ext || "").toLowerCase() === "zip") continue;
+          const isVid = /\.(mp4|webm)(\?|$)/i.test(fileUrl);
+          const rawTags = [
+            p.tag_string_character,
+            p.tag_string_copyright,
+            p.tag_string_general,
+            p.tag_string,
+          ]
+            .filter(Boolean)
+            .join(" ");
+          const tagList = Array.from(
+            new Set(
+              rawTags
+                .split(/\s+/)
+                .map(normTag)
+                .filter((t) => t.length >= 2)
+            )
+          ).slice(0, 18);
+          const artist = String(p.tag_string_artist || "").trim().split(/\s+/)[0] || null;
+          const createdTs = p.created_at ? Math.floor(Date.parse(p.created_at) / 1000) : 0;
+          const poster = String(p.preview_file_url || p.large_file_url || fileUrl).trim();
+          items.push({
+            id: `r34_db_${p.id}`,
+            title: tagList.slice(0, 4).join(" ") || "Rule34",
+            url: fileUrl,
+            videoUrl: isVid ? fileUrl : null,
+            posterUrl: poster,
+            thumbUrl: String(p.preview_file_url || poster).trim(),
+            width: Number(p.image_width) || 0,
+            height: Number(p.image_height) || 0,
+            duration: isVid ? 12 : 0,
+            author: artist,
+            subreddit: "Rule34",
+            source: "r34",
+            tags: tagList,
+            score: Number(p.score) || 0,
+            createdAt: Number.isFinite(createdTs) && createdTs > 0 ? createdTs : Math.floor(Date.now() / 1000),
+            mediaType: isVid ? "video" : /\.gif(\?|$)/i.test(fileUrl) ? "gif" : "image",
+          });
+        }
+        if (items.length > 0) return items;
+      }
+    }
+  } catch {}
+
+  // 3. Fallback booru JSON APIs (yande.re, hypnohub.net)
+  const fallbackUrls = [
+    {
+      prefix: "yd",
+      url: `https://yande.re/post.json?limit=${safeLimit}${cleanQuery ? `&tags=${encodeURIComponent(cleanQuery)}` : ""}`,
+    },
+    {
+      prefix: "hh",
+      url: `https://hypnohub.net/index.php?page=dapi&s=post&q=index&json=1&limit=${safeLimit}${cleanQuery ? `&tags=${encodeURIComponent(cleanQuery)}` : ""}`,
+    },
+  ];
+  for (const fb of fallbackUrls) {
+    try {
+      const r = await warpFetch(fb.url, {
+        headers: { "User-Agent": BOORU_APP_UA, Accept: "application/json" },
         timeoutMs: 8000,
       });
       if (!r?.ok) continue;
       const data = await r.json();
       const arr = Array.isArray(data) ? data : Array.isArray(data?.post) ? data.post : [];
       if (!arr.length) continue;
-      const isGel = u.includes("gelbooru.com");
       for (const p of arr) {
-        const fileUrl = String(p.file_url || "").trim();
-        if (!fileUrl) continue;
+        const fileUrl = String(p.file_url || p.sample_url || "").trim();
+        if (!fileUrl || !/^https?:\/\//i.test(fileUrl)) continue;
         const isVid = /\.(mp4|webm)(\?|$)/i.test(fileUrl);
         const tagList = String(p.tags || "")
           .split(/\s+/)
           .map(normTag)
           .filter((t) => t.length >= 2)
           .slice(0, 18);
-        const creator = p.owner || tagList.find((t) => t.startsWith("artist:"))?.slice(7) || null;
         items.push({
-          id: `${isGel ? "gel" : "r34"}_${p.id}`,
+          id: `${fb.prefix}_${p.id}`,
           title: tagList.slice(0, 4).join(" ") || "Rule34",
           url: fileUrl,
           videoUrl: isVid ? fileUrl : null,
@@ -431,12 +567,12 @@ async function crawlRule34(tagQuery, limit, warpFetch) {
           width: Number(p.width) || 0,
           height: Number(p.height) || 0,
           duration: isVid ? 12 : 0,
-          author: creator,
-          subreddit: isGel ? "Gelbooru" : "Rule34",
+          author: p.author || p.owner || null,
+          subreddit: "Rule34",
           source: "r34",
           tags: tagList,
           score: Number(p.score) || 0,
-          createdAt: Number(p.change) || Math.floor(Date.now() / 1000),
+          createdAt: Number(p.created_at || p.change || p.created) || Math.floor(Date.now() / 1000),
           mediaType: isVid ? "video" : /\.gif(\?|$)/i.test(fileUrl) ? "gif" : "image",
         });
       }
@@ -508,53 +644,86 @@ async function crawlRule34Video(query, warpFetch) {
   return items;
 }
 
-async function crawlReddit(sub, warpFetch) {
+export async function crawlReddit(sub, warpFetch) {
   const items = [];
-  try {
-    const target = `https://www.reddit.com/r/${encodeURIComponent(sub)}/hot.json?limit=20&raw_json=1&include_over_18=on`;
-    const r = await warpFetch(target, {
-      headers: { "User-Agent": CRAWL_UA, Accept: "application/json" },
-      timeoutMs: 9000,
-    });
-    if (!r?.ok) return items;
-    const data = await r.json();
-    const children = data?.data?.children || [];
-    for (const c of children) {
-      const p = c?.data;
-      if (!p || p.stickied || p.is_self) continue;
-      const redditVid = p.secure_media?.reddit_video?.fallback_url || p.media?.reddit_video?.fallback_url || null;
-      const previewImg = p.preview?.images?.[0]?.source?.url || p.thumbnail || "";
-      const rawUrl = String(p.url_overridden_by_dest || p.url || "").trim();
-      const isImg = /\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(rawUrl);
-      const isVid = Boolean(redditVid) || /\.(mp4|webm|gifv)(\?|$)/i.test(rawUrl) || rawUrl.includes("redgifs.com");
-      if (!isImg && !isVid) continue;
-      const videoUrl = redditVid || (/\.(mp4|webm)(\?|$)/i.test(rawUrl) ? rawUrl : null);
-      const poster = previewImg.startsWith("http") ? previewImg : isImg ? rawUrl : "";
-      if (!poster && !videoUrl) continue;
-      const tags = [
-        normTag(p.subreddit || sub),
-        ...(p.link_flair_text ? [normTag(p.link_flair_text)] : []),
-      ].filter(Boolean);
-      items.push({
-        id: `rd_${p.id}`,
-        title: String(p.title || "").trim().slice(0, 160),
-        url: videoUrl || rawUrl,
-        videoUrl,
-        posterUrl: poster || rawUrl,
-        thumbUrl: poster || rawUrl,
-        width: Number(p.preview?.images?.[0]?.source?.width) || 0,
-        height: Number(p.preview?.images?.[0]?.source?.height) || 0,
-        duration: Number(p.secure_media?.reddit_video?.duration) || (videoUrl ? 12 : 0),
-        author: p.author && p.author !== "[deleted]" ? p.author : null,
-        subreddit: p.subreddit || sub,
-        source: "reddit",
-        tags,
-        score: Number(p.score) || 0,
-        createdAt: Number(p.created_utc) || Math.floor(Date.now() / 1000),
-        mediaType: videoUrl ? "video" : /\.gif(\?|$)/i.test(rawUrl) ? "gif" : "image",
+  const encodedSub = encodeURIComponent(sub);
+  const attempts = [
+    {
+      url: `https://old.reddit.com/r/${encodedSub}/hot.json?limit=25&raw_json=1&include_over_18=on`,
+      ua: REDDIT_APP_UA,
+    },
+    {
+      url: `https://www.reddit.com/r/${encodedSub}/hot.json?limit=25&raw_json=1&include_over_18=on`,
+      ua: REDDIT_APP_UA,
+    },
+    {
+      url: `https://www.reddit.com/r/${encodedSub}/hot.json?limit=25&raw_json=1&include_over_18=on`,
+      ua: CRAWL_UA,
+    },
+  ];
+
+  let data = null;
+  for (const attempt of attempts) {
+    try {
+      const r = await warpFetch(attempt.url, {
+        headers: { "User-Agent": attempt.ua, Accept: "application/json" },
+        timeoutMs: 9000,
       });
+      if (!r?.ok) continue;
+      const parsed = await r.json();
+      if (Array.isArray(parsed?.data?.children) && parsed.data.children.length > 0) {
+        data = parsed;
+        break;
+      }
+    } catch {}
+  }
+  if (!data) return items;
+
+  const children = data?.data?.children || [];
+  for (const c of children) {
+    const p = c?.data;
+    if (!p || p.stickied || p.is_self) continue;
+    const redditVid = p.secure_media?.reddit_video?.fallback_url || p.media?.reddit_video?.fallback_url || null;
+    const previewImg = p.preview?.images?.[0]?.source?.url || p.thumbnail || "";
+    const rawUrl = String(p.url_overridden_by_dest || p.url || "").trim();
+
+    // Skip redgifs.com watch-page links without a direct MP4 videoUrl (crawlRedgifs supplies direct MP4s)
+    if (/redgifs\.com/i.test(rawUrl) && !redditVid && !/\.(mp4|webm)(\?|$)/i.test(rawUrl)) {
+      continue;
     }
-  } catch {}
+
+    const resolvedUrl = /\.gifv(\?|$)/i.test(rawUrl)
+      ? rawUrl.replace(/\.gifv(\?.*)?$/i, ".mp4$1")
+      : rawUrl;
+    const isImg = /\.(jpg|jpeg|png|webp|gif)(\?|$)/i.test(resolvedUrl);
+    const videoUrl = redditVid || (/\.(mp4|webm)(\?|$)/i.test(resolvedUrl) ? resolvedUrl : null);
+    if (!isImg && !videoUrl) continue;
+
+    const poster = previewImg.startsWith("http") ? previewImg : isImg ? resolvedUrl : "";
+    if (!poster && !videoUrl) continue;
+    const tags = [
+      normTag(p.subreddit || sub),
+      ...(p.link_flair_text ? [normTag(p.link_flair_text)] : []),
+    ].filter(Boolean);
+    items.push({
+      id: `rd_${p.id}`,
+      title: String(p.title || "").trim().slice(0, 160),
+      url: videoUrl || resolvedUrl,
+      videoUrl,
+      posterUrl: poster || resolvedUrl,
+      thumbUrl: poster || resolvedUrl,
+      width: Number(p.preview?.images?.[0]?.source?.width) || 0,
+      height: Number(p.preview?.images?.[0]?.source?.height) || 0,
+      duration: Number(p.secure_media?.reddit_video?.duration) || (videoUrl ? 12 : 0),
+      author: p.author && p.author !== "[deleted]" ? p.author : null,
+      subreddit: p.subreddit || sub,
+      source: "reddit",
+      tags,
+      score: Number(p.score) || 0,
+      createdAt: Number(p.created_utc) || Math.floor(Date.now() / 1000),
+      mediaType: videoUrl ? "video" : /\.gif(\?|$)/i.test(resolvedUrl) ? "gif" : "image",
+    });
+  }
   return items;
 }
 
@@ -614,10 +783,10 @@ async function crawlErome(query, warpFetch, parseEromeHtmlToPosts) {
   return items;
 }
 
-async function crawlRedgifs(query, redis, warpFetch) {
+export async function crawlRedgifs(query, redis, warpFetch) {
   const items = [];
-  try {
-    let token = await redis?.get?.("redgifs:token:v1").catch(() => null);
+  async function getToken(forceRefresh = false) {
+    let token = forceRefresh ? null : await redis?.get?.("redgifs:token:v1").catch(() => null);
     if (!token) {
       const tr = await warpFetch("https://api.redgifs.com/v2/auth/temporary", {
         headers: { "User-Agent": CRAWL_UA },
@@ -631,43 +800,70 @@ async function crawlRedgifs(query, redis, warpFetch) {
         }
       }
     }
+    return token;
+  }
+
+  try {
+    let token = await getToken(false);
     if (!token) return items;
-    const endpoint = query
-      ? `https://api.redgifs.com/v2/gifs/search?search_text=${encodeURIComponent(query)}&order=trending&count=20`
-      : "https://api.redgifs.com/v2/gifs/search?order=trending&count=24";
-    const gr = await warpFetch(endpoint, {
-      headers: {
-        "User-Agent": CRAWL_UA,
-        Authorization: `Bearer ${token}`,
-        Referer: "https://www.redgifs.com/",
-      },
-      timeoutMs: 8000,
-    });
-    if (!gr?.ok) return items;
-    const gd = await gr.json();
-    const gifs = Array.isArray(gd?.gifs) ? gd.gifs : [];
-    for (const g of gifs) {
-      const hd = g?.urls?.hd || g?.urls?.sd || null;
-      const poster = g?.urls?.poster || g?.urls?.thumbnail || "";
-      if (!hd) continue;
-      items.push({
-        id: `rg_${g.id}`,
-        title: (Array.isArray(g.tags) ? g.tags.slice(0, 4).join(" ") : "") || "RedGIFs",
-        url: hd,
-        videoUrl: hd,
-        posterUrl: poster,
-        thumbUrl: g?.urls?.thumbnail || poster,
-        width: Number(g.width) || 720,
-        height: Number(g.height) || 1280,
-        duration: Math.round(Number(g.duration) || 10),
-        author: g.userName || null,
-        subreddit: "RedGIFs",
-        source: "redgifs",
-        tags: Array.isArray(g.tags) ? g.tags.map(normTag).filter(Boolean).slice(0, 14) : [],
-        score: Number(g.likes) || Number(g.views) || 0,
-        createdAt: Number(g.createDate) || Math.floor(Date.now() / 1000),
-        mediaType: "video",
+
+    const cleanQuery = String(query || "").trim();
+    const endpoints = cleanQuery
+      ? [`https://api.redgifs.com/v2/gifs/search?search_text=${encodeURIComponent(cleanQuery)}&order=trending&count=20`]
+      : [
+          "https://api.redgifs.com/v2/feeds/trending/popular?count=24",
+          "https://api.redgifs.com/v2/gifs/search?search_text=trending&order=trending&count=24",
+        ];
+
+    for (const endpoint of endpoints) {
+      let gr = await warpFetch(endpoint, {
+        headers: {
+          "User-Agent": CRAWL_UA,
+          Authorization: `Bearer ${token}`,
+          Referer: "https://www.redgifs.com/",
+        },
+        timeoutMs: 8000,
       });
+      if (gr?.status === 401) {
+        token = await getToken(true);
+        if (!token) return items;
+        gr = await warpFetch(endpoint, {
+          headers: {
+            "User-Agent": CRAWL_UA,
+            Authorization: `Bearer ${token}`,
+            Referer: "https://www.redgifs.com/",
+          },
+          timeoutMs: 8000,
+        });
+      }
+      if (!gr?.ok) continue;
+      const gd = await gr.json();
+      const gifs = Array.isArray(gd?.gifs) ? gd.gifs : [];
+      for (const g of gifs) {
+        const hd = String(g?.urls?.hd || g?.urls?.sd || "").trim();
+        if (!hd || !/^https?:\/\//i.test(hd)) continue;
+        const poster = String(g?.urls?.poster || g?.urls?.thumbnail || "").trim();
+        const thumb = String(g?.urls?.thumbnail || poster).trim();
+        items.push({
+          id: `rg_${g.id}`,
+          title: (Array.isArray(g.tags) ? g.tags.slice(0, 4).join(" ") : "") || "RedGIFs",
+          url: hd,
+          videoUrl: hd,
+          posterUrl: poster || hd,
+          thumbUrl: thumb || poster || hd,
+          width: Number(g.width) || 720,
+          height: Number(g.height) || 1280,
+          duration: Math.round(Number(g.duration) || 10),
+          author: g.userName || null,
+          subreddit: "RedGIFs",
+          source: "redgifs",
+          tags: Array.isArray(g.tags) ? g.tags.map(normTag).filter(Boolean).slice(0, 14) : [],
+          score: Number(g.likes) || Number(g.views) || 0,
+          createdAt: Number(g.createDate) || Math.floor(Date.now() / 1000),
+          mediaType: "video",
+        });
+      }
+      if (items.length > 0) break;
     }
   } catch {}
   return items;
@@ -855,7 +1051,53 @@ export async function handleForYouV2(body, redis, deps = {}) {
   const limit = clamp(Number(body?.limit) || 72, 20, 100);
   const algoCfg = body?.algoConfig && typeof body.algoConfig === "object" ? body.algoConfig : {};
 
-  // 90s digest cache (anonymous hash, no user ID)
+  // Strict Source Allowlist: parse body.sources before cache or retrieval
+  const hasSourcesParam =
+    body?.sources !== null &&
+    body?.sources !== undefined &&
+    typeof body?.sources === "object" &&
+    !Array.isArray(body?.sources);
+  const sourcesMap = hasSourcesParam ? body.sources : {};
+  const enabledSourceWeights = new Map();
+  if (hasSourcesParam) {
+    for (const [rawKey, rawWeight] of Object.entries(sourcesMap)) {
+      const w = Number(rawWeight);
+      if (!Number.isFinite(w) || w <= 0) continue;
+      const canonical = normalizeSourceKey(rawKey);
+      if (!canonical) continue;
+      enabledSourceWeights.set(canonical, Math.max(enabledSourceWeights.get(canonical) || 0, w));
+    }
+  }
+  const allowedSourcesSet = hasSourcesParam
+    ? new Set(enabledSourceWeights.keys())
+    : new Set(ALL_VPS_SOURCES);
+
+  if (hasSourcesParam && allowedSourcesSet.size === 0) {
+    let poolSize = memVecIndex.size;
+    try {
+      if (typeof redis?.zcard === "function") {
+        poolSize = Math.max(poolSize, Number(await redis.zcard("fy:pool:recent")) || 0);
+      }
+    } catch {}
+    return {
+      ok: true,
+      posts: [],
+      meta: {
+        poolSize,
+        channels: {},
+        elapsedMs: Date.now() - startedAt,
+      },
+    };
+  }
+
+  const activeSources = hasSourcesParam
+    ? Array.from(enabledSourceWeights.entries())
+        .sort((a, b) => b[1] - a[1])
+        .map(([k]) => k)
+    : [...ALL_VPS_SOURCES];
+  const sortedEnabledSources = Array.from(allowedSourcesSet).sort();
+
+  // 90s digest cache (anonymous hash, no user ID; hashes FULL seenBloom + sorted enabled sources)
   const useCache = !body?.noCache && redis && typeof redis.get === "function";
   let digestCacheKey = null;
   if (useCache) {
@@ -865,15 +1107,16 @@ export async function handleForYouV2(body, redis, deps = {}) {
         tags: body?.tags || [],
         session: body?.session || [],
         creators: body?.creators || [],
-        sources: body?.sources || {},
+        sources: sourcesMap,
+        enabledSources: sortedEnabledSources,
         avoid: body?.avoid || [],
-        seenBloom: typeof body?.seenBloom === "string" ? body.seenBloom.slice(0, 128) : "",
-        centroids: Array.isArray(body?.centroids) ? body.centroids.length : 0,
+        seenBloom: typeof body?.seenBloom === "string" ? body.seenBloom : "",
+        centroids: Array.isArray(body?.centroids) ? body.centroids.slice(0, 6) : [],
         limit,
       }))
       .digest("hex")
-      .slice(0, 20);
-    digestCacheKey = `fy:digest:v1:${hash}`;
+      .slice(0, 24);
+    digestCacheKey = `fy:digest:v2:${hash}`;
     const cached = await redis.get(digestCacheKey).catch(() => null);
     if (cached) {
       try {
@@ -891,7 +1134,6 @@ export async function handleForYouV2(body, redis, deps = {}) {
   const creators = Array.from(
     new Set((Array.isArray(body?.creators) ? body.creators : []).map(normCreator).filter(Boolean))
   ).slice(0, 15);
-  const sourcesMap = body?.sources && typeof body.sources === "object" ? body.sources : {};
   const avoidRaw = Array.isArray(body?.avoid) ? body.avoid : [];
   const avoidTags = new Set(avoidRaw.map(normTag).filter(Boolean));
   const avoidCreators = new Set(avoidRaw.map(normCreator).filter(Boolean));
@@ -941,13 +1183,6 @@ export async function handleForYouV2(body, redis, deps = {}) {
     fresh: Math.max(1, Math.round(limit * freshShare)),
   };
 
-  // Source weights for exploration & fresh channels
-  const enabledSources = Object.entries(sourcesMap)
-    .filter(([, w]) => Number(w) > 0)
-    .sort((a, b) => Number(b[1]) - Number(a[1]))
-    .map(([k]) => k.toLowerCase());
-  const activeSources = enabledSources.length > 0 ? enabledSources : ["r34", "r34video", "reddit", "erome", "redgifs"];
-
   const topCoreSet = new Set(coreTags.slice(0, 6).map(([t]) => t));
   const topSessionSet = new Set(sessionTags.slice(0, 5).map(([t]) => t));
 
@@ -994,12 +1229,14 @@ export async function handleForYouV2(body, redis, deps = {}) {
       if (quotas.visual <= 0 || centroids.length === 0 || memVecIndex.size === 0) return [];
       const scored = [];
       for (const entry of memVecIndex.values()) {
+        const entrySrc = normalizeSourceKey(entry.source);
+        if (!entrySrc || !allowedSourcesSet.has(entrySrc)) continue;
         if (seenFilter && bloomHas(seenFilter, entry.id)) continue;
         if (entry.author && avoidCreators.has(entry.author)) continue;
         if (entry.tags.some((t) => avoidTags.has(t))) continue;
         let bestSim = -1;
         for (const c of centroids) {
-          if (c.length !== entry.vec.length) continue;
+          if (!c || !entry.vec || c.length !== entry.vec.length) continue;
           const sim = cosineSimilarityInt8(entry.vec, c);
           if (sim > bestSim) bestSim = sim;
         }
@@ -1020,12 +1257,20 @@ export async function handleForYouV2(body, redis, deps = {}) {
       return sets.flat();
     })(),
 
-    // Channel F: Fresh & Hot
+    // Channel F: Fresh & Hot (pulls per-source sets for enabled sources + global recent so single-source filters never starve)
     fresh: (async () => {
       try {
+        const out = [];
+        const perSrc = Math.max(12, Math.ceil((limit * 2) / Math.max(1, activeSources.length)));
+        const srcLists = await Promise.all(
+          activeSources.map((src) => sampleSetMembers(redis, `fy:pool:src:${src}`, perSrc))
+        );
+        for (const list of srcLists) out.push(...list);
         if (typeof redis.zrevrange === "function") {
-          return await redis.zrevrange("fy:pool:recent", 0, Math.max(60, limit * 2));
+          const recent = await redis.zrevrange("fy:pool:recent", 0, Math.max(60, limit * 2));
+          out.push(...recent);
         }
+        return out;
       } catch {}
       return [];
     })(),
@@ -1063,6 +1308,8 @@ export async function handleForYouV2(body, redis, deps = {}) {
 
   function isAllowedAndUnique(post, requireNovelty = false) {
     if (!post || !post.id) return false;
+    const postSrc = normalizeSourceKey(post.source);
+    if (!postSrc || !allowedSourcesSet.has(postSrc)) return false;
     if (acceptedIds.has(post.id)) return false;
 
     // Bloom filter check on ID and normalized media URL

@@ -149,13 +149,17 @@ struct AlgoV3BloomFilter: Sendable {
 
     init(keys: [String]) {
         var buf = [UInt8](repeating: 0, count: Self.byteCount)
-        for key in keys where !key.isEmpty {
-            let h1 = Self.fnv1a32(key) & Self.bitMask
-            let h2 = Self.djb2(key) & Self.bitMask
-            let h3 = (h1 &+ h2 &* 31) & Self.bitMask
-            Self.setBit(Int(h1), in: &buf)
-            Self.setBit(Int(h2), in: &buf)
-            Self.setBit(Int(h3), in: &buf)
+        for rawKey in keys {
+            let clean = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !clean.isEmpty else { continue }
+            let h1 = Self.fnv1a32(clean)
+            let h2 = Self.djb2(clean)
+            let b0 = h1 & Self.bitMask
+            let b1 = (h1 &+ h2) & Self.bitMask
+            let b2 = (h1 &+ (2 &* h2)) & Self.bitMask
+            Self.setBit(Int(b0), in: &buf)
+            Self.setBit(Int(b1), in: &buf)
+            Self.setBit(Int(b2), in: &buf)
         }
         self.bytes = buf
     }
@@ -362,6 +366,7 @@ actor AlgoV3Engine {
     private var saveTask: Task<Void, Never>?
     private var lastResurfaceCounter: Int = 0
     private var isIncognito: Bool = false
+    private let isoFormatter = ISO8601DateFormatter()
 
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -377,7 +382,7 @@ actor AlgoV3Engine {
 
     private static var snapshotFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("gooned_algo_v3_snapshot.json")
+        return base.appendingPathComponent("gooned_algo_v3_snapshot_v2.json")
     }
 
     private init() {
@@ -453,6 +458,10 @@ actor AlgoV3Engine {
         return decoded
     }
 
+    func clearInstantSnapshot() {
+        try? FileManager.default.removeItem(at: Self.snapshotFileURL)
+    }
+
     // MARK: - Wall-Clock Multi-Half-Life Decay
 
     private func applyDecayIfNeeded(now: TimeInterval = Date().timeIntervalSince1970) {
@@ -507,13 +516,14 @@ actor AlgoV3Engine {
     // MARK: - Helpers (Source, Creator, Format, Style, Time of Day)
 
     nonisolated static func sourceKey(for post: Gif) -> String {
+        if post.isFanboxPost { return "fanbox" }
+        if post.isPixivPost { return "pixiv" }
+        if post.isEromePost { return "erome" }
         if post.isRule34VideoPost { return "r34video" }
         if post.isRule34Post { return "r34" }
-        if post.id.hasPrefix("lv_er_") { return "erome" }
         if post.isLongVideoPost { return "long" }
         if post.isOnlyFansPost { return "onlyfans" }
         if post.isXPost { return "x" }
-        if post.isPixivPost { return "pixiv" }
         return "reddit"
     }
 
@@ -1076,6 +1086,50 @@ actor AlgoV3Engine {
 
     // MARK: - Phase 2: Backend Retrieval (`POST /v1/foryou/v2`)
 
+    private struct ForYouV2Post: Decodable, Sendable {
+        let id: String
+        let title: String?
+        let url: String?
+        let videoUrl: String?
+        let mediaUrl: String?
+        let muxedUrl: String?
+        let muxedUrlHd: String?
+        let hlsUrl: String?
+        let posterUrl: String?
+        let thumbUrl: String?
+        let thumbnailUrl: String?
+        let sourceUrl: String?
+        let permalink: String?
+        let width: Int?
+        let height: Int?
+        let duration: Double?
+        let author: String?
+        let subreddit: String?
+        let source: String?
+        let tags: [String]?
+        let score: Int?
+        let upvotes: Int?
+        let createdAt: Double?
+        let createdUtc: String?
+        let clipVec: String?
+        let dhash: String?
+        let styleTags: [String]?
+        let mediaType: String?
+        let channel: String?
+        let retrievalChannel: String?
+    }
+
+    private struct ForYouV2Response: Decodable, Sendable {
+        let posts: [ForYouV2Post]
+
+        enum CodingKeys: String, CodingKey { case posts }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            posts = ((try? c.decode([Lossy<ForYouV2Post>].self, forKey: .posts)) ?? []).compactMap { $0.value }
+        }
+    }
+
     func fetchForYouV2(
         seenKeys: [String],
         pinnedTags: [String],
@@ -1118,17 +1172,24 @@ actor AlgoV3Engine {
             .map(\.key)
 
         // Normalized enabled sources
-        let candidateSources = ["x", "reddit", "r34", "r34video", "erome"]
+        let candidateSources = ["x", "reddit", "redgifs", "r34", "r34video", "erome"]
         var srcWeights: [String: Double] = [:]
         var srcSum = 0.0
-        for s in candidateSources where enabledSources[s] ?? true {
-            let w = max(0.05, state.sourceWeights[s] ?? 0.8)
+        for s in candidateSources {
+            let isEnabled: Bool
+            if s == "redgifs" {
+                isEnabled = enabledSources["redgifs"] ?? enabledSources["reddit"] ?? false
+            } else {
+                isEnabled = enabledSources[s] ?? false
+            }
+            guard isEnabled else { continue }
+            let weightKey = (s == "redgifs") ? "reddit" : s
+            let w = max(0.05, state.sourceWeights[weightKey] ?? 0.8)
             srcWeights[s] = w
             srcSum += w
         }
-        if srcSum > 0 {
-            for k in srcWeights.keys { srcWeights[k] = (srcWeights[k] ?? 0) / srcSum }
-        }
+        guard srcSum > 0 else { return nil }
+        for k in srcWeights.keys { srcWeights[k] = (srcWeights[k] ?? 0) / srcSum }
 
         // Format summary
         let formatDict: [String: Double] = [
@@ -1175,9 +1236,72 @@ actor AlgoV3Engine {
         do {
             let (data, resp) = try await urlSession.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-            let decoded = try JSONDecoder().decode(GoonedFeedResponse.self, from: data)
+            let decoded = try JSONDecoder().decode(ForYouV2Response.self, from: data)
             guard !decoded.posts.isEmpty else { return nil }
-            return decoded.posts
+
+            var mapped: [Gif] = []
+            mapped.reserveCapacity(decoded.posts.count)
+            for post in decoded.posts {
+                let srcLower = (post.source ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let isLazyResolver = srcLower == "r34video"
+                    || post.id.hasPrefix("r34v_")
+                    || srcLower == "erome"
+                    || post.id.hasPrefix("lv_er_")
+
+                let mediaUrl: String?
+                let muxedUrl: String?
+                let muxedUrlHd: String?
+                let hlsUrl: String?
+                let sourceUrl: String?
+                let permalink: String?
+
+                if isLazyResolver {
+                    mediaUrl = nil
+                    muxedUrl = nil
+                    muxedUrlHd = nil
+                    hlsUrl = nil
+                    sourceUrl = post.sourceUrl ?? post.url
+                    permalink = post.permalink ?? post.url
+                } else {
+                    let isDirectVideo = post.videoUrl.map { Gif.isPlayableVideoURLString($0) } ?? false
+                    mediaUrl = post.mediaUrl ?? post.videoUrl ?? post.url
+                    muxedUrl = post.muxedUrl ?? (isDirectVideo ? post.videoUrl : nil)
+                    muxedUrlHd = post.muxedUrlHd ?? (isDirectVideo && !(post.videoUrl?.contains("v.redd.it") ?? false) ? post.videoUrl : nil)
+                    hlsUrl = post.hlsUrl ?? (post.videoUrl?.lowercased().contains(".m3u8") == true ? post.videoUrl : nil)
+                    sourceUrl = post.sourceUrl ?? post.url
+                    permalink = post.permalink ?? post.url
+                }
+
+                let gif = Gif(
+                    id: post.id,
+                    title: post.title,
+                    author: post.author,
+                    subreddit: post.subreddit,
+                    upvotes: post.upvotes ?? post.score,
+                    duration: (post.duration ?? 0) > 0 ? post.duration : nil,
+                    width: (post.width ?? 0) > 0 ? post.width : nil,
+                    height: (post.height ?? 0) > 0 ? post.height : nil,
+                    mediaType: post.mediaType,
+                    mediaUrl: mediaUrl,
+                    muxedUrl: muxedUrl,
+                    muxedUrlHd: muxedUrlHd,
+                    hlsUrl: hlsUrl,
+                    posterUrl: post.posterUrl ?? post.thumbUrl ?? post.thumbnailUrl,
+                    thumbnailUrl: post.thumbnailUrl ?? post.thumbUrl ?? post.posterUrl,
+                    sourceUrl: sourceUrl,
+                    permalink: permalink,
+                    createdUtc: post.createdUtc ?? post.createdAt.map { isoFormatter.string(from: Date(timeIntervalSince1970: $0)) },
+                    clipVec: post.clipVec,
+                    dhash: post.dhash,
+                    styleTags: post.styleTags,
+                    retrievalChannel: post.retrievalChannel ?? post.channel
+                )
+                if let rawTags = post.tags, !rawTags.isEmpty {
+                    MediaMetaRegistry.register(postId: post.id, tags: rawTags, creatorName: post.author)
+                }
+                mapped.append(gif)
+            }
+            return mapped.isEmpty ? nil : mapped
         } catch {
             return nil
         }
@@ -1302,9 +1426,7 @@ actor AlgoV3Engine {
         // 6. Freshness & Popularity
         let freshness: Double = {
             guard let iso = post.createdUtc, !iso.isEmpty else { return 0.5 }
-            // Fast year/age estimate fallback
-            let fmtISO = ISO8601DateFormatter()
-            if let d = fmtISO.date(from: iso) {
+            if let d = isoFormatter.date(from: iso) {
                 let days = max(0, now - d.timeIntervalSince1970) / 86_400.0
                 return exp(-days / 14.0)
             }
@@ -1398,9 +1520,15 @@ actor AlgoV3Engine {
         let now = Date().timeIntervalSince1970
         applyDecayIfNeeded(now: now)
 
+        // Step 0: Enforce enabledSources filter when non-empty
+        let sourceFiltered = context.enabledSources.isEmpty
+            ? candidates
+            : candidates.filter { context.enabledSources.contains(Self.sourceKey(for: $0.post)) }
+        guard !sourceFiltered.isEmpty else { return [] }
+
         // Step 1: Cross-source duplicate killer
-        let allowedIDs = Set(filterCrossSourceDuplicates(candidates.map(\.post)).map(\.id))
-        let deduped = candidates.filter { allowedIDs.contains($0.post.id) }
+        let allowedIDs = Set(filterCrossSourceDuplicates(sourceFiltered.map(\.post)).map(\.id))
+        let deduped = sourceFiltered.filter { allowedIDs.contains($0.post.id) }
         guard !deduped.isEmpty else { return [] }
 
         // Step 2: Cold-start taste probe (first 20 posts diverse high-popularity)

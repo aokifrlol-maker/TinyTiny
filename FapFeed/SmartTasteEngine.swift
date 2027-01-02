@@ -71,25 +71,37 @@ struct PostTasteBreakdown {
     let visualScore: Double?
 }
 
-struct ForYouSourceSettings: Codable, Equatable {
+struct ForYouSourceSettings: Codable, Equatable, Sendable {
     var includeReddit: Bool = true
     var includeX: Bool = true
     var includeOnlyFans: Bool = true
     var includeRule34: Bool = false
+    var includeRule34Video: Bool = false
+    var includeErome: Bool = false
     var includeLongVideos: Bool = false
+    var includePixiv: Bool = true
+    var includeFanbox: Bool = true
 
     init(
         includeReddit: Bool = true,
         includeX: Bool = true,
         includeOnlyFans: Bool = true,
         includeRule34: Bool = false,
-        includeLongVideos: Bool = false
+        includeRule34Video: Bool = false,
+        includeErome: Bool = false,
+        includeLongVideos: Bool = false,
+        includePixiv: Bool = true,
+        includeFanbox: Bool = true
     ) {
         self.includeReddit = includeReddit
         self.includeX = includeX
         self.includeOnlyFans = includeOnlyFans
         self.includeRule34 = includeRule34
+        self.includeRule34Video = includeRule34Video
+        self.includeErome = includeErome
         self.includeLongVideos = includeLongVideos
+        self.includePixiv = includePixiv
+        self.includeFanbox = includeFanbox
     }
 
     init(from decoder: Decoder) throws {
@@ -98,7 +110,33 @@ struct ForYouSourceSettings: Codable, Equatable {
         includeX = (try? c.decodeIfPresent(Bool.self, forKey: .includeX)) ?? true
         includeOnlyFans = (try? c.decodeIfPresent(Bool.self, forKey: .includeOnlyFans)) ?? true
         includeRule34 = (try? c.decodeIfPresent(Bool.self, forKey: .includeRule34)) ?? false
+        includeRule34Video = (try? c.decodeIfPresent(Bool.self, forKey: .includeRule34Video)) ?? false
+        includeErome = (try? c.decodeIfPresent(Bool.self, forKey: .includeErome)) ?? false
         includeLongVideos = (try? c.decodeIfPresent(Bool.self, forKey: .includeLongVideos)) ?? false
+        includePixiv = (try? c.decodeIfPresent(Bool.self, forKey: .includePixiv)) ?? true
+        includeFanbox = (try? c.decodeIfPresent(Bool.self, forKey: .includeFanbox)) ?? true
+    }
+
+    func allows(_ post: Gif, pixivConnected: Bool, fanboxConnected: Bool) -> Bool {
+        if post.isFanboxPost { return includeFanbox && fanboxConnected }
+        if post.isPixivPost { return includePixiv && pixivConnected }
+        if post.isEromePost { return includeErome }
+        if post.isRule34VideoPost { return includeRule34Video }
+        if post.isRule34Post { return includeRule34 }
+        if post.isLongVideoPost { return includeLongVideos }
+        if post.isOnlyFansPost { return includeOnlyFans }
+        if post.isXPost { return includeX }
+        return includeReddit
+    }
+
+    @MainActor
+    func allows(_ post: Gif, store: UserStore) -> Bool {
+        let px = store.data.pixivSession
+        return allows(
+            post,
+            pixivConnected: px.isConnected && px.mixIntoForYou,
+            fanboxConnected: !px.fanboxSessId.isEmpty && px.mixIntoForYou
+        )
     }
 }
 

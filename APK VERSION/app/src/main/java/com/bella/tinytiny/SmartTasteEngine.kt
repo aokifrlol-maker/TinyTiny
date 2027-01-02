@@ -64,13 +64,21 @@ data class ForYouSourceSettings(
     @JsonNames("enableX") val includeX: Boolean = true,
     @JsonNames("enableOnlyFans") val includeOnlyFans: Boolean = true,
     @JsonNames("enableRule34") val includeRule34: Boolean = false,
-    @JsonNames("enableLongVideos") val includeLongVideos: Boolean = false
+    @JsonNames("enableRule34Video") val includeRule34Video: Boolean = false,
+    @JsonNames("enableErome") val includeErome: Boolean = false,
+    @JsonNames("enableLongVideos") val includeLongVideos: Boolean = false,
+    @JsonNames("enablePixiv") val includePixiv: Boolean = true,
+    @JsonNames("enableFanbox") val includeFanbox: Boolean = true
 ) {
     val enableReddit: Boolean get() = includeReddit
     val enableX: Boolean get() = includeX
     val enableOnlyFans: Boolean get() = includeOnlyFans
     val enableRule34: Boolean get() = includeRule34
+    val enableRule34Video: Boolean get() = includeRule34Video
+    val enableErome: Boolean get() = includeErome
     val enableLongVideos: Boolean get() = includeLongVideos
+    val enablePixiv: Boolean get() = includePixiv
+    val enableFanbox: Boolean get() = includeFanbox
 }
 
 // Exact iOS TasteV2Data schema (sourceSettings, sourceWeights, creatorLatentClusters, creatorWatchStats, negative tagPenalties)
@@ -1309,6 +1317,7 @@ class SmartTasteEngine private constructor() {
 
     fun updateForYouSources(transform: (ForYouSourceSettings) -> ForYouSourceSettings) {
         state.update { s -> s.copy(sourceSettings = transform(s.sourceSettings)) }
+        AlgoV3Engine.shared.clearInstantStartSnapshot()
         scheduleSave()
         LicenseManager.scheduleCloudSync()
     }
@@ -1356,13 +1365,8 @@ class SmartTasteEngine private constructor() {
                 val mergedNegVec = if (cleanImported.androidNegVisualVectors.isNotEmpty()) {
                     (cur.androidNegVisualVectors + cleanImported.androidNegVisualVectors).takeLast(24)
                 } else cur.androidNegVisualVectors
-                val mergedSourceSettings = cur.sourceSettings.copy(
-                    includeReddit = cleanImported.sourceSettings.includeReddit,
-                    includeOnlyFans = cleanImported.sourceSettings.includeOnlyFans,
-                    includeX = cleanImported.sourceSettings.includeX,
-                    includeRule34 = cur.sourceSettings.includeRule34 || cleanImported.sourceSettings.includeRule34,
-                    includeLongVideos = cur.sourceSettings.includeLongVideos || cleanImported.sourceSettings.includeLongVideos
-                )
+                // Preserve local sourceSettings when local state already exists so turning a source OFF stays OFF
+                val mergedSourceSettings = cur.sourceSettings
                 cur.copy(
                     dislikedIDs = unionList(cur.dislikedIDs, cleanImported.dislikedIDs, 4000),
                     dislikedMediaKeys = unionList(cur.dislikedMediaKeys, cleanImported.dislikedMediaKeys, 4000),

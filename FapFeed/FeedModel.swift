@@ -324,6 +324,7 @@ final class FeedModel: ObservableObject {
     private var redditMixAfterCursor: String? = nil
     private var r34MixAfterCursor: String? = nil
     private var pixivMixAfterCursor: String? = nil
+    private var fanboxMixAfterCursor: String? = nil
     private var longMixAfterCursor: String? = nil
     private var ofMixOffset: Int = 0
     private var hasMore = true
@@ -406,7 +407,17 @@ final class FeedModel: ObservableObject {
                     rawCached = await Self.loadDiskCacheAsync(for: key)
                 }
                 guard let self, self.loadGeneration == 0, self.items.isEmpty, !self.isLoading else { return }
-                let cached = rawCached.filter { keepSeen || !UserStore.shared.isSeen($0) }
+                let store = UserStore.shared
+                let sourceSettings = SmartTasteEngine.shared.state.sourceSettings
+                let cached = rawCached.filter { post in
+                    guard keepSeen || !store.isSeen(post) else { return false }
+                    if isForYou {
+                        return post.hasPlayableMedia
+                            && !store.isBlockedByAlgorithm(post)
+                            && sourceSettings.allows(post, store: store)
+                    }
+                    return true
+                }
                 guard !cached.isEmpty else { return }
                 self.items = cached
                 self.ids = Set(cached.map(\.id))
@@ -453,11 +464,14 @@ final class FeedModel: ObservableObject {
             let head = Array(self.items.prefix(lockedEnd))
             let tail = Array(self.items.suffix(from: lockedEnd))
             let store = UserStore.shared
-            let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) }
+            let ss = SmartTasteEngine.shared.state.sourceSettings
+            let isForYou = (self.source == .forYou)
+            let filteredTail = tail.filter { !store.isBlockedByAlgorithm($0) && (!isForYou || ss.allows($0, store: store)) }
             let built = store.buildAlgoV3Context(
                 for: filteredTail,
                 isSessionStart: false,
-                sessionPositionOffset: lockedEnd
+                sessionPositionOffset: lockedEnd,
+                enforceForYouSources: isForYou
             )
             let capturedIdx = self.lastAppearedIndex
             let recomposed = await AlgoV3Engine.shared.rankAndCompose(
@@ -491,9 +505,10 @@ final class FeedModel: ObservableObject {
             let enabledMap: [String: Bool] = [
                 "x": ss.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
                 "reddit": ss.includeReddit,
+                "redgifs": ss.includeReddit,
                 "r34": ss.includeRule34,
-                "r34video": ss.includeRule34,
-                "erome": ss.includeLongVideos
+                "r34video": ss.includeRule34Video,
+                "erome": ss.includeErome
             ]
             guard let fresh = await AlgoV3Engine.shared.fetchForYouV2(
                 seenKeys: store.allSeenKeysForBloom,
@@ -504,7 +519,7 @@ final class FeedModel: ObservableObject {
             ), !fresh.isEmpty else { return }
             guard !Task.isCancelled, self.loadGeneration == generation else { return }
             var added: [Gif] = []
-            for p in fresh where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) {
+            for p in fresh where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) && ss.allows(p, store: store) {
                 if self.ids.insert(p.id).inserted && self.mediaKeys.insert(p.canonicalDedupeKey).inserted {
                     added.append(p)
                 }
@@ -517,7 +532,8 @@ final class FeedModel: ObservableObject {
             let built = store.buildAlgoV3Context(
                 for: mergedPool,
                 isSessionStart: false,
-                sessionPositionOffset: lockedEnd
+                sessionPositionOffset: lockedEnd,
+                enforceForYouSources: true
             )
             let recomposed = await AlgoV3Engine.shared.rankAndCompose(
                 candidates: built.candidates,
@@ -565,12 +581,14 @@ final class FeedModel: ObservableObject {
             if pool.count < 10 && LicenseManager.shared.algoConfig.enabled {
                 let taste = SmartTasteEngine.shared.state
                 let ss = taste.sourceSettings
+                let isForYou = (self.source == .forYou)
                 let enabledMap: [String: Bool] = [
                     "x": ss.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
                     "reddit": ss.includeReddit,
+                    "redgifs": ss.includeReddit,
                     "r34": ss.includeRule34,
-                    "r34video": ss.includeRule34,
-                    "erome": ss.includeLongVideos
+                    "r34video": ss.includeRule34Video,
+                    "erome": ss.includeErome
                 ]
                 if let fetched = await AlgoV3Engine.shared.fetchForYouV2(
                     seenKeys: store.allSeenKeysForBloom,
@@ -579,7 +597,7 @@ final class FeedModel: ObservableObject {
                     enabledSources: enabledMap,
                     limit: 15
                 ) {
-                    for p in fetched where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) {
+                    for p in fetched where p.hasPlayableMedia && !store.isBlockedByAlgorithm(p) && !store.isSeen(p) && (!isForYou || ss.allows(p, store: store)) {
                         if self.ids.insert(p.id).inserted && self.mediaKeys.insert(p.canonicalDedupeKey).inserted {
                             pool.append(p)
                         }
@@ -587,7 +605,12 @@ final class FeedModel: ObservableObject {
                 }
             }
             guard self.loadGeneration == generation else { return }
-            let built = store.buildAlgoV3Context(for: pool, isSessionStart: false, sessionPositionOffset: lockedEnd)
+            let built = store.buildAlgoV3Context(
+                for: pool,
+                isSessionStart: false,
+                sessionPositionOffset: lockedEnd,
+                enforceForYouSources: self.source == .forYou
+            )
             let matches = await AlgoV3Engine.shared.findMoreLikeThisMatches(
                 anchor: anchor,
                 anchorTags: anchorTags,
@@ -746,6 +769,7 @@ final class FeedModel: ObservableObject {
             redditMixAfterCursor = nil
             r34MixAfterCursor = nil
             pixivMixAfterCursor = nil
+            fanboxMixAfterCursor = nil
             longMixAfterCursor = nil
             ofMixOffset = 0
             errorText = nil
@@ -868,6 +892,7 @@ final class FeedModel: ObservableObject {
         redditMixAfterCursor = nil
         r34MixAfterCursor = nil
         pixivMixAfterCursor = nil
+        fanboxMixAfterCursor = nil
         longMixAfterCursor = nil
         ofMixOffset = 0
         hasMore = true
@@ -1621,58 +1646,36 @@ final class FeedModel: ObservableObject {
         let taste = SmartTasteEngine.shared.state
         let settings = taste.sourceSettings
         let rawWeights = taste.sourceWeights
-
-        // Phase 2: Try VPS personal retrieval (`POST /v1/foryou/v2`, 2.2s timeout) when Algo v3 is enabled.
-        // On any error / empty response / kill-switch off, silently fall back to the existing pipeline below.
-        if LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled {
-            let enabledMap: [String: Bool] = [
-                "x": settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou,
-                "reddit": settings.includeReddit,
-                "r34": settings.includeRule34,
-                "r34video": settings.includeRule34,
-                "erome": settings.includeLongVideos
-            ]
-            if let v2Posts = await AlgoV3Engine.shared.fetchForYouV2(
-                seenKeys: store.allSeenKeysForBloom,
-                pinnedTags: store.data.algorithm.boostedTags,
-                blockedTags: store.data.algorithm.blockedTags + taste.suppressedTags,
-                enabledSources: enabledMap,
-                limit: 70
-            ), !v2Posts.isEmpty {
-                guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
-                let filtered = v2Posts.filter { $0.hasPlayableMedia && !store.isBlockedByAlgorithm($0) }
-                if !filtered.isEmpty {
-                    let built = store.buildAlgoV3Context(
-                        for: filtered,
-                        isSessionStart: items.isEmpty,
-                        sessionPositionOffset: items.count
-                    )
-                    let composed = await AlgoV3Engine.shared.rankAndCompose(
-                        candidates: built.candidates,
-                        context: built.context
-                    )
-                    guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
-                    if !composed.isEmpty {
-                        let nextCursor = GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
-                        return GoonedFeedResponse(posts: composed, after: nextCursor)
-                    }
-                }
-            }
-        }
+        let algoV3Enabled = LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled
 
         let health = SourceHealthRouter.shared
         let wantReddit = settings.includeReddit && health.isHealthy("reddit")
         let wantOF = settings.includeOnlyFans
         let wantX = settings.includeX && store.data.xSession.isConnected && store.data.xSession.mixIntoForYou
-        let wantRule34 = settings.includeRule34 && health.isHealthy("rule34video")
-        let wantPixiv = store.data.pixivSession.isConnected && store.data.pixivSession.mixIntoForYou
-        let wantLong = settings.includeLongVideos && health.isHealthy("eporner")
-        let wantPersonalReddit = store.data.redditSession.isConnected && store.data.redditSession.mixIntoForYou
+        let wantRule34 = (settings.includeRule34 || settings.includeRule34Video) && health.isHealthy("rule34video")
+        let wantPixiv = settings.includePixiv && store.data.pixivSession.isConnected && store.data.pixivSession.mixIntoForYou
+        let wantFanbox = settings.includeFanbox && !store.data.pixivSession.fanboxSessId.isEmpty && store.data.pixivSession.mixIntoForYou
+        let wantLong = (settings.includeLongVideos || settings.includeErome) && health.isHealthy("eporner")
+        let wantPersonalReddit = settings.includeReddit && store.data.redditSession.isConnected && store.data.redditSession.mixIntoForYou
+        let wantV2 = algoV3Enabled && (settings.includeReddit || settings.includeRule34 || settings.includeRule34Video || settings.includeErome)
+
+        let enabledV2Map: [String: Bool] = [
+            "x": wantX,
+            "reddit": settings.includeReddit,
+            "redgifs": settings.includeReddit,
+            "r34": settings.includeRule34,
+            "r34video": settings.includeRule34Video,
+            "erome": settings.includeErome
+        ]
+        let seenForBloom = wantV2 ? store.allSeenKeysForBloom : []
+        let pinnedTags = store.data.algorithm.boostedTags
+        let blockedTags = store.data.algorithm.blockedTags + taste.suppressedTags
 
         let curX = self.xMixAfterCursor
         let curOFCursor = self.ofMixAfterCursor
         let curR34Cursor = self.r34MixAfterCursor
         let curPixivCursor = self.pixivMixAfterCursor
+        let curFanboxCursor = self.fanboxMixAfterCursor
         let curLongCursor = self.longMixAfterCursor
         let curOF = self.ofMixOffset
 
@@ -1702,6 +1705,8 @@ final class FeedModel: ObservableObject {
         let fySubCursor = subPickForYou.flatMap { tasteCursors["fysub:\($0)"] }
         let r34Creds = store.data.r34Credentials
         let sortRaw = self.sort.rawValue
+        let r34SubChannel: Rule34SubChannel = (!settings.includeRule34 && settings.includeRule34Video) ? .r34Video : .all
+        let longSite: LongVideoSite = (!settings.includeLongVideos && settings.includeErome) ? .erome : .all
 
         struct TasteBatchResult: Sendable {
             let posts: [Gif]
@@ -1710,13 +1715,67 @@ final class FeedModel: ObservableObject {
             let nextSub: String?
         }
 
-        async let redditTask: GoonedFeedResponse? = wantReddit
+        // Run VPS /v1/foryou/v2 in parallel with OnlyFans, X, Pixiv, FANBOX, Long Videos, and Personal Reddit
+        async let v2Task: [Gif]? = wantV2
+            ? await AlgoV3Engine.shared.fetchForYouV2(
+                seenKeys: seenForBloom,
+                pinnedTags: pinnedTags,
+                blockedTags: blockedTags,
+                enabledSources: enabledV2Map,
+                limit: 55
+            )
+            : nil
+        async let ofTask: GoonedFeedResponse? = wantOF
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                await OnlyFansAPI.shared.forYou(
+                    after: curOFCursor,
+                    seedCreatorIds: ofSeeds,
+                    tasteTags: activeTasteTags
+                )
+            }
+            : nil
+        async let xTask: GoonedFeedResponse? = wantX
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                await XAPI.forYou(after: curX)
+            }
+            : nil
+        async let pixivTask: GoonedFeedResponse? = wantPixiv
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                await PixivAPI.fetchSubChannel(.forYou, query: "", after: curPixivCursor)
+            }
+            : nil
+        async let fanboxTask: GoonedFeedResponse? = wantFanbox
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                await PixivAPI.fetchSubChannel(.fanbox, query: "", after: curFanboxCursor)
+            }
+            : nil
+        async let longTask: GoonedFeedResponse? = wantLong
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                await LongVideoAPI.shared.fetchFeed(site: longSite, sort: sortRaw, query: nil, after: curLongCursor)
+            }
+            : nil
+        let curPRForYou = self.redditMixAfterCursor
+        async let personalRedditTask: GoonedFeedResponse? = wantPersonalReddit
+            ? await withTimeoutOrNil(seconds: 2.8) {
+                try? await RedditPersonalAPI.shared.homeFeed(after: curPRForYou)
+            }
+            : nil
+
+        // Await v2 first (while OF/X/Pixiv/FANBOX/Long/PersonalReddit are already in flight)
+        // so we only run generic Reddit/R34 fallback when v2 did not already supply them.
+        let v2Posts = (await v2Task) ?? []
+        let v2HasReddit = v2Posts.contains { !$0.isXPost && !$0.isOnlyFansPost && !$0.isRule34Post && !$0.isRule34VideoPost && !$0.isLongVideoPost && !$0.isEromePost && !$0.isPixivPost && !$0.isFanboxPost }
+        let v2HasR34 = v2Posts.contains { $0.isRule34Post || $0.isRule34VideoPost }
+        let needFallbackReddit = wantReddit && !v2HasReddit
+        let needFallbackR34 = wantRule34 && !v2HasR34
+
+        async let redditTask: GoonedFeedResponse? = needFallbackReddit
             ? await withTimeoutOrNil(seconds: 2.8) {
                 try? await api.forYou(sort: sortRaw, after: cursor, limit: 20)
             }
             : nil
         async let redditTasteTask: TasteBatchResult = {
-            guard wantReddit else { return TasteBatchResult(posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil) }
+            guard needFallbackReddit else { return TasteBatchResult(posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil) }
             return await withTimeoutOrNil(seconds: 2.8) {
                 var tasteBatch: [Gif] = []
                 var outCat: String? = nil
@@ -1741,46 +1800,14 @@ final class FeedModel: ObservableObject {
                 return TasteBatchResult(posts: tasteBatch, nextCat: outCat, nextTagSub: outTagSub, nextSub: outSub)
             } ?? TasteBatchResult(posts: [], nextCat: nil, nextTagSub: nil, nextSub: nil)
         }()
-        async let ofTask: GoonedFeedResponse? = wantOF
+        async let r34Task: GoonedFeedResponse? = needFallbackR34
             ? await withTimeoutOrNil(seconds: 2.8) {
-                await OnlyFansAPI.shared.forYou(
-                    after: curOFCursor,
-                    seedCreatorIds: ofSeeds,
-                    tasteTags: activeTasteTags
-                )
-            }
-            : nil
-        async let xTask: GoonedFeedResponse? = wantX
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                await XAPI.forYou(after: curX)
-            }
-            : nil
-        async let r34Task: GoonedFeedResponse? = wantRule34
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                await Rule34API.shared.fetchSubChannel(subChannel: .all, tag: nil, sort: sortRaw, after: curR34Cursor, credentials: r34Creds)
-            }
-            : nil
-        let hasFanboxSess = !store.data.pixivSession.fanboxSessId.isEmpty
-        let pixivMixSub: PixivSubChannel = (curOF % 3 == 2 && hasFanboxSess) ? .fanbox : .forYou
-        async let pixivTask: GoonedFeedResponse? = wantPixiv
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                await PixivAPI.fetchSubChannel(pixivMixSub, query: "", after: curPixivCursor)
-            }
-            : nil
-        async let longTask: GoonedFeedResponse? = wantLong
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                await LongVideoAPI.shared.fetchFeed(site: .all, sort: sortRaw, query: nil, after: curLongCursor)
-            }
-            : nil
-        let curPRForYou = self.redditMixAfterCursor
-        async let personalRedditTask: GoonedFeedResponse? = wantPersonalReddit
-            ? await withTimeoutOrNil(seconds: 2.8) {
-                try? await RedditPersonalAPI.shared.homeFeed(after: curPRForYou)
+                await Rule34API.shared.fetchSubChannel(subChannel: r34SubChannel, tag: nil, sort: sortRaw, after: curR34Cursor, credentials: r34Creds)
             }
             : nil
 
-        let (rResp, rTasteRes, ofResp, xResp, r34Resp, pixivResp, longResp, prResp) = await (
-            redditTask, redditTasteTask, ofTask, xTask, r34Task, pixivTask, longTask, personalRedditTask
+        let (rResp, rTasteRes, ofResp, xResp, r34Resp, pixivResp, fanboxResp, longResp, prResp) = await (
+            redditTask, redditTasteTask, ofTask, xTask, r34Task, pixivTask, fanboxTask, longTask, personalRedditTask
         )
 
         guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
@@ -1788,6 +1815,7 @@ final class FeedModel: ObservableObject {
         if let ofa = ofResp?.after { self.ofMixAfterCursor = ofa }
         if let r34a = r34Resp?.after { self.r34MixAfterCursor = r34a }
         if let pxa = pixivResp?.after { self.pixivMixAfterCursor = pxa }
+        if let fba = fanboxResp?.after { self.fanboxMixAfterCursor = fba }
         if let lga = longResp?.after { self.longMixAfterCursor = lga }
         if let pra = prResp?.after { self.redditMixAfterCursor = pra }
         if let tagPick = tagPickForYou {
@@ -1799,19 +1827,69 @@ final class FeedModel: ObservableObject {
         }
         self.ofMixOffset += 1
 
-        func prep(_ posts: [Gif]?) async -> [Gif] {
+        func filterAllowed(_ posts: [Gif]?) -> [Gif] {
             guard let posts else { return [] }
-            let filtered = posts.filter { !store.isBlockedByAlgorithm($0) }
-            return await store.rankForFeed(filtered, triggerVisualPrecompute: false)
+            return posts.filter { post in
+                post.hasPlayableMedia
+                    && !store.isBlockedByAlgorithm(post)
+                    && settings.allows(post, store: store)
+            }
         }
 
-        async let rankedReddit = prep((rTasteRes.posts + (rResp?.posts ?? [])))
-        async let rankedOF = prep(ofResp?.posts)
-        async let rankedX = prep(xResp?.posts)
-        async let rankedR34 = prep(r34Resp?.posts)
-        async let rankedPixiv = prep(pixivResp?.posts)
-        async let rankedLong = prep(longResp?.posts)
-        async let rankedPersonal = prep(prResp?.posts)
+        let cleanV2 = filterAllowed(v2Posts)
+        let cleanReddit = filterAllowed(rTasteRes.posts + (rResp?.posts ?? []))
+        let cleanOF = filterAllowed(ofResp?.posts)
+        let cleanX = filterAllowed(xResp?.posts)
+        let cleanR34 = filterAllowed(r34Resp?.posts)
+        let cleanPixiv = filterAllowed(pixivResp?.posts)
+        let cleanFanbox = filterAllowed(fanboxResp?.posts)
+        let cleanLong = filterAllowed(longResp?.posts)
+        let cleanPersonal = filterAllowed(prResp?.posts)
+
+        // When Algo v3 is enabled, merge every enabled source into one deduplicated pool and compose via AlgoV3Engine
+        if algoV3Enabled {
+            var mergedPool: [Gif] = []
+            var seenBatchIDs = Set<String>()
+            var seenBatchMedia = Set<String>()
+            let allBatches = [cleanV2, cleanOF, cleanX, cleanPixiv, cleanFanbox, cleanLong, cleanPersonal, cleanReddit, cleanR34]
+            for batch in allBatches {
+                for post in batch {
+                    if seenBatchIDs.insert(post.id).inserted && seenBatchMedia.insert(post.canonicalDedupeKey).inserted {
+                        mergedPool.append(post)
+                    }
+                }
+            }
+            guard !mergedPool.isEmpty else {
+                let nextCursor = rResp?.after ?? GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
+                return GoonedFeedResponse(posts: [], after: nextCursor)
+            }
+            let built = store.buildAlgoV3Context(
+                for: mergedPool,
+                isSessionStart: items.isEmpty,
+                sessionPositionOffset: items.count,
+                enforceForYouSources: true
+            )
+            let composed = await AlgoV3Engine.shared.rankAndCompose(
+                candidates: built.candidates,
+                context: built.context
+            )
+            guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
+            let nextCursor = rResp?.after ?? GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
+            return GoonedFeedResponse(posts: composed, after: nextCursor)
+        }
+
+        func prep(_ posts: [Gif]) async -> [Gif] {
+            guard !posts.isEmpty else { return [] }
+            return await store.rankForFeed(posts, triggerVisualPrecompute: false)
+        }
+
+        async let rankedReddit = prep(cleanReddit + cleanV2)
+        async let rankedOF = prep(cleanOF)
+        async let rankedX = prep(cleanX)
+        async let rankedR34 = prep(cleanR34)
+        async let rankedPixiv = prep(cleanPixiv + cleanFanbox)
+        async let rankedLong = prep(cleanLong)
+        async let rankedPersonal = prep(cleanPersonal)
 
         guard generation == loadGeneration else { return GoonedFeedResponse(posts: [], after: nil) }
         let (rPosts, ofPosts, xPosts, r34Posts, pixivPosts, longPosts, prPosts) = await (rankedReddit, rankedOF, rankedX, rankedR34, rankedPixiv, rankedLong, rankedPersonal)
@@ -1855,21 +1933,7 @@ final class FeedModel: ObservableObject {
             }
         }
 
-        // Phase 1/3: Compose fallback batch via Algo v3 Slate Composer when enabled, else legacy diversity reranker
-        let diversified: [Gif]
-        if LicenseManager.shared.algoConfig.enabled && store.data.settings.algorithmEnabled {
-            let built = store.buildAlgoV3Context(
-                for: mixed,
-                isSessionStart: items.isEmpty,
-                sessionPositionOffset: items.count
-            )
-            diversified = await AlgoV3Engine.shared.rankAndCompose(
-                candidates: built.candidates,
-                context: built.context
-            )
-        } else {
-            diversified = store.applyDiversityReranker(mixed)
-        }
+        let diversified = store.applyDiversityReranker(mixed)
         let nextCursor = rResp?.after ?? GoonedAPI.randomForYouCursor(offset: Int.random(in: 1...8) * 25)
         return GoonedFeedResponse(posts: diversified, after: nextCursor)
     }

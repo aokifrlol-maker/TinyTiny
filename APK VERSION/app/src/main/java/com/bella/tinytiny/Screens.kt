@@ -2530,11 +2530,22 @@ private fun SettingsAlgorithmCard(
             }
         }
         val fy = tasteState.sourceSettings
-        SettingSwitch("Reddit in For You", fy.includeReddit) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeReddit = v) } }
-        SettingSwitch("OnlyFans in For You", fy.includeOnlyFans) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeOnlyFans = v) } }
-        SettingSwitch("𝕏 in For You", fy.includeX) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeX = v) } }
-        SettingSwitch("Rule34 in For You", fy.includeRule34) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34 = v) } }
-        SettingSwitch("Long Videos in For You", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
+        val pixivConnected = userData.pixivSession.isConnected && userData.pixivSession.phpSessId.isNotEmpty()
+        val fanboxConnected = userData.pixivSession.isConnected && userData.pixivSession.fanboxSessId.isNotEmpty()
+        Text("For You Sources", color = Theme.textSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        SettingSwitch("Reddit", fy.includeReddit) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeReddit = v) } }
+        SettingSwitch("𝕏", fy.includeX) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeX = v) } }
+        SettingSwitch("OnlyFans", fy.includeOnlyFans) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeOnlyFans = v) } }
+        SettingSwitch("Rule34", fy.includeRule34) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34 = v) } }
+        SettingSwitch("Rule34Video", fy.includeRule34Video) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeRule34Video = v) } }
+        SettingSwitch("Erome", fy.includeErome) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeErome = v) } }
+        SettingSwitch("Long Videos", fy.includeLongVideos) { v -> SmartTasteEngine.shared.updateForYouSources { it.copy(includeLongVideos = v) } }
+        SettingSwitch("Pixiv", fy.includePixiv, subtitle = if (!pixivConnected) "Connect Pixiv in Accounts to enable" else null) { v ->
+            SmartTasteEngine.shared.updateForYouSources { it.copy(includePixiv = v) }
+        }
+        SettingSwitch("FANBOX", fy.includeFanbox, subtitle = if (!fanboxConnected) "Connect FANBOX in Accounts to enable" else null) { v ->
+            SmartTasteEngine.shared.updateForYouSources { it.copy(includeFanbox = v) }
+        }
     }
 }
 
@@ -2913,9 +2924,14 @@ private fun SettingsCard(
 }
 
 @Composable
-private fun SettingSwitch(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+private fun SettingSwitch(label: String, checked: Boolean, subtitle: String? = null, onCheckedChange: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Text(label, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, color = Color.White, fontSize = 14.sp)
+            if (!subtitle.isNullOrEmpty()) {
+                Text(subtitle, color = Theme.textSecondary, fontSize = 11.sp)
+            }
+        }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,

@@ -2574,10 +2574,17 @@ struct GoonedSettingsModal: View {
                                 Toggle("𝕏 (When connected)", isOn: $taste.state.sourceSettings.includeX)
                                 Toggle("OnlyFans", isOn: $taste.state.sourceSettings.includeOnlyFans)
                                 Toggle("Rule34", isOn: $taste.state.sourceSettings.includeRule34)
+                                Toggle("Rule34Video", isOn: $taste.state.sourceSettings.includeRule34Video)
+                                Toggle("Erome", isOn: $taste.state.sourceSettings.includeErome)
                                 Toggle("Long Videos", isOn: $taste.state.sourceSettings.includeLongVideos)
+                                Toggle("Pixiv (When connected)", isOn: $taste.state.sourceSettings.includePixiv)
+                                Toggle("FANBOX (When connected)", isOn: $taste.state.sourceSettings.includeFanbox)
                             }
                             .font(.system(size: 14.5, weight: .semibold))
                             .tint(Theme.accent)
+                            .onChange(of: taste.state.sourceSettings) { _, _ in
+                                Task { await AlgoV3Engine.shared.clearInstantSnapshot() }
+                            }
 
                             Divider().overlay(Color.white.opacity(0.12))
 

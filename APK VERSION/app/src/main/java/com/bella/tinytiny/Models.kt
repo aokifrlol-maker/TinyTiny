@@ -93,11 +93,22 @@ data class Gif(
             hasHost(sourceUrl, "twitter.com") || hasHost(permalink, "twitter.com")
 
     val isRule34Post: Boolean
-        get() = id.startsWith("r34") || (subreddit?.lowercase()?.contains("rule34") == true) ||
-            (sourceUrl?.contains("rule34.xxx") == true) || (sourceUrl?.contains("rule34video.com") == true)
+        get() = id.startsWith("r34") || id.startsWith("gel_") || id.startsWith("dan_") ||
+            (subreddit?.lowercase()?.contains("rule34") == true) ||
+            subreddit.equals("Gelbooru", ignoreCase = true) ||
+            subreddit.equals("Danbooru", ignoreCase = true) ||
+            (sourceUrl?.contains("rule34.xxx") == true) ||
+            (sourceUrl?.contains("rule34video.com") == true) ||
+            (sourceUrl?.contains("gelbooru.com") == true)
 
     val isRule34VideoPost: Boolean
-        get() = id.startsWith("r34v_") || (subreddit?.equals("rule34video.com", ignoreCase = true) == true)
+        get() = id.startsWith("r34v_") || (subreddit?.equals("rule34video.com", ignoreCase = true) == true) ||
+            (sourceUrl?.contains("rule34video.com") == true)
+
+    val isEromePost: Boolean
+        get() = id.startsWith("lv_er_") ||
+            subreddit.equals("Erome", ignoreCase = true) ||
+            (sourceUrl?.contains("erome.com") == true)
 
     val isOnlyFansPost: Boolean
         get() = id.startsWith("of_") || id.startsWith("ofdm_") || (sourceUrl?.contains("cum.st") == true) || (permalink?.contains("cum.st") == true)
@@ -142,12 +153,12 @@ data class Gif(
     val isImage: Boolean
         get() {
             if (mediaType == "image") return true
-            if (isLongVideoPost || isRule34VideoPost) return false
+            if (isLongVideoPost || isEromePost || isRule34VideoPost) return false
             return remoteOrLocalVideoURLs(hd = true).isEmpty()
         }
 
     val hasPlayableMedia: Boolean
-        get() = isLongVideoPost || isRule34VideoPost || remoteOrLocalVideoURLs(hd = true).isNotEmpty() || imageURL != null
+        get() = isLongVideoPost || isEromePost || isRule34VideoPost || remoteOrLocalVideoURLs(hd = true).isNotEmpty() || imageURL != null
 
     val knownAspect: Double?
         get() {

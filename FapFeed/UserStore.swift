@@ -1171,7 +1171,8 @@ final class UserStore: ObservableObject {
     func buildAlgoV3Context(
         for posts: [Gif],
         isSessionStart: Bool,
-        sessionPositionOffset: Int
+        sessionPositionOffset: Int,
+        enforceForYouSources: Bool = false
     ) -> (candidates: [AlgoV3CandidateInput], context: AlgoV3RankingContext) {
         let cats = categories
         let taste = SmartTasteEngine.shared
@@ -1194,13 +1195,19 @@ final class UserStore: ObservableObject {
             followedCreators.insert(of.name.lowercased())
         }
         let followedSubs = Set(data.followedSubreddits.map { $0.lowercased() })
-        let ss = taste.state.sourceSettings
         var enabled = Set<String>()
-        if ss.includeReddit { enabled.insert("reddit") }
-        if ss.includeX { enabled.insert("x") }
-        if ss.includeOnlyFans { enabled.insert("onlyfans") }
-        if ss.includeRule34 { enabled.insert("r34"); enabled.insert("r34video") }
-        if ss.includeLongVideos { enabled.insert("long"); enabled.insert("erome") }
+        if enforceForYouSources {
+            let ss = taste.state.sourceSettings
+            if ss.includeReddit { enabled.insert("reddit") }
+            if ss.includeX && data.xSession.isConnected && data.xSession.mixIntoForYou { enabled.insert("x") }
+            if ss.includeOnlyFans { enabled.insert("onlyfans") }
+            if ss.includeRule34 { enabled.insert("r34") }
+            if ss.includeRule34Video { enabled.insert("r34video") }
+            if ss.includeErome { enabled.insert("erome") }
+            if ss.includeLongVideos { enabled.insert("long") }
+            if ss.includePixiv && data.pixivSession.isConnected && data.pixivSession.mixIntoForYou { enabled.insert("pixiv") }
+            if ss.includeFanbox && !data.pixivSession.fanboxSessId.isEmpty && data.pixivSession.mixIntoForYou { enabled.insert("fanbox") }
+        }
 
         let ctx = AlgoV3RankingContext(
             pinnedTags: data.algorithm.boostedTags,

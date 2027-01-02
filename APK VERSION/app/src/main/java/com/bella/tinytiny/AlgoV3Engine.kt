@@ -193,8 +193,8 @@ class AlgoV3Engine private constructor() {
         val shared = AlgoV3Engine()
         private const val STATE_FILENAME = "gooned_algo_v3.json"
         private const val SNAPSHOT_PREFS = "tt_algo_v3_snapshot"
-        private const val SNAPSHOT_KEY = "foryou_next_8_v1"
-        private const val SNAPSHOT_TS_KEY = "foryou_next_8_ts_v1"
+        private const val SNAPSHOT_KEY = "foryou_next_8_v2"
+        private const val SNAPSHOT_TS_KEY = "foryou_next_8_ts_v2"
         private const val SGD_FEATURE_COUNT = 28
         private const val SESSION_RESUME_MS = 30L * 60L * 1000L
         private const val COOLDOWN_MS = 45L * 60L * 1000L
@@ -202,18 +202,18 @@ class AlgoV3Engine private constructor() {
         private const val TWENTY_ONE_DAYS_SEC = 21.0 * 86_400.0
         private const val CLIP_DIM = 512
 
-        // Bloom filter exact contract: 4096 bytes (32768 bits), 3 hashes
+        // Bloom filter exact contract: 4096 bytes (32768 bits), 3 hashes (Kirsch-Mitzenmacher matching VPS foryou-engine.js)
         fun buildSeenBloomBase64(keys: Collection<String>): String {
             val bytes = ByteArray(4096)
             for (raw in keys) {
-                if (raw.isEmpty()) continue
-                val utf8 = raw.toByteArray(Charsets.UTF_8)
-                val h1 = fnv1a32(utf8) and 32767
-                val h2 = djb2(utf8) and 32767
-                val h3 = (h1 + h2 * 31) and 32767
-                setBit(bytes, h1)
-                setBit(bytes, h2)
-                setBit(bytes, h3)
+                val norm = raw.trim().lowercase(Locale.ROOT)
+                if (norm.isEmpty()) continue
+                val utf8 = norm.toByteArray(Charsets.UTF_8)
+                val h1 = fnv1a32(utf8)
+                val h2 = djb2(utf8)
+                setBit(bytes, h1 and 0x7FFF)
+                setBit(bytes, (h1 + h2) and 0x7FFF)
+                setBit(bytes, (h1 + 2 * h2) and 0x7FFF)
             }
             return Base64.encodeToString(bytes, Base64.NO_WRAP)
         }
@@ -422,33 +422,48 @@ class AlgoV3Engine private constructor() {
     inner class DwellTracker {
         private val lock = Any()
         private var current: ActiveDwellSession? = null
+        private val earlyFirstFrameMs = LinkedHashMap<String, Long>(16, 0.75f, false)
 
         fun onPostAppeared(post: Gif, isImage: Boolean, isSwipeBack: Boolean = false) {
             val now = System.currentTimeMillis()
             synchronized(lock) {
+                val earlyTs = earlyFirstFrameMs.remove(post.id)
+                val firstFrame = when {
+                    isImage -> now
+                    earlyTs != null -> max(now, earlyTs)
+                    else -> null
+                }
                 current = ActiveDwellSession(
                     post = post,
                     isImage = isImage,
                     appearedAtMs = now,
-                    firstFrameAtMs = if (isImage) now else null
+                    firstFrameAtMs = firstFrame
                 )
             }
             if (isSwipeBack) {
                 recordSignal(post, AlgoV3SignalType.SWIPE_BACK)
             }
-            recordVisualSeen(post)
+            if (!SmartTasteEngine.shared.isIncognito && isEnabled) {
+                recordVisualSeen(post)
+            }
         }
 
         fun onFirstFrameRendered(postId: String) {
             val now = System.currentTimeMillis()
             synchronized(lock) {
-                val s = current ?: return
-                if (s.post.id != postId) return
-                if (s.firstFrameAtMs == null) {
-                    s.firstFrameAtMs = now
-                    // Any buffering prior to first frame is before effective watch starts
-                    s.bufferingStartMs = null
-                    s.accumulatedBufferingMs = 0L
+                val s = current
+                if (s != null && s.post.id == postId) {
+                    if (s.firstFrameAtMs == null) {
+                        s.firstFrameAtMs = now
+                        // Any buffering prior to first frame is before effective watch starts
+                        s.bufferingStartMs = null
+                        s.accumulatedBufferingMs = 0L
+                    }
+                } else {
+                    if (earlyFirstFrameMs.size >= 16) {
+                        earlyFirstFrameMs.entries.firstOrNull()?.let { earlyFirstFrameMs.remove(it.key) }
+                    }
+                    earlyFirstFrameMs[postId] = now
                 }
             }
         }
@@ -1124,12 +1139,14 @@ class AlgoV3Engine private constructor() {
         // Sources respecting ForYouSourceSettings
         val rawSrc = mutableMapOf<String, Double>()
         if (fy.includeX) rawSrc["x"] = s.sourceWeights["x"] ?: 1.0
-        if (fy.includeReddit) rawSrc["reddit"] = s.sourceWeights["reddit"] ?: 1.0
-        if (fy.includeRule34) {
-            rawSrc["r34"] = s.sourceWeights["r34"] ?: 0.9
-            rawSrc["r34video"] = s.sourceWeights["r34video"] ?: 0.9
+        if (fy.includeReddit) {
+            val rw = s.sourceWeights["reddit"] ?: 1.0
+            rawSrc["reddit"] = rw
+            rawSrc["redgifs"] = rw
         }
-        if (fy.includeLongVideos) rawSrc["erome"] = s.sourceWeights["erome"] ?: 0.95
+        if (fy.includeRule34) rawSrc["r34"] = s.sourceWeights["r34"] ?: 0.9
+        if (fy.includeRule34Video) rawSrc["r34video"] = s.sourceWeights["r34video"] ?: 0.9
+        if (fy.includeErome) rawSrc["erome"] = s.sourceWeights["erome"] ?: 0.95
         if (fy.includeOnlyFans) rawSrc["onlyfans"] = s.sourceWeights["onlyfans"] ?: 1.0
         val srcSum = rawSrc.values.sum().coerceAtLeast(0.01)
         val sourcesObj = JSONObject()
@@ -1204,25 +1221,44 @@ class AlgoV3Engine private constructor() {
                 MediaMetaRegistry.register(postId = id, tags = allRegTags, creatorName = o.optString("author").takeIf { it.isNotBlank() && it != "null" })
             }
             fun optStr(k: String): String? = o.optString(k, "").takeIf { it.isNotEmpty() && it != "null" }
+            val rawUrl = optStr("url")
+            val rawVideoUrl = optStr("videoUrl")
+            val rawSource = optStr("source")?.lowercase(Locale.ROOT)
+            val isDeferredResolver = rawSource == "r34video" || id.startsWith("r34v_") ||
+                rawSource == "erome" || id.startsWith("lv_er_")
+            val isDirectVideo = !isDeferredResolver && rawVideoUrl != null && Gif.isPlayableVideoURLString(rawVideoUrl)
+            val resolvedMediaUrl = if (isDeferredResolver) null else (optStr("mediaUrl") ?: rawVideoUrl ?: rawUrl)
+            val resolvedMuxedUrl = if (isDeferredResolver) null else (optStr("muxedUrl") ?: if (isDirectVideo) rawVideoUrl else null)
+            val resolvedMuxedUrlHd = if (isDeferredResolver) null else (optStr("muxedUrlHd") ?: if (isDirectVideo) rawVideoUrl else null)
+            val resolvedHlsUrl = if (isDeferredResolver) null else (optStr("hlsUrl") ?: rawVideoUrl?.takeIf { it.contains(".m3u8", ignoreCase = true) })
+            val resolvedThumb = optStr("thumbnailUrl") ?: optStr("thumbUrl")
+            val resolvedPoster = optStr("posterUrl") ?: optStr("thumbUrl")
+            val resolvedUpvotes = when {
+                o.has("upvotes") && !o.isNull("upvotes") -> o.optInt("upvotes")
+                o.has("score") && !o.isNull("score") -> o.optInt("score")
+                else -> null
+            }
+            val resolvedCreatedUtc = optStr("createdUtc")
+                ?: o.optLong("createdAt", 0L).takeIf { it > 0L }?.let { Instant.ofEpochSecond(it).toString() }
             val gif = Gif(
                 id = id,
                 title = optStr("title"),
                 author = optStr("author"),
                 subreddit = optStr("subreddit"),
-                upvotes = if (o.has("upvotes") && !o.isNull("upvotes")) o.optInt("upvotes") else null,
+                upvotes = resolvedUpvotes,
                 duration = if (o.has("duration") && !o.isNull("duration")) o.optDouble("duration").takeIf { it.isFinite() } else null,
                 width = if (o.has("width") && !o.isNull("width")) o.optInt("width").takeIf { it > 0 } else null,
                 height = if (o.has("height") && !o.isNull("height")) o.optInt("height").takeIf { it > 0 } else null,
                 mediaType = optStr("mediaType"),
-                mediaUrl = optStr("mediaUrl"),
-                muxedUrl = optStr("muxedUrl"),
-                muxedUrlHd = optStr("muxedUrlHd"),
-                hlsUrl = optStr("hlsUrl"),
-                posterUrl = optStr("posterUrl"),
-                thumbnailUrl = optStr("thumbnailUrl"),
-                sourceUrl = optStr("sourceUrl"),
-                permalink = optStr("permalink"),
-                createdUtc = optStr("createdUtc"),
+                mediaUrl = resolvedMediaUrl,
+                muxedUrl = resolvedMuxedUrl,
+                muxedUrlHd = resolvedMuxedUrlHd,
+                hlsUrl = resolvedHlsUrl,
+                posterUrl = resolvedPoster,
+                thumbnailUrl = resolvedThumb,
+                sourceUrl = optStr("sourceUrl") ?: rawUrl,
+                permalink = optStr("permalink") ?: rawUrl,
+                createdUtc = resolvedCreatedUtc,
                 clipVec = optStr("clipVec"),
                 dhash = optStr("dhash"),
                 styleTags = styleList,
@@ -1234,11 +1270,12 @@ class AlgoV3Engine private constructor() {
     }
 
     fun saveInstantStartSnapshot(upcomingForYou: List<Gif>) {
-        val snap = upcomingForYou.take(8)
+        val snap = upcomingForYou.filter { it.hasPlayableMedia }.take(8)
         if (snap.isEmpty()) return
         scope.launch {
             runCatching {
-                val encoded = CryptoBox.json.encodeToString(snap)
+                val sealed = CryptoBox.sealCodable(snap) ?: return@launch
+                val encoded = Base64.encodeToString(sealed, Base64.NO_WRAP)
                 FapFeedApplication.instance
                     .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
                     .edit()
@@ -1256,13 +1293,14 @@ class AlgoV3Engine private constructor() {
             // Only restore snapshots fresher than 48 hours
             if (ts <= 0L || System.currentTimeMillis() - ts > 48L * 3_600_000L) return emptyList()
             val raw = prefs.getString(SNAPSHOT_KEY, null) ?: return emptyList()
-            CryptoBox.json.decodeFromString<List<Gif>>(raw)
+            val bytes = Base64.decode(raw, Base64.DEFAULT)
+            (CryptoBox.openCodable<List<Gif>>(bytes) ?: emptyList()).filter { it.hasPlayableMedia }
         } catch (_: Throwable) {
             emptyList()
         }
     }
 
-    private fun clearInstantStartSnapshot() {
+    fun clearInstantStartSnapshot() {
         runCatching {
             FapFeedApplication.instance
                 .getSharedPreferences(SNAPSHOT_PREFS, Context.MODE_PRIVATE)
@@ -1352,7 +1390,8 @@ class AlgoV3Engine private constructor() {
             val finalScore = blendWithSgd(handScore, feats, s)
 
             val isAdjacent = feats[3] > 0.25 && feats[0] < 0.45
-            val isExplore = post.retrievalChannel == "E" || post.retrievalChannel == "F" || feats[27] > 0.65
+            val chNorm = post.retrievalChannel?.trim()?.lowercase(Locale.ROOT)
+            val isExplore = chNorm == "e" || chNorm == "explore" || chNorm == "f" || chNorm == "fresh" || feats[27] > 0.65
             scored.add(
                 ScoredCandidate(
                     post = post,
@@ -1649,14 +1688,14 @@ class AlgoV3Engine private constructor() {
         val up = (post.upvotes ?: 0).coerceAtLeast(0)
         f[17] = if (up > 1) (log10(up.toDouble()) / 4.0).coerceIn(0.0, 1.2) else 0.0
 
-        // 18..23: Retrieval channel one-hot (A..F)
-        when (post.retrievalChannel?.uppercase(Locale.ROOT)) {
-            "A" -> f[18] = 1.0
-            "B" -> f[19] = 1.0
-            "C" -> f[20] = 1.0
-            "D" -> f[21] = 1.0
-            "E" -> f[22] = 1.0
-            "F" -> f[23] = 1.0
+        // 18..23: Retrieval channel one-hot (A..F / VPS channel names)
+        when (post.retrievalChannel?.trim()?.lowercase(Locale.ROOT)) {
+            "a", "session" -> f[18] = 1.0
+            "b", "core" -> f[19] = 1.0
+            "c", "creators" -> f[20] = 1.0
+            "d", "visual" -> f[21] = 1.0
+            "e", "explore" -> f[22] = 1.0
+            "f", "fresh" -> f[23] = 1.0
         }
 
         // 24..27: Context & novelty

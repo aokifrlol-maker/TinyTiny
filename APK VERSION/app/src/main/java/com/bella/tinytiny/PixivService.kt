@@ -1408,6 +1408,27 @@ private fun PixivLoginHeader(
 }
 
 @Composable
+private fun PixivCookieField(
+    value: String,
+    label: String,
+    onValueChange: (String) -> Unit
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            focusedBorderColor = Color(0xFF0096FA),
+            unfocusedBorderColor = Theme.border
+        )
+    )
+}
+
+@Composable
 private fun PixivManualCookiePanel(
     phpInput: String,
     fanboxInput: String,
@@ -1433,32 +1454,8 @@ private fun PixivManualCookiePanel(
             color = Theme.textSecondary,
             fontSize = 13.sp
         )
-        OutlinedTextField(
-            value = phpInput,
-            onValueChange = onPhpChange,
-            label = { Text("PHPSESSID (pixiv.net)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = Color(0xFF0096FA),
-                unfocusedBorderColor = Theme.border
-            )
-        )
-        OutlinedTextField(
-            value = fanboxInput,
-            onValueChange = onFanboxChange,
-            label = { Text("FANBOXSESSID (fanbox.cc, optional)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = Color(0xFF0096FA),
-                unfocusedBorderColor = Theme.border
-            )
-        )
+        PixivCookieField(phpInput, "PHPSESSID (pixiv.net)", onPhpChange)
+        PixivCookieField(fanboxInput, "FANBOXSESSID (fanbox.cc, optional)", onFanboxChange)
         Button(
             onClick = onSave,
             enabled = phpInput.trim().isNotEmpty() || fanboxInput.trim().isNotEmpty(),
