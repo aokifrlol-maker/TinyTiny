@@ -172,8 +172,7 @@ final class UserStore: ObservableObject {
                 Theme.setAccentHex(data.settings.accentColorHex)
             }
             if oldValue.settings.privacyMediaProxy != data.settings.privacyMediaProxy || oldValue.settings.dataSaverStream != data.settings.dataSaverStream || oldValue.settings.autoDataSaverOnCellular != data.settings.autoDataSaverOnCellular {
-            Theme.setAccentHex(loaded.settings.accentColorHex)
-        MediaRoutingPrefs.shared.update(
+                MediaRoutingPrefs.shared.update(
                 privacyMediaProxy: data.settings.privacyMediaProxy,
                 dataSaverStream: data.settings.dataSaverStream,
                 autoDataSaverOnCellular: data.settings.autoDataSaverOnCellular
