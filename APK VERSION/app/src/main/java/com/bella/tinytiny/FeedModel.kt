@@ -977,8 +977,13 @@ class FeedModel(
             }
 
             if (gen != loadGen) return
-            if (items.value.isEmpty() && fallbackSeen.isNotEmpty() && (profileOrSearch || src is FeedSource.Following || src is FeedSource.Rule34) && !src.isXFeed) {
-                items.value = fallbackSeen.shuffled()
+            if (items.value.size < 6 && fallbackSeen.isNotEmpty() && (profileOrSearch || src is FeedSource.Following || src is FeedSource.Rule34 || src is FeedSource.LongVideos) && !src.isXFeed) {
+                val existingIds = items.value.mapTo(HashSet()) { it.id }
+                val extras = fallbackSeen.filter { it.id !in existingIds }.shuffled().take(20)
+                if (extras.isNotEmpty()) {
+                    items.value = items.value + extras
+                    recordDedupKeys(extras)
+                }
             }
 
             if (items.value.isEmpty()) {
